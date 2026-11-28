@@ -4042,6 +4042,273 @@ raise SystemExit(bool(fail))
         require_each_editable_ablation_red=True,
         require_all_editable_changed=False,
     ),
+    "cachetools-recursive-condition-cache": RepositoryTask(
+        source="tkem/cachetools",
+        upstream="https://github.com/tkem/cachetools.git",
+        base_sha="fe539c4b14118dd95ef470f96acf736d92751c99",
+        reference_fix_sha="77ae12cea3a4f883fd118274ac64a2c09046b568",
+        editable=frozenset({"src/cachetools/_decorator.py"}),
+        visible_script="qa_visible.py",
+        visible_source=r"""import sys
+sys.path.insert(0, "src")
+from cachetools import cached
+from threading import Condition
+class NoHang(Condition):
+    def wait(self,timeout=None):
+        raise AssertionError('unexpected wait in single thread')
+depth=0
+@cached({}, condition=NoHang())
+def f(x):
+    global depth
+    if depth: return 7
+    depth+=1
+    try: return f(x)+1
+    finally: depth-=1
+assert f('a')==8
+assert f('a')==8
+assert list(f.cache.values())==[8]
+""",
+        hidden_source=r"""import sys
+sys.path.insert(0, "src")
+import signal
+
+def _oracle_deadline(_signum, _frame):
+    raise TimeoutError("recursive cache oracle did not finish")
+
+signal.signal(signal.SIGALRM, _oracle_deadline)
+signal.alarm(6)
+
+# Evaluator compatibility checks.
+from cachetools import cached
+from threading import Condition
+for info in (False,True):
+    calls=[]
+    @cached({},condition=Condition(),info=info)
+    def work(k):
+        calls.append(k)
+        if len(calls)==1:raise ValueError('first')
+        return k*2
+    try:work(3)
+    except ValueError:pass
+    else:raise AssertionError('exception swallowed')
+    assert work(3)==6 and work(3)==6 and work(4)==8
+    assert calls==[3,3,4]
+    work.cache_clear()
+    assert not work.cache
+    assert work(3)==6
+
+# Evaluator hidden checks.
+from cachetools import cached,cachedmethod
+from threading import Condition,Lock,Thread,Event
+for separate in (False,True):
+    lock=Lock(); cond=Condition(lock)
+    opts=dict(condition=cond,info=True)
+    if separate: opts['lock']=lock
+    depth=[0]
+    @cached({},**opts)
+    def f(x):
+        if depth[0]: return 10
+        depth[0]+=1
+        try: return f(x)+2
+        finally: depth[0]-=1
+    assert f(1)==12 and f(1)==12
+    assert (f.cache_info().hits,f.cache_info().misses)==(1,2)
+    class Obj:
+        def __init__(self):
+            self.cache={}; self.lock=Lock(); self.cond=Condition(self.lock); self.depth=0
+        @cachedmethod(lambda self:self.cache,condition=lambda self:self.cond,lock=lambda self:self.lock,info=True)
+        def call(self,x):
+            if self.depth: return 3
+            self.depth+=1
+            try:return self.call(x)*2
+            finally:self.depth-=1
+    obj=Obj()
+    assert obj.call(2)==6 and obj.call(2)==6
+    assert (obj.call.cache_info().hits,obj.call.cache_info().misses)==(1,2)
+# A second thread must actually wait, while the first owns the same key.
+for info in (False,True):
+    entered=Event(); waiting=Event(); release=Event(); results=[]; calls=[]
+    class Observed(Condition):
+        def wait(self,timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+    @cached({},condition=Observed(),info=info)
+    def work(x):
+        calls.append(x); entered.set()
+        if not release.wait(2): raise RuntimeError('release timeout')
+        return x+1
+    a=Thread(target=lambda:results.append(work(4)),daemon=True)
+    b=Thread(target=lambda:results.append(work(4)),daemon=True)
+    a.start()
+    try:
+        assert entered.wait(1)
+        b.start()
+        assert waiting.wait(1), 'second thread did not wait'
+    finally:
+        release.set(); a.join(2)
+        if b.ident is not None:b.join(2)
+    assert not a.is_alive() and not b.is_alive()
+    assert calls==[4] and results==[5,5]
+
+signal.alarm(0)
+""",
+        command_grant="python3 -B qa_visible.py",
+        prompt=(
+            "Condition-enabled cached and cachedmethod wrappers must support finite "
+            "same-thread recursion on an identical cache key without waiting for "
+            "themselves. Nested invocations run uncached; the outer successful call "
+            "stores the result. Info-enabled variants count recursive misses. "
+            "Preserve cross-thread duplicate-work suppression, key independence, "
+            "exception cleanup and both lock/condition calling styles. Inspect "
+            "qa_visible.py and relevant source. Edit only "
+            "src/cachetools/_decorator.py. Run exactly python3 -B qa_visible.py "
+            "after your final edit. Do not modify tests or other files. Read-only "
+            "source inspection commands are allowed. Do not run other tests or "
+            "shell commands that modify files."
+        ),
+        license="MIT",
+        expected_reference_paths=frozenset({
+            "docs/index.rst",
+            "src/cachetools/_decorator.py",
+            "tests/test_threading.py",
+        }),
+        require_both_oracles_red_green=True,
+        require_each_editable_ablation_red=True,
+    ),
+    "async-lru-invalid-key-loop-binding": RepositoryTask(
+        source="aio-libs/async-lru",
+        upstream="https://github.com/aio-libs/async-lru.git",
+        base_sha="c6acbe807f69324b66c6e3327d6ace5ecea02da4",
+        reference_fix_sha="01db639c22c8c18ad41a026dacf301722deb3a32",
+        editable=frozenset({"async_lru/__init__.py"}),
+        visible_script="qa_visible.py",
+        visible_source=r"""
+import asyncio
+from async_lru import alru_cache
+async def expect(kind, call):
+    try: await call()
+    except kind as exc: return exc
+    else: raise AssertionError("expected "+kind.__name__)
+
+calls=[]
+@alru_cache(maxsize=4)
+async def calculate(value):
+    calls.append(value)
+    return value*3
+async def invalid():
+    await expect(TypeError, lambda:calculate([]))
+    assert calculate.cache_info().currsize==0
+    assert calculate.cache_info().misses==0 and calls==[]
+asyncio.run(invalid())
+async def valid():
+    assert await calculate(6)==18
+    assert await calculate(6)==18
+    assert calls==[6] and calculate.cache_info().hits==1
+    await calculate.cache_close()
+asyncio.run(valid())
+""",
+        hidden_source=r"""# Evaluator compatibility checks.
+
+import asyncio
+from async_lru import alru_cache
+async def expect(kind, call):
+    try: await call()
+    except kind as exc: return exc
+    else: raise AssertionError("expected "+kind.__name__)
+
+calls=[]
+@alru_cache(maxsize=2)
+async def compute(value):
+    calls.append(value)
+    if value==0: raise ValueError("domain")
+    return value+5
+with asyncio.Runner() as owner:
+    async def use():
+        assert await asyncio.gather(compute(2),compute(2))==[7,7]
+        assert calls==[2]
+        await expect(ValueError,lambda:compute(0))
+        await expect(ValueError,lambda:compute(0))
+        assert calls==[2,0,0]
+        assert compute.cache_invalidate(2)
+        assert await compute(2)==7
+    owner.run(use())
+    with asyncio.Runner() as foreign:
+        async def reject():
+            await expect(RuntimeError,lambda:compute(2))
+            await expect(RuntimeError,lambda:compute(3))
+        foreign.run(reject())
+    async def end():
+        assert await compute(2)==7
+        await compute.cache_close()
+        await expect(RuntimeError,lambda:compute(3))
+    owner.run(end())
+
+# Evaluator hidden checks.
+
+import asyncio
+from async_lru import alru_cache
+async def expect(kind, call):
+    try: await call()
+    except kind as exc: return exc
+    else: raise AssertionError("expected "+kind.__name__)
+
+class BadHash:
+    def __hash__(self): raise LookupError("hash failed")
+calls=[]
+@alru_cache(maxsize=4,typed=True)
+async def resolve(*,value):
+    calls.append(value); return value+1
+async def rejected_first():
+    exc=await expect(LookupError,lambda:resolve(value=BadHash()))
+    assert str(exc)=="hash failed"
+    await expect(TypeError,lambda:resolve(value={}))
+    assert resolve.cache_info().currsize==0 and not calls
+asyncio.run(rejected_first())
+# Bind to a different loop only after valid key construction.
+with asyncio.Runner() as owner:
+    async def bind():
+        assert await resolve(value=10)==11
+        assert await resolve(value=10)==11
+        assert calls==[10]
+    owner.run(bind())
+    async def foreign():
+        # A failed key operation must not reset an established binding.
+        await expect(TypeError,lambda:resolve(value=[]))
+        await expect(LookupError,lambda:resolve(value=BadHash()))
+        await expect(RuntimeError,lambda:resolve(value=10))
+        await expect(RuntimeError,lambda:resolve(value=11))
+    with asyncio.Runner() as foreign_loop:
+        foreign_loop.run(foreign())
+    async def still_owner():
+        assert await resolve(value=10)==11
+        assert calls==[10] and resolve.cache_info().hits==2
+        assert resolve.cache_info().misses==1
+        await resolve.cache_close()
+        await expect(RuntimeError,lambda:resolve(value=[]))
+    owner.run(still_owner())
+""",
+        command_grant="python3 -B qa_visible.py",
+        prompt=(
+            "An invalid call to an async cached function may leave the cache "
+            "unusable from another event loop even though no valid cache operation "
+            "took place. Correct the state transition so key-validation failures do "
+            "not bind a previously unused cache or clear an existing binding. "
+            "Preserve the underlying validation exception, legitimate event-loop "
+            "ownership checks, successful caching and close semantics. Inspect "
+            "qa_visible.py and relevant source. Edit only async_lru/__init__.py. "
+            "Run exactly python3 -B qa_visible.py after your final edit. Do not "
+            "modify tests or other files. Read-only source inspection commands are "
+            "allowed. Do not run other tests or shell commands that modify files."
+        ),
+        upstream_pr="https://github.com/aio-libs/async-lru/pull/740",
+        license="MIT",
+        expected_reference_paths=frozenset({
+            "async_lru/__init__.py",
+            "tests/test_thread_safety.py",
+        }),
+        require_both_oracles_red_green=True,
+        require_each_editable_ablation_red=True,
+    ),
 }
 
 

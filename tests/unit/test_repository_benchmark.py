@@ -2618,3 +2618,32 @@ def test_patch_dry_run_receipt_preserves_nonmutation_without_patch_text(tmp_path
     assert "PRIVATE_PATCH_BYTES" not in repr(calls)
     assert bench.observed_edit_after_passing_test(calls[:2], command) is False
     assert bench.observed_edit_after_passing_test(calls, command) is True
+
+
+@pytest.mark.parametrize("name, editable, visible_sha, hidden_sha", [
+    (
+        "cachetools-recursive-condition-cache", "src/cachetools/_decorator.py",
+        "29715929de88a49fd290235206fd2cb257b99472c6d87bc94551df58941bdabc",
+        "2394481f234e2799a94bef479d6a2f1211f94b6e88e121e982e8659a8b4c8aab",
+    ),
+    (
+        "async-lru-invalid-key-loop-binding", "async_lru/__init__.py",
+        "ff5eccd98c0c2c74b87dfc341878fe37397d686090288158d183412cbfb98354",
+        "831f08df41506cc801760f7a45742ec1ea8266de134c1693b8d1c8a2c7656b68",
+    ),
+])
+def test_independent_reliability_fixture_preserves_qualified_contract(
+    name, editable, visible_sha, hidden_sha,
+):
+    task = bench.TASKS[name]
+    assert task.editable == frozenset({editable})
+    assert not task.offline_only
+    assert task.runtime is None
+    assert task.require_both_oracles_red_green
+    assert task.require_each_editable_ablation_red
+    assert task.command_grant == "python3 -B qa_visible.py"
+    assert hashlib.sha256(task.visible_source.encode()).hexdigest() == visible_sha
+    assert bench.hidden_oracle_sha256(task) == hidden_sha
+    assert "# Evaluator compatibility checks." in task.hidden_source
+    assert "# Evaluator hidden checks." in task.hidden_source
+    assert bench.task_evidence_classification(task) == "source-backed-task"
