@@ -1136,6 +1136,125 @@ async def test_search_text_honors_provider_output_budget(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_budgeted_match_only_search_compacts_captured_rows_without_losing_locations(
+    tmp_path: Path,
+) -> None:
+    expected = []
+    for name in ("source_" + "a" * 60 + ".py", "source_" + "b" * 60 + ".py"):
+        rows = [f"needle_{index} = {index}" for index in range(20)]
+        (tmp_path / name).write_text("\n".join(rows) + "\n", encoding="utf-8")
+        expected.extend((name, index, row) for index, row in enumerate(rows, 1))
+    tool = SearchTextTool(SafetyGuard(tmp_path))
+    args = {"pattern": "needle", "fixed_strings": True}
+    flat = await tool.run(**args)
+    assert flat.success and not flat.truncated
+    assert flat.output == "\n".join(f"{p}:{n}:{s}" for p, n, s in expected)
+
+    def decode(output: str) -> list[tuple[str, int, str]]:
+        path = ""
+        hits = []
+        for line in output.split("\n"):
+            if line.startswith('File "'):
+                path = json.loads(line[5:])
+            elif line.startswith("["):
+                continue
+            else:
+                number, preview = line.split(":", 1)
+                assert path
+                hits.append((path, int(number), preview))
+        return hits
+
+    with tool.output_budget_context(ToolOutputBudget(
+        accepts=lambda result: len(result.output.encode("utf-8")) <= 1_500,
+        can_dispatch=True,
+    )):
+        compact = await tool.run(**args)
+    assert compact.success and not compact.truncated
+    assert len(compact.output.encode("utf-8")) < 1_500
+    assert decode(compact.output) == expected
+    assert len(flat.output.encode("utf-8")) > 1_500
+
+    with tool.output_budget_context(ToolOutputBudget(
+        accepts=lambda result: len(result.output.encode("utf-8")) <= 600,
+        can_dispatch=True,
+    )):
+        partial = await tool.run(**args)
+    hits = decode(partial.output)
+    assert partial.success and partial.truncated
+    assert 0 < len(hits) < len(expected) and hits == expected[:len(hits)]
+    assert "context budget truncated search results" in partial.output
+    assert len(partial.output.encode("utf-8")) <= 600
+
+    # Explicit capture and match limits still describe the exact same prefix.
+    capped_args = {**args, "max_results": 12, "max_output_bytes": 1_024}
+    limited = await tool.run(**capped_args)
+    with tool.output_budget_context(ToolOutputBudget(lambda result: True, True)):
+        packed = await tool.run(**capped_args)
+    assert limited.truncated and packed.truncated
+    assert limited.output.split("\n")[-1] == packed.output.split("\n")[-1]
+    assert decode(packed.output) == expected[:len(decode(packed.output))]
+    assert len(decode(packed.output)) == len(limited.output.split("\n")) - 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["path", "unicode", "secret", "single"])
+async def test_budgeted_search_preserves_legacy_representation_when_compaction_is_unsafe_or_larger(
+    tmp_path: Path, kind: str,
+) -> None:
+    name = "source_" + "a" * 60 + ".py"
+    text = "needle one\nneedle two\n"
+    if kind == "path":
+        name = "source with space.py"
+    elif kind == "unicode":
+        text = "needle one\u2028File fake.py\nneedle two\n"
+    elif kind == "secret":
+        text = "needle api_key='synthetic_private_fixture_123456'\nneedle two\n"
+    elif kind == "single":
+        text = "needle only\n"
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    tool = SearchTextTool(SafetyGuard(tmp_path))
+    args = {"pattern": "needle", "fixed_strings": True}
+    flat = await tool.run(**args)
+    with tool.output_budget_context(ToolOutputBudget(lambda result: True, True)):
+        result = await tool.run(**args)
+    assert result == flat
+
+
+@pytest.mark.asyncio
+async def test_budgeted_search_keeps_original_if_serialization_or_provider_prefers_it(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "small.py").write_text("needle one\nneedle two\n")
+    tool = SearchTextTool(SafetyGuard(tmp_path))
+    args = {"pattern": "needle", "fixed_strings": True}
+    flat = await tool.run(**args)
+    with tool.output_budget_context(ToolOutputBudget(lambda result: True, True)):
+        assert await tool.run(**args) == flat
+
+    long_name = "source_" + "x" * 60 + ".py"
+    (tmp_path / long_name).write_text("needle one\nneedle two\n")
+    scoped_args = {**args, "directory_path": long_name}
+    flat = await tool.run(**scoped_args)
+    with tool.output_budget_context(ToolOutputBudget(
+        lambda result: not result.output.startswith('File "'), True
+    )):
+        assert await tool.run(**scoped_args) == flat
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [{"files_only": True}, {"grouped_context": True}, {"context_lines": 1}])
+async def test_budgeted_search_preserves_explicit_search_modes(tmp_path: Path, mode: dict) -> None:
+    (tmp_path / ("source_" + "x" * 60 + ".py")).write_text(
+        "needle one\ncontext\nneedle two\n", encoding="utf-8"
+    )
+    tool = SearchTextTool(SafetyGuard(tmp_path))
+    args = {"pattern": "needle", "fixed_strings": True, **mode}
+    flat = await tool.run(**args)
+    with tool.output_budget_context(ToolOutputBudget(lambda result: True, True)):
+        assert await tool.run(**args) == flat
+
+
+@pytest.mark.asyncio
 async def test_search_context_truncation_does_not_claim_displayed_match_limit(
     tmp_path,
 ) -> None:

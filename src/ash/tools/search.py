@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import stat
 from collections import deque
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from typing import Any, Literal, TextIO
 import regex as regex_engine
 from pydantic import BaseModel, Field
 
+from ash.core.redaction import redact_text
 from ash.repo.ignore import DEFAULT_IGNORED_DIRS
 from ash.repo.path_glob import matches_relative_glob
 from ash.safety.guard import SafetyGuard, SafetyViolation
@@ -126,6 +128,25 @@ def _render_search_groups(groups: Iterable[_SearchGroup]) -> str:
         if rendered:
             rendered.append("...")
         rendered.append(_render_search_group(group))
+    return "\n".join(rendered)
+
+
+def _compact_search_matches(rows: list[_SearchRow]) -> str | None:
+    """Render captured hits without repeating path names or changing excerpts."""
+    rendered: list[str] = []
+    last_path: str | None = None
+    for row in rows:
+        # Keep unusual paths and ambiguous physical/visual line boundaries in
+        # their existing representation. A source excerpt must not manufacture
+        # a file heading or a numbered hit on another line.
+        if not regex_engine.fullmatch(r"[A-Za-z0-9_./-]+", row.path):
+            return None
+        if any(not char.isprintable() and char != "\t" for char in row.preview):
+            return None
+        if row.path != last_path:
+            rendered.append(f'File "{row.path}"')
+            last_path = row.path
+        rendered.append(f"{row.line_number}:{row.preview}")
     return "\n".join(rendered)
 
 
@@ -635,6 +656,14 @@ class SearchTextTool(BaseTool):
                     return
 
         matches: list[str] = []
+        compact_rows: list[_SearchRow] | None = (
+            []
+            if self.output_budget is not None
+            and not args.files_only
+            and not args.grouped_context
+            and not args.context_lines
+            else None
+        )
         match_count = 0
         output_bytes = 0
         output_limited = False
@@ -870,6 +899,13 @@ class SearchTextTool(BaseTool):
                                     f"{relative}:{line_number}:{column_label}{preview}"
                                 ):
                                     break
+                                if compact_rows is not None:
+                                    compact_rows.append(_SearchRow(
+                                        path=relative,
+                                        line_number=line_number,
+                                        preview=column_label + preview,
+                                        kind="match",
+                                    ))
                                 match_count += 1
                                 last_rendered_line = line_number
                                 trailing_until = line_number + args.context_lines
@@ -1077,6 +1113,7 @@ class SearchTextTool(BaseTool):
 
         def build_result(selected: list[str], context_limited: bool) -> ToolResult:
             output = "\n".join(selected)
+            match_text_length = len(output)
             separator = "\n" if output else ""
             if (
                 not matches
@@ -1131,7 +1168,7 @@ class SearchTextTool(BaseTool):
             note = _skipped_generated_note(skipped_generated)
             if note:
                 output += ("\n" if output else "") + note
-            return ToolResult(
+            result = ToolResult(
                 success=True,
                 output=output,
                 token_count=count_output_tokens(output),
@@ -1146,6 +1183,28 @@ class SearchTextTool(BaseTool):
                     or context_limited
                 ),
             )
+            if budget is not None and compact_rows is not None and selected:
+                compact = _compact_search_matches(compact_rows[:len(selected)])
+                if compact is not None:
+                    candidate = compact + output[match_text_length:]
+                    # Include JSON escaping overhead; headings add quotes and
+                    # newlines even when their raw text is slightly shorter.
+                    # Avoid reformatting text redacted in either representation.
+                    if (
+                        len(json.dumps(candidate, ensure_ascii=False))
+                        < len(json.dumps(output, ensure_ascii=False))
+                        and redact_text(output) == output
+                        and redact_text(candidate) == candidate
+                    ):
+                        compact_result = result.model_copy(update={
+                            "output": candidate,
+                            "token_count": count_output_tokens(candidate),
+                        })
+                        # A provider's actual admission predicate may prefer
+                        # the original representation despite a byte saving.
+                        if budget.accepts(compact_result):
+                            return compact_result
+            return result
 
         budget = self.output_budget
         if budget is not None:

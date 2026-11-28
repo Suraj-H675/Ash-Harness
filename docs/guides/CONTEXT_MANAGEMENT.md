@@ -251,7 +251,13 @@ models can explicitly request `max_output_bytes` up to 2,000,000 for a larger
 search. Contextual searches remain capped at 24,576 bytes regardless of that
 request. Long matched lines return a bounded excerpt and, when the excerpt
 starts after the beginning of the line, the starting column. The default
-`context_lines=0` preserves match-only formatting. These bounded previews
+`context_lines=0` returns match-only output. For provider-budgeted ordinary
+searches, Ash may render captured hits as one `File "path"` heading per file
+followed by `line:text` rows when that reduces serialized size, fits the
+provider budget, and neither form would be redacted. It keeps the captured
+match order, previews, columns, and capture limits unchanged. Ambiguous paths or line boundaries retain the existing
+format; direct searches and explicit context, grouped, and files-only modes
+are unaffected. These bounded previews
 can save an inspection round trip; they do not replace explicit
 `read_file` slices for editing or prove a live coding-performance improvement.
 The `read_files` tool remains discoverable through `search_tools` at every
