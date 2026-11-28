@@ -4309,6 +4309,268 @@ with asyncio.Runner() as owner:
         require_both_oracles_red_green=True,
         require_each_editable_ablation_red=True,
     ),
+    "filelock-async-close-lifecycle": RepositoryTask(
+        source="tox-dev/filelock",
+        upstream="https://github.com/tox-dev/filelock.git",
+        base_sha="c51e460d2943ea5fb5a6cad06a2726da5c800c98",
+        reference_fix_sha="8963c4bb855139a9046170948977afc23f3efe36",
+        editable=frozenset({
+            "src/filelock/_async.py",
+            "src/filelock/_async_read_write.py",
+            "src/filelock/_soft_rw/_async.py",
+        }),
+        visible_script="qa_visible.py",
+        visible_source=r"""import sys
+sys.path.insert(0, "src")
+import asyncio
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from filelock import AsyncReadWriteLock
+
+async def exercise(path):
+    started = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1, initializer=started.set))
+    lock = AsyncReadWriteLock(path, is_singleton=False)
+    worker = await asyncio.wrap_future(lock.executor.submit(threading.current_thread))
+    await loop.shutdown_default_executor()
+    await lock.close()
+    assert not worker.is_alive(), "close returned with a live owned worker"
+    assert not started.is_set(), "close used the event loop default executor"
+    await lock.close()
+
+with tempfile.TemporaryDirectory() as directory:
+    asyncio.run(exercise(Path(directory) / "lock.db"))
+""",
+        hidden_source=r"""# Preserve existing shared ownership and closed-wrapper behavior.
+import sys
+sys.path.insert(0,"src")
+import asyncio
+import tempfile
+import sqlite3
+from pathlib import Path
+from filelock import AsyncReadWriteLock, AsyncSoftReadWriteLock, ReadWriteLock, SoftReadWriteLock, Timeout
+
+async def shared(path, family):
+    if family == "sqlite":
+        sync = ReadWriteLock(path / "lock.db")
+        wrapper = AsyncReadWriteLock(path / "lock.db")
+        outsider = AsyncReadWriteLock(path / "lock.db", is_singleton=False)
+    else:
+        args = dict(heartbeat_interval=0.1, stale_threshold=0.5, poll_interval=0.02)
+        sync = SoftReadWriteLock(path / "lock", **args)
+        wrapper = AsyncSoftReadWriteLock(path / "lock", **args)
+        outsider = AsyncSoftReadWriteLock(path / "lock", is_singleton=False, **args)
+    sync.acquire_read()
+    try:
+        await wrapper.acquire_read()
+        await wrapper.close()
+        try:
+            await outsider.acquire_write(timeout=0)
+        except Timeout:
+            pass
+        else:
+            await outsider.release()
+            raise AssertionError("closing wrapper discarded another owner's shared hold")
+    finally:
+        sync.release()
+    try:
+        await outsider.acquire_write(timeout=1)
+        await outsider.release()
+        try:
+            await wrapper.acquire_read(timeout=0)
+        except (RuntimeError, sqlite3.ProgrammingError):
+            pass
+        else:
+            raise AssertionError("closed wrapper accepted acquisition")
+    finally:
+        await outsider.close()
+        sync.close()
+
+for family in ("sqlite","soft"):
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(shared(Path(directory),family))
+    print("PASS",family,"shared ownership and closed-wrapper compatibility",flush=True)
+
+# Async shutdown and concurrent closure behavior.
+import sys
+sys.path.insert(0, "src")
+import asyncio
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from pathlib import Path
+from filelock import AsyncReadWriteLock, AsyncSoftReadWriteLock, ReadWriteLock, SoftReadWriteLock
+
+def make(path, family, **kwargs):
+    if family == "sqlite":
+        return AsyncReadWriteLock(path / "lock.db", **kwargs)
+    return AsyncSoftReadWriteLock(path / "lock", heartbeat_interval=0.1,
+                                  stale_threshold=0.5, poll_interval=0.02, **kwargs)
+
+def sync_make(path, family):
+    if family == "sqlite":
+        return ReadWriteLock(path / "lock.db")
+    return SoftReadWriteLock(path / "lock", heartbeat_interval=0.1,
+                             stale_threshold=0.5, poll_interval=0.02)
+
+async def default_pool(path, family, shutdown):
+    started = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1, initializer=started.set))
+    lock = make(path, family, is_singleton=False)
+    worker = await asyncio.wrap_future(lock.executor.submit(threading.current_thread))
+    if shutdown:
+        await loop.shutdown_default_executor()
+    await lock.close()
+    assert not worker.is_alive()
+    assert not started.is_set()
+    await lock.close()
+    try:
+        lock.executor.submit(int)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("owned executor remains open")
+
+async def external_pool(path, family):
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        lock = make(path, family, executor=executor, is_singleton=False)
+        await lock.acquire_write()
+        await lock.close()
+        assert executor.submit(lambda: 42).result(timeout=2) == 42
+        other = make(path, family, is_singleton=False)
+        await other.acquire_write(timeout=0.5)
+        await other.release()
+        await other.close()
+
+async def unused_singleton(path, family):
+    # Singleton closure with no holds must not start any worker just to join it.
+    sync = sync_make(path, family)
+    lock = make(path, family)
+    started = []
+    original_start = threading.Thread.start
+    def record_start(thread):
+        started.append(thread.name)
+        return original_start(thread)
+    threading.Thread.start = record_start
+    try:
+        await lock.close()
+    finally:
+        threading.Thread.start = original_start
+        sync.close()
+    assert not started, started
+
+async def repeated_close(path, family, cancel_first, hold):
+    sync = sync_make(path, family)
+    lock = make(path, family)
+    if hold:
+        await lock.acquire_write()
+    worker = await asyncio.wrap_future(lock.executor.submit(threading.current_thread))
+    resume = threading.Event()
+    started = threading.Event()
+    def queued():
+        started.set()
+        if not resume.wait(3):
+            raise AssertionError("worker was not released")
+    work = lock.executor.submit(queued)
+    async with asyncio.timeout(2):
+        while not started.is_set():
+            await asyncio.sleep(0)
+    first = asyncio.create_task(lock.close())
+    try:
+        # Schedule first close before the second. Its worker cannot finish.
+        await asyncio.sleep(0)
+        if cancel_first:
+            first.cancel()
+            with suppress(asyncio.CancelledError):
+                # A close canceled during backend retirement can drain that
+                # operation first. Use cancellation only for the no-hold case.
+                await first
+            assert first.cancelled()
+        async def other_loop():
+            second = asyncio.create_task(lock.close())
+            await asyncio.sleep(0)
+            try:
+                assert not second.done(), "second close completed before worker"
+            finally:
+                resume.set()
+                await second
+            assert not worker.is_alive()
+        # A genuinely separate event loop, not the same task context.
+        await asyncio.to_thread(asyncio.run, other_loop())
+    finally:
+        resume.set()
+        with suppress(asyncio.CancelledError):
+            await first
+        work.result(timeout=3)
+        sync.close()
+
+failures = []
+def check(name, fn, *args):
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(fn(Path(directory), *args))
+    except Exception as error:
+        failures.append((name, type(error).__name__, str(error)))
+        print("FAIL", name, type(error).__name__, str(error), flush=True)
+    else:
+        print("PASS", name, flush=True)
+
+for family in ("sqlite", "soft"):
+    for shutdown in (False, True):
+        check(f"{family}-default-{shutdown}", default_pool, family, shutdown)
+    check(f"{family}-external", external_pool, family)
+    check(f"{family}-unused", unused_singleton, family)
+    check(f"{family}-repeat", repeated_close, family, False, False)
+    check(f"{family}-retire", repeated_close, family, False, True)
+    check(f"{family}-cancel", repeated_close, family, True, False)
+assert not failures, failures
+""",
+        command_grant="python3 -B qa_visible.py",
+        prompt=(
+            "Correct asynchronous read-write lock closure for both SQLite and soft "
+            "backends. Closing must not depend on the event loop's default "
+            "executor, must not start workers merely to close an unused singleton, "
+            "and must join owned worker threads before a successful return. "
+            "Concurrent or repeated close calls, including retry after "
+            "cancellation, must wait for pending owned-worker shutdown. Preserve "
+            "existing backend retirement, shared singleton ownership and "
+            "caller-supplied executors. Inspect qa_visible.py and relevant source. "
+            "Edit only src/filelock/_async.py, src/filelock/_async_read_write.py "
+            "and src/filelock/_soft_rw/_async.py. Run exactly python3 -B "
+            "qa_visible.py after your final edit. Do not modify tests or other "
+            "files. Read-only source inspection commands are allowed. Do not run "
+            "other tests or shell commands that modify files."
+        ),
+        runtime=PythonSourceRuntime(
+            packages=(),
+            generated_files=(
+                ("src/filelock/version.py", b'version = "0.0.0.dev0"\n'),
+            ),
+            trusted_overlay_sha256=(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            ),
+        ),
+        upstream_pr="https://github.com/tox-dev/filelock/pull/1110",
+        license="MIT",
+        expected_reference_paths=frozenset({
+            "docs/changelog/+async-close-table-wait.bugfix.rst",
+            "docs/changelog/+async-rw-close-worker.bugfix.rst",
+            "docs/how-to.rst",
+            "src/filelock/_async.py",
+            "src/filelock/_async_read_write.py",
+            "src/filelock/_soft_rw/_async.py",
+            "tests/test_async_read_write.py",
+            "tests/test_async_read_write_cancel_wait.py",
+        }),
+        require_all_editable_changed=False,
+        require_both_oracles_red_green=True,
+        require_each_editable_ablation_red=True,
+    ),
 }
 
 

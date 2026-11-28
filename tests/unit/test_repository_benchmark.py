@@ -2647,3 +2647,26 @@ def test_independent_reliability_fixture_preserves_qualified_contract(
     assert "# Evaluator compatibility checks." in task.hidden_source
     assert "# Evaluator hidden checks." in task.hidden_source
     assert bench.task_evidence_classification(task) == "source-backed-task"
+
+
+def test_filelock_async_close_lifecycle_frozen_contract() -> None:
+    task = bench.TASKS["filelock-async-close-lifecycle"]
+    assert task.editable == frozenset({
+        "src/filelock/_async.py", "src/filelock/_async_read_write.py",
+        "src/filelock/_soft_rw/_async.py",
+    })
+    assert not task.offline_only
+    assert not task.require_all_editable_changed
+    assert task.require_both_oracles_red_green
+    assert task.require_each_editable_ablation_red
+    assert task.command_grant == "python3 -B qa_visible.py"
+    assert task.runtime is not None and not task.runtime.packages
+    assert task.runtime.generated_files == (
+        ("src/filelock/version.py", b'version = "0.0.0.dev0"\n'),
+    )
+    assert hashlib.sha256(task.visible_source.encode()).hexdigest() == (
+        "602badcf6d6fd0038c5e022e1643bb33933fa59f98d035fa8cc492311fba1914"
+    )
+    assert bench.hidden_oracle_sha256(task) == (
+        "0d0bccdd83462f5780f6cf5da568ba8444e02b4d98e6ee0c23beda0c2b6d8e2a"
+    )
