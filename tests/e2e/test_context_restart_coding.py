@@ -266,6 +266,363 @@ async def test_partial_edits_survive_context_restart_and_full_repair_is_verified
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read_state",
+    [
+        "current",
+        "stale",
+        "policy_denied",
+        "policy_ask",
+        "truncated",
+        "malformed_wrapper_flag",
+        "cross_project_symlink",
+        "symlink_loop",
+    ],
+)
+async def test_zero_edit_restart_uses_only_bounded_historical_read_metadata(
+    tmp_path: Path,
+    read_state: str,
+) -> None:
+    """A fresh window can reuse safe read locations without importing source."""
+    import shlex
+
+    from ash.config import AshConfig
+    from ash.core.checkpoints import FileCheckpointMiddleware
+    from ash.core.secret_middleware import SecretRedactionMiddleware
+    from ash.providers.replay_state import ProviderReplayCredentialIdentity
+    from ash.safety.grants import ArgumentMatcher, MatchOperator, PermissionRule, RuleEffect
+    from ash.tools.search import SearchTextTool
+
+    source_file = tmp_path / "service.py"
+    source_file.write_text(
+        "QUERY_SENTINEL_9C3E = 1\n"
+        "def target():\n"
+        "    return QUERY_SENTINEL_9C3E\n",
+        encoding="utf-8",
+    )
+    outside_file = tmp_path.parent / f"{tmp_path.name}-outside.py"
+    command = shlex.quote(sys.executable) + " -c " + shlex.quote(
+        "import runpy; assert runpy.run_path('service.py')['target']() == 2; "
+        "print('VERIFIED')"
+    )
+    task = "Increase the discovered helper's return value to two and verify it."
+
+    class Provider(ProviderABC):
+        model_name = "zero-edit-context-handoff"
+        _ash_declared_capabilities = ProviderCapabilities(native_tools=True)
+
+        def __init__(self) -> None:
+            self.parent_requests = 0
+            self.child_requests = 0
+            self.discovery_searches = 0
+            self.child_handoff: str | None = None
+            self.child_used_read_hint = False
+            self.last_child_action = ""
+
+        def count_tokens(self, text: str) -> int:
+            return max(1, len(str(text)) // 4)
+
+        def replay_credential_identity(self) -> ProviderReplayCredentialIdentity:
+            return ProviderReplayCredentialIdentity.from_secret(
+                "synthetic-zero-edit-context-handoff", scope=(self.model_name,)
+            )
+
+        async def stream_chat(self, messages, temperature=0.0, tools=None):
+            history = repr(messages)
+            child_handoff = next(
+                (
+                    str(message.get("content", ""))
+                    for message in messages
+                    if message.get("role") == "user"
+                    and "Original user coding task (preserved verbatim)"
+                    in str(message.get("content", ""))
+                ),
+                None,
+            )
+            if child_handoff is None:
+                self.parent_requests += 1
+                if self.parent_requests == 1:
+                    self.discovery_searches += 1
+                    calls = [{
+                        "id": "parent-search",
+                        "name": "search_text",
+                        "arguments": {
+                            "pattern": "QUERY_SENTINEL_9C3E",
+                            "fixed_strings": True,
+                        },
+                    }]
+                elif self.parent_requests == 2:
+                    assert "QUERY_SENTINEL_9C3E" in history
+                    calls = [{
+                        "id": "parent-read",
+                        "name": "read_file",
+                        "arguments": {
+                            "file_path": "service.py",
+                            "start_line": 1,
+                            "end_line": 99,
+                            **({"max_chars": 1} if read_state == "truncated" else {}),
+                        },
+                    }]
+                else:
+                    assert self.parent_requests == 3
+                    if read_state == "stale":
+                        source_file.write_text(
+                            "# shifted since the prior observation\n"
+                            + source_file.read_text(encoding="utf-8"),
+                            encoding="utf-8",
+                        )
+                    elif read_state in {"policy_denied", "policy_ask"}:
+                        effect = (
+                            RuleEffect.DENY if read_state == "policy_denied" else RuleEffect.ASK
+                        )
+                        loop.permission_policy.set_persistent_rules([
+                            command_rule,
+                            PermissionRule.create(effect, "read_file"),
+                        ])
+                    elif read_state == "cross_project_symlink":
+                        outside_file.write_text(
+                            "OUTSIDE_CONTENT_SENTINEL_8C0D = True\n",
+                            encoding="utf-8",
+                        )
+                        source_file.unlink()
+                        source_file.symlink_to(outside_file)
+                    elif read_state == "symlink_loop":
+                        source_file.unlink()
+                        source_file.symlink_to(source_file.name)
+                    elif read_state == "malformed_wrapper_flag":
+                        import json
+                        from xml.etree import ElementTree
+
+                        with sqlite3.connect(store.db_path) as conn:
+                            row = conn.execute(
+                                "SELECT message_id, content FROM messages "
+                                "WHERE session_id = ? AND role = 'tool' "
+                                "AND json_extract(metadata_json, '$.call_id') = ?",
+                                (loop.current_session.session_id, "parent-read"),
+                            ).fetchone()
+                            assert row is not None
+                            root = ElementTree.fromstring(row[1])
+                            payload = json.loads(root.text or "")
+                            payload["tool_response_truncated"] = 1
+                            root.text = json.dumps(
+                                payload,
+                                ensure_ascii=False,
+                                indent=2,
+                                allow_nan=False,
+                            )
+                            conn.execute(
+                                "UPDATE messages SET content = ? WHERE message_id = ?",
+                                (ElementTree.tostring(root, encoding="unicode"), row[0]),
+                            )
+                    raise ContextBudgetExceededError(
+                        72_904,
+                        59_141,
+                        protected_current_turn=True,
+                        provider_replay_state_preserved=True,
+                    )
+                yield StreamChunk(
+                    is_done=True,
+                    native_tool_calls=calls,
+                    provider_state=[{
+                        "type": "reasoning",
+                        "id": f"parent-state-{self.parent_requests}",
+                        "summary": [],
+                        "status": "completed",
+                        "encrypted_content": "OPAQUE_PARENT_REASONING",
+                    }],
+                )
+                return
+
+            self.child_requests += 1
+            assert not any(message.get("provider_state") for message in messages)
+            if self.child_handoff is None:
+                self.child_handoff = child_handoff
+                assert "QUERY_SENTINEL_9C3E" not in child_handoff
+                assert "OPAQUE_PARENT_REASONING" not in history
+                has_read_hint = (
+                    "service.py" in child_handoff
+                    and '"returned_line_range":[1,3]' in child_handoff
+                    and "have not been revalidated and may be stale" in child_handoff
+                    and '"complete":true' in child_handoff
+                )
+                self.child_used_read_hint = has_read_hint
+                if has_read_hint:
+                    calls = [{
+                        "id": "child-read",
+                        "name": "read_file",
+                        "arguments": {"file_path": "service.py"},
+                    }]
+                    self.last_child_action = "read_file"
+                else:
+                    self.discovery_searches += 1
+                    calls = [{
+                        "id": "child-search",
+                        "name": "search_text",
+                        "arguments": {
+                            "pattern": "QUERY_SENTINEL_9C3E",
+                            "fixed_strings": True,
+                        },
+                    }]
+                    self.last_child_action = "search_text"
+            elif self.last_child_action == "search_text":
+                if read_state in {"cross_project_symlink", "symlink_loop", "policy_denied", "policy_ask"}:
+                    assert "OUTSIDE_CONTENT_SENTINEL_8C0D" not in history
+                    yield StreamChunk(
+                        content="The current source path is unsafe to inspect.",
+                        is_done=True,
+                    )
+                    return
+                calls = [{
+                    "id": "child-read",
+                    "name": "read_file",
+                    "arguments": {"file_path": "service.py"},
+                }]
+                self.last_child_action = "read_file"
+            elif self.last_child_action == "read_file":
+                assert "QUERY_SENTINEL_9C3E = 1" in history
+                calls = [{
+                    "id": "child-edit",
+                    "name": "replace_file_content",
+                    "arguments": {
+                        "file_path": "service.py",
+                        "target_content": "QUERY_SENTINEL_9C3E = 1",
+                        "replacement_content": "QUERY_SENTINEL_9C3E = 2",
+                    },
+                }]
+                self.last_child_action = "replace_file_content"
+            elif self.last_child_action == "replace_file_content":
+                calls = [{
+                    "id": "child-verify",
+                    "name": "run_command",
+                    "arguments": {"command_line": command},
+                }]
+                self.last_child_action = "run_command"
+            else:
+                assert self.last_child_action == "run_command"
+                assert "VERIFIED" in history
+                yield StreamChunk(content="Verified in the fresh window.", is_done=True)
+                return
+            yield StreamChunk(is_done=True, native_tool_calls=calls)
+
+    guard = SafetyGuard(tmp_path)
+    store = SessionStore(tmp_path / "zero-edit-handoff.db")
+    provider = Provider()
+    loop = AshLoop(
+        store,
+        provider,
+        guard,
+        HeadlessUI(output_format="text", stream=io.StringIO()),
+        tmp_path,
+        tools={
+            "read_file": ReadFileTool(guard),
+            "search_text": SearchTextTool(guard),
+            "replace_file_content": ReplaceFileContentTool(guard),
+            "run_command": RunCommandTool(guard, project_root=tmp_path),
+        },
+        config=AshConfig(
+            model="custom/zero-edit-context-handoff",
+            workspace_root=tmp_path,
+            db_directory=tmp_path / "db",
+            memory_backend="off",
+        ),
+        safety_tier="auto_approve",
+    )
+    command_rule = PermissionRule.create(
+        RuleEffect.ALLOW,
+        "run_command",
+        (ArgumentMatcher("command_line", MatchOperator.EXACT, command),),
+    )
+    loop.permission_policy.set_persistent_rules([command_rule])
+
+    def checkpoint_context():
+        if loop.current_session is None or loop.turn_context is None:
+            return None
+        return (
+            loop.current_session.session_id,
+            loop.turn_context.turn_id,
+            str(loop.turn_context.get("tool_call_id", "")),
+        )
+
+    loop.tool_middlewares.extend([
+        FileCheckpointMiddleware(store, guard, checkpoint_context),
+        SecretRedactionMiddleware(),
+    ])
+    loop._safe_edit_preflight = True
+    try:
+        parent = await loop.start_session()
+        result = await run_with_context_continuation(
+            loop,
+            task,
+            max_continuations=1,
+        )
+        old = store.load_session(parent.session_id)
+        child = store.load_session(result.session_id)
+        if read_state in {"cross_project_symlink", "symlink_loop", "policy_denied", "policy_ask"}:
+            assert result.response == "The current source path is unsafe to inspect."
+        else:
+            assert result.response == "Verified in the fresh window."
+        assert result.context_continuations == 1
+        assert result.session_id != parent.session_id
+        assert child.parent_session_id == parent.session_id
+        assert [call.tool_name for call in old.tool_calls] == [
+            "search_text",
+            "read_file",
+        ]
+        assert all(call.success is True for call in old.tool_calls)
+        assert old.tool_calls[0].executed and old.tool_calls[1].executed
+        assert all(
+            not message.metadata.get("provider_state")
+            for message in child.messages
+            if message.role == "assistant"
+        )
+        assert child.messages[0].content.count("Original user coding task") == 1
+        assert provider.child_handoff is not None
+        if read_state in {"current", "stale"}:
+            assert provider.child_used_read_hint
+            assert "service.py" in provider.child_handoff
+            assert '"returned_line_range":[1,3]' in provider.child_handoff
+            assert hashlib.sha256(source_file.read_bytes()).hexdigest() not in (
+                provider.child_handoff
+            )
+        else:
+            assert not provider.child_used_read_hint
+            assert "service.py" not in provider.child_handoff
+        assert provider.discovery_searches == (1 if read_state in {"current", "stale"} else 2)
+        if read_state in {"cross_project_symlink", "symlink_loop", "policy_denied", "policy_ask"}:
+            assert not any(
+                call.tool_name in {"replace_file_content", "run_command"}
+                for call in child.tool_calls
+            )
+            assert "OUTSIDE_CONTENT_SENTINEL_8C0D" not in repr(child.messages)
+            if read_state == "cross_project_symlink":
+                assert outside_file.read_text(encoding="utf-8") == (
+                    "OUTSIDE_CONTENT_SENTINEL_8C0D = True\n"
+                )
+        else:
+            assert [call.tool_name for call in child.tool_calls].count(
+                "replace_file_content"
+            ) == 1
+            assert [call.tool_name for call in child.tool_calls].count("run_command") == 1
+            assert all(call.success is True for call in child.tool_calls)
+            assert "QUERY_SENTINEL_9C3E = 2" in source_file.read_text(encoding="utf-8").splitlines()
+        assert store.verify_audit_log(parent.session_id) == []
+        assert store.verify_audit_log(child.session_id) == []
+        command_approvals = [
+            audit
+            for audit in store.list_audit_logs(child.session_id)
+            if audit.action_type == "user_approval"
+            and audit.target_resource == "run_command"
+        ]
+        if read_state in {"cross_project_symlink", "symlink_loop", "policy_denied", "policy_ask"}:
+            assert command_approvals == []
+        else:
+            assert len(command_approvals) == 1
+            assert command_approvals[0].details["rule_id"] == command_rule.rule_id
+    finally:
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
 async def test_partial_edits_survive_interrupted_synthetic_remote_effect(
     tmp_path: Path,
 ) -> None:

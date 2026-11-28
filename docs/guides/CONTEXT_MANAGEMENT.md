@@ -513,7 +513,15 @@ When durable checkpoints record successful local edits, the automatic
 handoff may also include a short list of workspace-relative paths. Those
 paths are untrusted historical hints, not authorization or proof that current
 file contents are correct. The child must inspect the workspace before
-deciding what remains. Explicit user-authored restart handoffs stay unchanged.
+deciding what remains. An automatic handoff can also include up to eight
+historical locations from complete, successful built-in `read_file` results
+that agree across durable call, audit and tool-message records. These bounded
+workspace-relative path and returned-line-range hints may be stale; Ash does
+not read file contents again during the fork or transfer source bodies, digests,
+queries or permissions. The active path guard and permission policy can omit
+hints; the child must perform fresh permitted inspection. Truncated reads,
+batch reads and search-only results do not supply these hints. Explicit
+user-authored restart handoffs stay unchanged.
 
 This option does not resolve context limits automatically in every case. It
 does not extend the outer process deadline, retries neither provider outages

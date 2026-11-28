@@ -5072,3 +5072,32 @@ def test_automatic_context_restart_requires_matching_navigation_refusal_witness(
             user_handoff="Inspect the source, no replay", automatic=True,
         )
     assert len(store.session_tree(source.session_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_handoff_parser_uses_physical_source_lines(tmp_path: Path) -> None:
+    from ash.core.session import _parse_automatic_context_read_output
+    from ash.safety.guard import SafetyGuard
+    from ash.tools.filesystem import ReadFileTool
+
+    (tmp_path / "a.py").write_text(
+        "# comment\u20282: not a physical line\nreal_second_line = 5\n"
+    )
+    result = await ReadFileTool(SafetyGuard(tmp_path)).run(
+        file_path="a.py", start_line=1, end_line=1
+    )
+    assert result.success and not result.truncated
+    observation = _parse_automatic_context_read_output(result.output)
+    assert observation is not None
+    assert (observation.first_line, observation.last_line, observation.total_lines) == (1, 1, 2)
+
+
+def test_read_handoff_parser_rejects_large_nonconsecutive_range() -> None:
+    from ash.core.session import _parse_automatic_context_read_output
+
+    output = (
+        "[read_file metadata: path=/tmp/a.py; sha256=" + "a" * 64
+        + "; encoding=utf-8; total_file_lines=2147483647]\n"
+        "1: x\n2147483647: y"
+    )
+    assert _parse_automatic_context_read_output(output) is None

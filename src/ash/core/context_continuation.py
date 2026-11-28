@@ -143,12 +143,25 @@ async def run_with_context_continuation(
                     "continuing; no prior tool calls or approvals are "
                     "authorized for replay."
                 )
+                from ash.tools.filesystem import ReadFileTool
+
+                read_tool = getattr(loop, "tools", {}).get("read_file")
+                evidence_guard = (
+                    loop.safety_guard
+                    if type(read_tool) is ReadFileTool
+                    and read_tool.safety_guard is loop.safety_guard
+                    else None
+                )
                 try:
                     child = loop.session_store.restart_context_session(
                         parent.session_id,
                         expected_project_path=loop.project_root,
                         user_handoff=handoff,
                         automatic=True,
+                        _automatic_context_evidence_guard=evidence_guard,
+                        _automatic_context_evidence_policy=(
+                            loop.permission_policy if evidence_guard is not None else None
+                        ),
                     )
                 except SessionForkConflictError:
                     if not allow_tool_free_finalization:
