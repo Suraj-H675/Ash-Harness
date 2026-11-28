@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -9,6 +10,7 @@ from ash.repo import repomap as repomap_module
 from ash.safety.guard import SafetyGuard
 from ash.tools.symbols import FindReferencesTool, FindSymbolTool
 from ash.tools.base import ToolOutputBudget
+from ash.tools.filesystem import ReadFileTool
 
 
 @pytest.fixture
@@ -420,3 +422,26 @@ async def test_structural_budget_preserves_locations_and_truncation(tmp_path, to
     assert refused.output == ""
     assert "Context budget" in refused.error
     assert (await tool.run(query="target", max_results=8)) == full
+
+
+@pytest.mark.asyncio
+async def test_symbol_range_can_drive_focused_read_and_refresh(tmp_path: Path) -> None:
+    path = tmp_path / "module.py"
+    original = "def target():\n    a = 1\n    return a\n\ndef neighbor():\n    return 'UNRELATED'\n"
+    path.write_text(original)
+    guard = SafetyGuard(tmp_path)
+    tool = FindSymbolTool(guard, RepoMap(tmp_path))
+    reader = ReadFileTool(guard)
+    for start, end in ((1, 3), (3, 6)):
+        if start == 3:
+            path.write_text("# shifted\n\n" + original.replace("    return a", "    a += 1\n    return a"))
+        hit = await tool.run(query="target", path_glob="module.py")
+        assert hit.success and not hit.truncated
+        found = re.fullmatch(r"module\.py:(\d+): function target \[python\] end_line=(\d+)", hit.output)
+        assert found is not None, hit.output
+        assert (int(found[1]), int(found[2])) == (start, end)
+        read = await reader.run(file_path="module.py", start_line=int(found[1]), end_line=int(found[2]))
+        assert read.success and not read.truncated
+        assert f"{start}: def target():" in read.output
+        assert f"{end}:     return a" in read.output
+        assert "UNRELATED" not in read.output

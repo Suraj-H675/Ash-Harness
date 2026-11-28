@@ -203,6 +203,10 @@ results before they enter protected history, including structural
 result retains whole location lines, an explicit context-limit marker and
 any repository-index incompleteness warning; it is not an exhaustive match
 list. Narrow the query or path glob when more locations are needed.
+For multi-line definitions, `find_symbol` includes the indexed `end_line`
+so a subsequent read can select its full line range rather than guessing
+a fixed window. Locations are navigation hints; read current source before
+editing, and honor any read truncation or continuation marker.
 This result-budgeting change does not expand the automatic context handoff
 allowlist. At effective input limits of
 at least 24,576 tokens, it also reserves additional room based on recent

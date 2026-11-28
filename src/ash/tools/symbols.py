@@ -77,7 +77,8 @@ class FindSymbolTool(BaseTool):
         "workspace Tree-sitter index. It covers supported parser languages only; "
         "a clean miss does not cover unsupported extensions. Multiple matches "
         "are ambiguous candidates; check all returned locations before assuming "
-        "a unique definition."
+        "a unique definition. Multi-line definitions include indexed end_line for focused reads; "
+        "re-read source before editing."
     )
     args_schema = SymbolQueryArgs
 
@@ -101,9 +102,10 @@ class FindSymbolTool(BaseTool):
         for item in matches:
             path = self._relative_path(item.file_path)
             parent = f" in {item.parent}" if item.parent else ""
+            end = f" end_line={item.end_line}" if item.end_line > item.start_line else ""
             lines.append(
                 f"{path}:{item.start_line}: {item.kind} {item.name}{parent} "
-                f"[{item.language}]"
+                f"[{item.language}]{end}"
             )
         return _structural_result(
             lines, f"No definitions found{scope} for {args.query!r}.",
