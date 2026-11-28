@@ -198,7 +198,13 @@ request larger `max_chars` values (up to the existing hard limit) when a
 fuller inspection is actually necessary. This is a context-economy default,
 not a proven increase in independent coding benchmark pass rates.
 For opaque reasoning history, Ash budgets built-in read-only navigation
-results before they enter protected history. At effective input limits of
+results before they enter protected history, including structural
+`find_symbol` and `find_references` location lists. A shortened structural
+result retains whole location lines, an explicit context-limit marker and
+any repository-index incompleteness warning; it is not an exhaustive match
+list. Narrow the query or path glob when more locations are needed.
+This result-budgeting change does not expand the automatic context handoff
+allowlist. At effective input limits of
 at least 24,576 tokens, it also reserves additional room based on recent
 assistant-message sizes for a possible failed edit, repair and verification.
 The additional margin is bounded and may shorten or refuse navigation sooner;

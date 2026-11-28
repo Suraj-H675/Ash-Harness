@@ -8,6 +8,7 @@ from ash.repo.repomap import RepoMap
 from ash.repo import repomap as repomap_module
 from ash.safety.guard import SafetyGuard
 from ash.tools.symbols import FindReferencesTool, FindSymbolTool
+from ash.tools.base import ToolOutputBudget
 
 
 @pytest.fixture
@@ -385,3 +386,37 @@ def test_ranked_new_active_file_marks_index_incomplete(tmp_path: Path) -> None:
     active.write_text("def added(): pass\n")
     repo_map.rank([active])
     assert repo_map.index_incomplete
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_class", [FindSymbolTool, FindReferencesTool])
+async def test_structural_budget_preserves_locations_and_truncation(tmp_path, tool_class):
+    for index in range(12):
+        (tmp_path / f"module_{index:02}.py").write_text(
+            "def target(): pass\ndef caller(): return target()\n"
+        )
+    # Deliberately incomplete index, to distinguish a bounded prefix from
+    # exhaustive search. The requested match limit is separate from it.
+    tool = tool_class(SafetyGuard(tmp_path), RepoMap(tmp_path, max_files=9))
+    full = await tool.run(query="target", max_results=8)
+    assert full.success and full.truncated
+    assert "Repository index incomplete" in full.output
+    original_lines = [line for line in full.output.splitlines() if line.startswith("module_")]
+    assert len(original_lines) == 8
+    limit = 350
+    budget = ToolOutputBudget(accepts=lambda r: len(r.output) <= limit, can_dispatch=True)
+    with tool.output_budget_context(budget):
+        bounded = await tool.run(query="target", max_results=8)
+    assert bounded.success and bounded.truncated
+    assert len(bounded.output) <= limit
+    assert "Repository index incomplete" in bounded.output
+    assert "context budget truncated structural results" in bounded.output
+    assert "requested result limit also reached" in bounded.output
+    lines = [line for line in bounded.output.splitlines() if line.startswith("module_")]
+    assert 0 < len(lines) < len(original_lines)
+    assert lines == original_lines[:len(lines)]
+    with tool.output_budget_context(ToolOutputBudget(accepts=lambda r: False, can_dispatch=True)):
+        refused = await tool.run(query="target")
+    assert not refused.success
+    assert refused.output == ""
+    assert "Context budget" in refused.error
+    assert (await tool.run(query="target", max_results=8)) == full

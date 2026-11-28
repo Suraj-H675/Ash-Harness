@@ -9,7 +9,13 @@ from pydantic import BaseModel, Field
 
 from ash.repo.repomap import RepoMap
 from ash.safety.guard import SafetyGuard
-from ash.tools.base import BaseTool, ToolExecutionContract, ToolResult, count_output_tokens
+from ash.tools.base import (
+    BaseTool,
+    ToolExecutionContract,
+    ToolOutputBudget,
+    ToolResult,
+    count_output_tokens,
+)
 
 
 class SymbolQueryArgs(BaseModel):
@@ -30,6 +36,37 @@ def _incomplete_index_note(incomplete: bool) -> str:
         "\n[Repository index incomplete: some source files may not have been indexed. "
         "Use search_text or glob_files to search beyond the index.]"
     )
+
+
+def _structural_result(
+    lines: list[str],
+    empty_message: str,
+    *,
+    truncated: bool,
+    incomplete: bool,
+    budget: ToolOutputBudget | None,
+) -> ToolResult:
+    """Bound whole location lines before they enter protected tool history."""
+
+    def build(selected: list[str], context_limited: bool) -> ToolResult:
+        output = "\n".join(selected) if lines else empty_message
+        output += _incomplete_index_note(incomplete)
+        if context_limited:
+            note = "[context budget truncated structural results"
+            if truncated:
+                note += "; requested result limit also reached"
+            note += "; narrow the query or path_glob to continue.]"
+            output += ("\n" if output else "") + note
+        return ToolResult(
+            success=True,
+            output=output,
+            token_count=count_output_tokens(output),
+            truncated=truncated or incomplete or context_limited,
+        )
+
+    if budget is not None:
+        return budget.fit_lines(lines, build)
+    return build(lines, False)
 
 
 class FindSymbolTool(BaseTool):
@@ -59,25 +96,18 @@ class FindSymbolTool(BaseTool):
         truncated = len(matches) > args.max_results
         matches = matches[: args.max_results]
         incomplete = self.repo_map.query_incomplete(args.path_glob)
-        if not matches:
-            scope = " in indexed files" if incomplete else ""
-            output = f"No definitions found{scope} for {args.query!r}."
-        else:
-            lines: list[str] = []
-            for item in matches:
-                path = self._relative_path(item.file_path)
-                parent = f" in {item.parent}" if item.parent else ""
-                lines.append(
-                    f"{path}:{item.start_line}: {item.kind} {item.name}{parent} "
-                    f"[{item.language}]"
-                )
-            output = "\n".join(lines)
-        output += _incomplete_index_note(incomplete)
-        return ToolResult(
-            success=True,
-            output=output,
-            token_count=count_output_tokens(output),
-            truncated=truncated or incomplete,
+        scope = " in indexed files" if incomplete else ""
+        lines: list[str] = []
+        for item in matches:
+            path = self._relative_path(item.file_path)
+            parent = f" in {item.parent}" if item.parent else ""
+            lines.append(
+                f"{path}:{item.start_line}: {item.kind} {item.name}{parent} "
+                f"[{item.language}]"
+            )
+        return _structural_result(
+            lines, f"No definitions found{scope} for {args.query!r}.",
+            truncated=truncated, incomplete=incomplete, budget=self.output_budget,
         )
 
     def _relative_path(self, path: str) -> str:
@@ -115,25 +145,18 @@ class FindReferencesTool(BaseTool):
         truncated = len(matches) > args.max_results
         matches = matches[: args.max_results]
         incomplete = self.repo_map.query_incomplete(args.path_glob)
-        if not matches:
-            scope = " in indexed files" if incomplete else ""
-            output = f"No references found{scope} for {args.query!r}."
-        else:
-            lines = [
-                (
-                    f"{self._relative_path(item.file_path)}:"
-                    f"{item.start_line}:{item.start_column}: {item.name} "
-                    f"[{item.language}]"
-                )
-                for item in matches
-            ]
-            output = "\n".join(lines)
-        output += _incomplete_index_note(incomplete)
-        return ToolResult(
-            success=True,
-            output=output,
-            token_count=count_output_tokens(output),
-            truncated=truncated or incomplete,
+        scope = " in indexed files" if incomplete else ""
+        lines = [
+            (
+                f"{self._relative_path(item.file_path)}:"
+                f"{item.start_line}:{item.start_column}: {item.name} "
+                f"[{item.language}]"
+            )
+            for item in matches
+        ]
+        return _structural_result(
+            lines, f"No references found{scope} for {args.query!r}.",
+            truncated=truncated, incomplete=incomplete, budget=self.output_budget,
         )
 
     def _relative_path(self, path: str) -> str:

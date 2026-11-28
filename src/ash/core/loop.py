@@ -6060,12 +6060,16 @@ class AshLoop:
         from ash.tools.filesystem import ReadFileTool, ReadFilesTool
         from ash.tools.search import GlobFilesTool, ListDirectoryTool, SearchTextTool
 
+        from ash.tools.symbols import FindReferencesTool, FindSymbolTool
+
         navigation_types = (
             ReadFileTool,
             ReadFilesTool,
             SearchTextTool,
             ListDirectoryTool,
             GlobFilesTool,
+            FindSymbolTool,
+            FindReferencesTool,
         )
         navigation_calls = [
             call
