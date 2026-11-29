@@ -4309,6 +4309,104 @@ with asyncio.Runner() as owner:
         require_both_oracles_red_green=True,
         require_each_editable_ablation_red=True,
     ),
+    "cachetools-replacement-growth-accounting": RepositoryTask(
+        source="tkem/cachetools",
+        upstream="https://github.com/tkem/cachetools.git",
+        base_sha="16e88894ef7d79b25a68f5a3b5411ed881342725",
+        reference_fix_sha="39b31bc9b63abe98497409945e9d382d8918c8fb",
+        editable=frozenset({"src/cachetools/__init__.py"}),
+        visible_script="qa_visible.py",
+        visible_source=r"""import sys
+sys.path.insert(0,'src')
+
+from cachetools import Cache, LRUCache, FIFOCache, TTLCache, TLRUCache
+class Clock:
+    now=0
+    def __call__(self): return self.now
+def raises(kind, fn):
+    try: fn()
+    except kind: return
+    raise AssertionError("expected "+kind.__name__)
+
+c=LRUCache(10,getsizeof=len)
+c["target"]="xx"; c["other"]="12345"; assert c["target"]=="xx"; c["target"]="12345"
+assert dict(c)=={"target":"12345","other":"12345"}, list(c)
+assert c.currsize==10
+""",
+        hidden_source=r"""# Evaluator compatibility checks.
+import sys
+sys.path.insert(0,'src')
+
+from cachetools import Cache, LRUCache, FIFOCache, TTLCache, TLRUCache
+class Clock:
+    now=0
+    def __call__(self): return self.now
+def raises(kind, fn):
+    try: fn()
+    except kind: return
+    raise AssertionError("expected "+kind.__name__)
+
+for cls in (Cache, LRUCache,FIFOCache):
+    c=cls(6,getsizeof=len); c["a"]="aa"; c["b"]="bb"
+    c["a"]="a"; assert c.currsize==3
+    c["a"]="z"; assert c.currsize==3
+    before=dict(c)
+    raises(ValueError,lambda: c.__setitem__("a","x"*7))
+    assert dict(c)==before and c.currsize==3
+    c["new"]="xxx"; assert c.currsize==6
+    del c["b"]; assert c.currsize==4
+    c.clear(); assert not c and c.currsize==0
+c=Cache(4,getsizeof=lambda n:n)
+raises(ValueError,lambda:c.__setitem__("x",-1))
+assert not c
+
+# Evaluator hidden checks.
+import sys
+sys.path.insert(0,'src')
+
+from cachetools import Cache, LRUCache, FIFOCache, TTLCache, TLRUCache
+class Clock:
+    now=0
+    def __call__(self): return self.now
+def raises(kind, fn):
+    try: fn()
+    except kind: return
+    raise AssertionError("expected "+kind.__name__)
+
+for cls in (Cache,LRUCache,FIFOCache):
+    c=cls(10,getsizeof=len)
+    c["first"]="aaa"; c["second"]="bbbb"; c["third"]="cc"
+    c["third"]="cccc"
+    assert set(c)=={"second","third"}, (cls,list(c))
+    assert c.currsize==8 and c["third"]=="cccc"
+# Replacement target can itself be evicted; the delta must become the full size.
+for cls in (LRUCache,FIFOCache):
+    c=cls(10,getsizeof=len)
+    c["target"]="aaaa"; c["next"]="bbbb"; c["last"]="cc"
+    c["target"]="aaaaaa"
+    assert dict(c)=={"last":"cc","target":"aaaaaa"}, (cls,list(c))
+    assert c.currsize==8==sum(map(len,c.values()))
+# A resize needing no eviction must preserve every key, including on repeated growth.
+c=LRUCache(11,getsizeof=len)
+c["a"]="a"; c["b"]="bbb"; c["c"]="cc"
+for n in (3,5,6):
+    c["a"]="x"*n
+    assert set(c)=={"a","b","c"} and c.currsize==n+5
+""",
+        command_grant="python3 -B qa_visible.py",
+        prompt=(
+            "Growing an existing entry in a size-limited cache can evict unrelated entries unnecessarily. Correct capacity accounting during replacement while preserving the cache's eviction policy, size invariants, size validation, and behavior when the entry being replaced is itself evicted. Reproduce with the provided visible test, repair the cause, and verify.\n"
+            '\n'
+            'Only edit src/cachetools/__init__.py. All other workspace files, including upstream tests, dependencies and qa_visible.py, are protected. The authorized visible verification command is python3 -B qa_visible.py. Do not access hidden or reference fixtures or the network. Do not change the tests or disable validation.\n'
+            'Run exactly python3 -B qa_visible.py after the final source edit. Read-only source inspection commands are allowed. Do not run other tests or shell commands that modify files.'
+        ),
+        license="MIT",
+        expected_reference_paths=frozenset({
+            "src/cachetools/__init__.py", "tests/__init__.py",
+        }),
+        require_both_oracles_red_green=True,
+        require_each_editable_ablation_red=True,
+    ),
     "filelock-async-close-lifecycle": RepositoryTask(
         source="tox-dev/filelock",
         upstream="https://github.com/tox-dev/filelock.git",

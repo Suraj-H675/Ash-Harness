@@ -2670,3 +2670,26 @@ def test_filelock_async_close_lifecycle_frozen_contract() -> None:
     assert bench.hidden_oracle_sha256(task) == (
         "0d0bccdd83462f5780f6cf5da568ba8444e02b4d98e6ee0c23beda0c2b6d8e2a"
     )
+
+
+def test_cachetools_replacement_growth_frozen_contract() -> None:
+    task = bench.TASKS["cachetools-replacement-growth-accounting"]
+    assert task.base_sha == "16e88894ef7d79b25a68f5a3b5411ed881342725"
+    assert task.reference_fix_sha == "39b31bc9b63abe98497409945e9d382d8918c8fb"
+    assert task.editable == frozenset({"src/cachetools/__init__.py"})
+    assert not task.offline_only
+    assert task.runtime is None
+    assert task.require_both_oracles_red_green
+    assert task.require_each_editable_ablation_red
+    assert task.command_grant == "python3 -B qa_visible.py"
+    assert hashlib.sha256(task.visible_source.encode()).hexdigest() == (
+        "dcff22938853118595f26eca49f5812a38da7d9dde43fbe54c47db1efdfe4a61"
+    )
+    assert bench.hidden_oracle_sha256(task) == (
+        "bea9f610f9a996520ef87b4cb76cec1e77d299a8f7704dc8a206336b44816f05"
+    )
+    assert hashlib.sha256(task.prompt.encode()).hexdigest() == (
+        "9b6ba2a3b0bbf9a0b6dfab4b95cc171059acc5c77444cc32f0d33e6b76155147"
+    )
+    assert "# Evaluator compatibility checks." in task.hidden_source
+    assert "# Evaluator hidden checks." in task.hidden_source
