@@ -131,6 +131,8 @@ class StreamChunk(BaseModel):
     finalize the turn. ``prompt_tokens`` and
     ``completion_tokens`` are best-effort usage figures. Cache reads and
     writes are included in ``prompt_tokens`` and also exposed separately.
+    ``cache_read_tokens_reported`` distinguishes an explicitly reported counter
+    from an unavailable one on adapters that provide this provenance.
     """
 
     content: str = ""
@@ -140,6 +142,9 @@ class StreamChunk(BaseModel):
     completion_tokens: int = Field(default=0, ge=0, le=MAX_PROVIDER_USAGE_TOKENS)
     cache_read_tokens: int = Field(default=0, ge=0, le=MAX_PROVIDER_USAGE_TOKENS)
     cache_write_tokens: int = Field(default=0, ge=0, le=MAX_PROVIDER_USAGE_TOKENS)
+    # None is unknown (legacy/custom adapters); False means a reliable counter
+    # was not supplied, not an observed zero.
+    cache_read_tokens_reported: bool | None = None
     usage_source: Literal["provider", "estimated", "unavailable"] = "unavailable"
     stop_reason: str | None = Field(
         default=None,
@@ -267,6 +272,9 @@ class CompletionOutcome(BaseModel):
     completion_tokens: int = Field(0, ge=0, le=MAX_PROVIDER_USAGE_TOKENS)
     cache_read_tokens: int = Field(0, ge=0, le=MAX_PROVIDER_USAGE_TOKENS)
     cache_write_tokens: int = Field(0, ge=0, le=MAX_PROVIDER_USAGE_TOKENS)
+    # None is unknown (legacy/custom adapters); False means a reliable counter
+    # was not supplied, not an observed zero.
+    cache_read_tokens_reported: bool | None = None
     usage_source: Literal["provider", "estimated", "unavailable"] = "unavailable"
     stop_reason: str | None = Field(None, max_length=MAX_PROVIDER_STOP_REASON_CHARS)
     reasoning_blocks: list[dict[str, Any]] = Field(

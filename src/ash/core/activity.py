@@ -103,6 +103,7 @@ METRIC_EVENT_FIELDS = {
         "completion_tokens",
         "cache_read_tokens",
         "cache_write_tokens",
+        "cache_read_tokens_reported",
         "usage_source",
         "stop_category",
         "context_id",
@@ -442,6 +443,11 @@ def summarize_context_diagnostics(
             ),
             "cache_read_tokens": (
                 _nonnegative_int(outcome_event.get("cache_read_tokens"))
+                if outcome_event is not None
+                else None
+            ),
+            "cache_read_tokens_reported": (
+                _optional_bool(outcome_event.get("cache_read_tokens_reported"))
                 if outcome_event is not None
                 else None
             ),

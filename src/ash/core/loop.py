@@ -551,6 +551,7 @@ _OBSERVER_EVENT_FIELDS: dict[str, frozenset[str]] = {
             "completion_tokens",
             "cache_read_tokens",
             "cache_write_tokens",
+            "cache_read_tokens_reported",
             "usage_source",
             "stop_category",
             "credential_profile",
@@ -6741,6 +6742,7 @@ class AshLoop:
         completion_tokens = 0
         cache_read_tokens = 0
         cache_write_tokens = 0
+        cache_read_tokens_reported: bool | None = None
         usage_source: Literal["provider", "estimated", "unavailable"] = "unavailable"
         native_tool_calls_from_api: list[CanonicalToolCall] = []
         reasoning_blocks: list[dict[str, Any]] = []
@@ -7172,6 +7174,7 @@ class AshLoop:
                                     completion_tokens = chunk.completion_tokens
                                     cache_read_tokens = chunk.cache_read_tokens
                                     cache_write_tokens = chunk.cache_write_tokens
+                                    cache_read_tokens_reported = chunk.cache_read_tokens_reported
                                     usage_source = chunk.usage_source
                                 if usage_source == "unavailable" and any(
                                     (
@@ -7310,6 +7313,7 @@ class AshLoop:
                         completion_tokens = 0
                         cache_read_tokens = 0
                         cache_write_tokens = 0
+                        cache_read_tokens_reported = None
                         usage_source = "unavailable"
                         reasoning_blocks.clear()
                         provider_state.clear()
@@ -7392,6 +7396,7 @@ class AshLoop:
                     )
                     cache_read_tokens = 0
                     cache_write_tokens = 0
+                    cache_read_tokens_reported = False
                     usage_source = "estimated"
                 self.provider_circuit_breaker.record_success(self._provider_circuit_key)
                 configured_model = (
@@ -7419,6 +7424,10 @@ class AshLoop:
                         "completion_tokens": completion_tokens,
                         "cache_read_tokens": cache_read_tokens,
                         "cache_write_tokens": cache_write_tokens,
+                        **(
+                            {"cache_read_tokens_reported": cache_read_tokens_reported}
+                            if cache_read_tokens_reported is not None else {}
+                        ),
                         "usage_source": usage_source,
                         "stop_category": completion_stop_category(
                             terminal_stop_reason
@@ -7541,6 +7550,7 @@ class AshLoop:
             completion_tokens=completion_tokens,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_read_tokens_reported=cache_read_tokens_reported,
             usage_source=usage_source,
             stop_reason=terminal_stop_reason,
             reasoning_blocks=reasoning_blocks,

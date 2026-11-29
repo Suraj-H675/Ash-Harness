@@ -114,6 +114,43 @@ def test_responses_history_replays_reasoning_calls_and_outputs_in_order() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("details", "reported"),
+    [
+        (None, False),
+        (SimpleNamespace(), False),
+        (SimpleNamespace(cached_tokens=None), False),
+        (SimpleNamespace(cached_tokens=0, model_fields_set=set()), False),
+        (SimpleNamespace(cached_tokens=0, model_fields_set={"cached_tokens"}), True),
+        (SimpleNamespace(cached_tokens=0), True),
+    ],
+)
+async def test_chatgpt_cache_usage_distinguishes_missing_from_reported_zero(
+    details: Any, reported: bool,
+) -> None:
+    client = _Client([
+        _event("response.completed", response=SimpleNamespace(
+            usage=SimpleNamespace(input_tokens=20, output_tokens=5,
+                                  input_tokens_details=details),
+        )),
+    ])
+    provider = OpenAIChatGPTProvider(
+        "gpt-test",
+        auth_session=_AuthSession(),  # type: ignore[arg-type]
+        client_factory=lambda _token: client,
+    )
+    chunks = [
+        chunk async for chunk in provider.stream_chat(
+            [{"role": "user", "content": "hello"}]
+        )
+    ]
+    terminal = chunks[-1]
+    assert terminal.cache_read_tokens == 0
+    assert terminal.cache_read_tokens_reported is reported
+    assert terminal.usage_source == "provider"
+
+
+@pytest.mark.asyncio
 async def test_chatgpt_provider_enforces_preview_request_and_terminal_contract() -> None:
     reasoning = SimpleNamespace(
         type="reasoning",
@@ -198,6 +235,7 @@ async def test_chatgpt_provider_enforces_preview_request_and_terminal_contract()
     assert terminal.prompt_tokens == 20
     assert terminal.completion_tokens == 5
     assert terminal.cache_read_tokens == 3
+    assert terminal.cache_read_tokens_reported is True
     assert terminal.native_tool_calls is not None
     assert terminal.native_tool_calls[0].call_id == "call_1"
     assert terminal.provider_state == [
@@ -341,10 +379,19 @@ async def test_chatgpt_provider_reuses_one_http_pool_with_fresh_bearer_per_reque
     """Many coding turns must not reconnect, or retain expired bearer headers."""
     requests: list[str] = []
     pools: list[httpx.AsyncClient] = []
-    completions = (
-        b'data: {"type":"response.completed","response":{"usage":'
-        b'{"input_tokens":1,"output_tokens":1}}}\n\n'
-    )
+    usages = [
+        {"input_tokens": 2, "output_tokens": 1},
+        {"input_tokens": 2, "output_tokens": 1,
+         "input_tokens_details": {"cached_tokens": 0}},
+        {"input_tokens": 2, "output_tokens": 1,
+         "input_tokens_details": {"cached_tokens": 1}},
+    ]
+    completions = [
+        ("data: " + json.dumps({
+            "type": "response.completed", "response": {"usage": usage},
+        }) + "\n\n").encode()
+        for usage in usages
+    ]
 
     def on_request(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith('/responses')
@@ -352,7 +399,7 @@ async def test_chatgpt_provider_reuses_one_http_pool_with_fresh_bearer_per_reque
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            content=completions,
+            content=completions[len(requests) - 1],
         )
 
     def transport_factory(**kwargs: Any) -> httpx.AsyncClient:
@@ -379,13 +426,15 @@ async def test_chatgpt_provider_reuses_one_http_pool_with_fresh_bearer_per_reque
         "gpt-test", auth_session=RotatingAuth(),  # type: ignore[arg-type]
     )
     try:
-        for _ in range(3):
+        for expected_count, expected_reported in ((0, False), (0, True), (1, True)):
             chunks = [
                 chunk async for chunk in provider.stream_chat(
                     [{"role": "user", "content": "ping"}]
                 )
             ]
             assert chunks[-1].is_done
+            assert chunks[-1].cache_read_tokens == expected_count
+            assert chunks[-1].cache_read_tokens_reported is expected_reported
         assert requests == [
             "Bearer synthetic-access-token-1",
             "Bearer synthetic-access-token-2",

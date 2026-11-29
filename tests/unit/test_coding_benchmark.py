@@ -917,6 +917,7 @@ def test_coding_timeline_carries_context_retry_route_and_rejection_evidence() ->
                 prompt_tokens=900,
                 completion_tokens=30,
                 cache_read_tokens=200,
+                cache_read_tokens_reported=True,
                 cache_write_tokens=50,
             ),
             event(
@@ -956,6 +957,7 @@ def test_coding_timeline_carries_context_retry_route_and_rejection_evidence() ->
     assert completed_attempt["requested_route"] == "provider-a/model-a"
     assert completed_attempt["effective_route"] == "provider-b/model-b"
     assert completed_attempt["usage_source"] == "provider"
+    assert completed_attempt["cache_read_tokens_reported"] is True
     assert rejection["context_id"] == rejected_context_id
     assert rejection["dispatch_status"] == "not_dispatched"
     assert "PRIVATE_PROMPT" not in str(evidence)

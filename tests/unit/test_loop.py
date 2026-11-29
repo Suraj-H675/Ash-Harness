@@ -2248,9 +2248,11 @@ async def test_later_terminal_cannot_upgrade_truncated_tool_call(tmp_path) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("usage_in_tail", [False, True])
+@pytest.mark.parametrize("reported", [None, False, True])
 async def test_terminal_usage_tails_preserve_authoritative_accounting(
     tmp_path,
     usage_in_tail: bool,
+    reported: bool | None,
 ) -> None:
     class UsageTailProvider(ProviderABC):
         model_name = "usage-tail"
@@ -2263,7 +2265,8 @@ async def test_terminal_usage_tails_preserve_authoritative_accounting(
             usage = {
                 "prompt_tokens": 12,
                 "completion_tokens": 4,
-                "cache_read_tokens": 3,
+                "cache_read_tokens": 3 if reported is not False else 0,
+                "cache_read_tokens_reported": reported,
                 "cache_write_tokens": 2,
                 "usage_source": "provider",
             }
@@ -2291,20 +2294,25 @@ async def test_terminal_usage_tails_preserve_authoritative_accounting(
 
     assert outcome.prompt_tokens == 12
     assert outcome.completion_tokens == 4
-    assert outcome.cache_read_tokens == 3
+    assert outcome.cache_read_tokens == (3 if reported is not False else 0)
+    assert outcome.cache_read_tokens_reported is reported
     assert outcome.cache_write_tokens == 2
     assert outcome.usage_source == "provider"
     completed = [
         event for event in ui.events if event["type"] == "model.request.completed"
     ]
     assert len(completed) == 1
+    if reported is None:
+        assert "cache_read_tokens_reported" not in completed[0]
+    else:
+        assert completed[0]["cache_read_tokens_reported"] is reported
     assert {field: completed[0][field] for field in (
         "prompt_tokens", "completion_tokens", "cache_read_tokens",
         "cache_write_tokens", "usage_source",
     )} == {
         "prompt_tokens": 12,
         "completion_tokens": 4,
-        "cache_read_tokens": 3,
+        "cache_read_tokens": 3 if reported is not False else 0,
         "cache_write_tokens": 2,
         "usage_source": "provider",
     }
@@ -2605,6 +2613,7 @@ async def test_missing_provider_usage_is_estimated_before_request_completion_eve
     ]
     assert len(completed) == 1
     assert completed[0]["usage_source"] == "estimated"
+    assert completed[0]["cache_read_tokens_reported"] is False
     assert completed[0]["prompt_tokens"] > 0
     assert completed[0]["completion_tokens"] == len("fixed")
     assert completed[0]["cache_read_tokens"] == 0

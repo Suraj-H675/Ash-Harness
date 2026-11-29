@@ -348,6 +348,19 @@ def _usage_value(usage: Any, name: str) -> int:
     return int(value or 0)
 
 
+def _cache_read_tokens_reported(details: Any) -> bool:
+    """Distinguish an explicit SDK counter from an absent/defaulted value."""
+    value = getattr(details, "cached_tokens", None)
+    if type(value) is not int or value < 0:
+        return False
+    fields = getattr(details, "model_fields_set", None)
+    # OpenAI SDK models can populate defaults for omitted fields. Plain
+    # attribute-based provider objects do not expose field-set metadata.
+    return fields is None or (
+        isinstance(fields, (set, frozenset)) and "cached_tokens" in fields
+    )
+
+
 async def stream_openai_responses(
     client: Any,
     *,
@@ -554,6 +567,7 @@ async def stream_openai_responses(
                     prompt_tokens=_usage_value(usage, "input_tokens"),
                     completion_tokens=_usage_value(usage, "output_tokens"),
                     cache_read_tokens=_usage_value(input_details, "cached_tokens"),
+                    cache_read_tokens_reported=_cache_read_tokens_reported(input_details),
                     cache_write_tokens=_usage_value(input_details, "cache_write_tokens"),
                     usage_source="provider" if usage is not None else "unavailable",
                     stop_reason="completed",
