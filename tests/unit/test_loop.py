@@ -8379,6 +8379,127 @@ async def test_repeated_read_reference_requires_exact_visible_current_turn_resul
         await loop.aclose()
 
 
+@pytest.mark.asyncio
+async def test_covered_source_range_reuse_requires_current_bytes_and_complete_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ash.tools import filesystem as filesystem_module
+
+    source = tmp_path / "source.py"
+    lines = [f"# source line {i}: " + "abcdef0123456789" * 4 for i in range(1, 81)]
+    lines[19] += "\u2028123: not a physical line"
+    original = "\n".join(lines) + "\n"
+    source.write_text(original, encoding="utf-8")
+    guard = SafetyGuard(tmp_path)
+    reader = ReadFileTool(guard)
+    store = SessionStore(tmp_path / "covered-read.db")
+    loop = AshLoop(
+        store, MockProvider(), guard, EventUI(), tmp_path,
+        tools={"read_file": reader},
+        config=AshConfig(max_context_tokens=65536, max_completion_tokens=4000),
+        safety_tier="auto_approve",
+    )
+    session = store.create_session(str(tmp_path), model="covered-read-test")
+    active_user = Message(role="user", content="inspect source", timestamp=datetime.now(timezone.utc))
+    session.messages.append(active_user)
+    loop.current_session = session
+    loop._turn_running = True
+    loop._active_turn_user_message = active_user
+    loop.turn_context = TurnContext(session_id=session.session_id, turn_id="covered-read")
+    reads = 0
+    original_read = filesystem_module.read_scoped_bytes
+
+    def counted_read(path, safety_guard, **kwargs):
+        nonlocal reads
+        reads += 1
+        return original_read(path, safety_guard, **kwargs)
+
+    monkeypatch.setattr(filesystem_module, "read_scoped_bytes", counted_read)
+
+    async def read(call_id, **kwargs):
+        args = {"file_path": "source.py", "max_chars": 8192, **kwargs}
+        call = {"call_id": call_id, "name": "read_file", "arguments": args}
+        session.messages.append(Message(
+            role="assistant", content="", timestamp=datetime.now(timezone.utc),
+            metadata={"tool_calls": [call]},
+        ))
+        return (await loop._execute_tool_calls([call], session, persist_tool_messages=True))[0]
+
+    def tool_message(call_id):
+        return next(m for m in session.messages if m.role == "tool" and m.metadata.get("call_id") == call_id)
+
+    try:
+        whole = await read("whole", start_line=1, end_line=60)
+        assert whole["success"] and not whole["truncated"]
+        full = tool_message("whole").content
+        subset = await read("subset", start_line=12, end_line=45)
+        assert subset["success"] and not subset["truncated"]
+        assert "lines 12-45 exactly matched" in subset["output"]
+        assert 'prior read_file call "whole"' in subset["output"]
+        assert hashlib.sha256(original.encode()).hexdigest() in subset["output"]
+        assert len(subset["output"]) < len(whole["output"]) // 5
+        assert reads == 2
+        assert tool_message("whole").content == full
+
+        # Fresh bytes alone are insufficient: the earlier visible wrapper
+        # must also be complete and must contain the identical source rows.
+        args = {"file_path": "source.py", "start_line": 12, "end_line": 45}
+        fresh_result = await reader.run(**args)
+        assert fresh_result.success and not fresh_result.truncated
+        anchor = tool_message("whole")
+        malformed = (
+            full.replace('"truncated": false', '"truncated": true', 1),
+            full.replace('"truncated": false', '"provider_preview_truncated": true, "truncated": false', 1),
+            full.replace('"success": true', '"success": false, "success": true', 1),
+            full.replace("12: # source line 12:", "12: # mismatched line 12:", 1),
+        )
+        assert all(content != full for content in malformed)
+        try:
+            for content in malformed:
+                anchor.content = content
+                assert loop._verified_prior_read_reference(
+                    session=session, tool=reader, call_arguments=args,
+                    result=fresh_result, original_result=fresh_result,
+                ) is None
+        finally:
+            anchor.content = full
+
+        # A reference cannot itself become a source anchor.
+        # Retain only the referenced output for this deliberately malformed history.
+        anchor = tool_message("whole")
+        session.messages.remove(anchor)
+        reread = await read("no-anchor", start_line=14, end_line=43)
+        assert "exactly matched" not in reread["output"]
+        assert "14: # source line 14:" in reread["output"]
+        session.messages.insert(session.messages.index(tool_message("subset")), anchor)
+
+        # Novel coverage or partial columns require real source rows.
+        novel = await read("novel", start_line=50, end_line=75)
+        assert "exactly matched" not in novel["output"]
+        assert "75: # source line 75:" in novel["output"]
+        partial = await read("partial-column", start_line=3, end_line=23, start_column=2)
+        assert "exactly matched" not in partial["output"]
+        assert "3 [column 2]:" in partial["output"]
+        truncated = await read("truncated", start_line=15, end_line=48, max_chars=500)
+        assert truncated["truncated"] and "exactly matched" not in truncated["output"]
+
+        # A change outside the requested range still changes the file digest.
+        source.write_text(original.replace(lines[-1], "# external edit outside range"))
+        changed = await read("changed", start_line=12, end_line=45)
+        assert "exactly matched" not in changed["output"]
+        assert "12: # source line 12:" in changed["output"]
+
+        # Compact-window behavior remains ordinary source output.
+        loop._config.max_context_tokens = 4096
+        compact = await read("small-window", start_line=14, end_line=43)
+        assert "exactly matched" not in compact["output"]
+        assert "14: # source line 14:" in compact["output"]
+        assert reads == 9
+    finally:
+        loop._turn_running = False
+        await loop.aclose()
+
+
 def test_failed_nested_instruction_refresh_falls_back_to_baseline(tmp_path: Path) -> None:
     baseline = tmp_path
     nested_a = tmp_path / "a"

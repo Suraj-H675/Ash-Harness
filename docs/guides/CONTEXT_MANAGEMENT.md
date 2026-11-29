@@ -193,8 +193,18 @@ Ordinary `read_file` calls default to **4,096 source characters**. This
 reduces the amount of source content retained in subsequent
 model requests, particularly when opaque provider reasoning state prevents
 history compaction. The result still includes numbered lines, file SHA-256,
-encoding and exact line/column continuation. Models and users may explicitly
-request larger `max_chars` values (up to the existing hard limit) when a
+encoding and exact line/column continuation.
+At larger effective input windows (at least 24,576 tokens), a fresh,
+complete whole-line read of a range already covered by an earlier complete
+current-turn read can instead return the current file metadata and an exact
+line-range reference. Ash still performs the scoped read, checks identical
+file metadata and source rows, and uses a reference only when it is shorter.
+Partial or truncated reads, new source coverage, changed files, and other
+turns do not use this range optimization. Earlier messages and provider
+replay state are not rewritten. Re-read before acting if the file may have
+changed; references are not valid evidence of a later file state.
+
+Models and users may explicitly request larger `max_chars` values (up to the existing hard limit) when a
 fuller inspection is actually necessary. This is a context-economy default,
 not a proven increase in independent coding benchmark pass rates.
 For opaque reasoning history, Ash budgets built-in read-only navigation

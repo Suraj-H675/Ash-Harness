@@ -9097,7 +9097,7 @@ class AshLoop:
         result: ToolResult,
         original_result: ToolResult,
     ) -> str | None:
-        """Return a short reference only when a full current read repeats visible text.
+        """Reference exact current bytes already visible in this active turn.
 
         This intentionally keeps no read cache. ``ReadFileTool`` has already
         performed its scoped read and digest check before this method runs.
@@ -9106,7 +9106,12 @@ class AshLoop:
         local history pruning.
         """
 
-        from ash.tools.filesystem import ReadFileTool
+        from ash.core.session import (
+            MAX_AUTOMATIC_CONTEXT_READ_MESSAGE_BYTES,
+            _parse_automatic_context_read_output,
+        )
+        from ash.json_utils import strict_json_loads
+        from ash.tools.filesystem import ReadFileArgs, ReadFileTool
 
         if type(tool) is not ReadFileTool:
             return None
@@ -9163,6 +9168,38 @@ class AshLoop:
         if active_turn_index is None:
             return None
 
+        # Keep the existing exact-result optimization for all windows. For
+        # larger windows also recognize a complete range contained in a
+        # previously returned full range, with identical file metadata and
+        # byte-for-byte numbered source rows. Never infer from hashes alone.
+        current_range = None
+        current_args = None
+        current_rows: list[str] = []
+        budget = self._resolve_request_token_budget()
+        if (
+            budget is not None
+            and budget.input_limit >= 24_576
+            and len(result.output) >= 512
+        ):
+            try:
+                current_args = ReadFileArgs.model_validate(call_arguments)
+            except (TypeError, ValueError):
+                pass
+            if current_args is not None and current_args.start_column == 1:
+                observation = _parse_automatic_context_read_output(result.output)
+                if (
+                    observation is not None
+                    and observation.first_line == current_args.start_line
+                    and observation.last_line == min(
+                        current_args.end_line
+                        if current_args.end_line is not None
+                        else observation.total_lines,
+                        observation.total_lines,
+                    )
+                ):
+                    current_range = observation
+                    current_rows = result.output.split("\n")
+
         prior_read_arguments: dict[str, dict[str, Any]] = {}
         for message in session.messages[active_turn_index + 1 :]:
             if message.role == "assistant":
@@ -9185,38 +9222,109 @@ class AshLoop:
             if message.role != "tool":
                 continue
             call_id = message.metadata.get("call_id")
-            if (
-                not isinstance(call_id, str)
-                or prior_read_arguments.get(call_id) != call_arguments
+            if not isinstance(call_id, str):
+                continue
+            prior_arguments = prior_read_arguments.get(call_id)
+            if prior_arguments is None or (
+                prior_arguments != call_arguments
+                and (
+                    current_range is None
+                    or current_args is None
+                    or prior_arguments.get("file_path") != current_args.file_path
+                )
             ):
                 continue
             try:
+                if (
+                    len(message.content.encode("utf-8"))
+                    > MAX_AUTOMATIC_CONTEXT_READ_MESSAGE_BYTES
+                    or "<!DOCTYPE" in message.content
+                    or "<!ENTITY" in message.content
+                ):
+                    continue
                 root = ElementTree.fromstring(message.content)
-                payload = json.loads(root.text or "")
-            except (ElementTree.ParseError, TypeError, ValueError):
+                payload = strict_json_loads(root.text or "")
+            except (ElementTree.ParseError, TypeError, ValueError, RecursionError):
                 continue
             if (
                 root.tag != "tool_response"
                 or root.attrib.get("name") != "read_file"
                 or root.attrib.get("call_id") != call_id
+                or len(root) != 0
                 or not isinstance(payload, dict)
+                or payload.get("provenance") != "untrusted_tool_output"
                 or payload.get("success") is not True
                 or payload.get("error") is not None
                 or payload.get("truncated") is not False
-                or payload.get("tool_response_truncated") is True
-                or payload.get("output") != result.output
+                or any(
+                    marker in payload and payload[marker] is not False
+                    for marker in (
+                        "tool_response_truncated",
+                        "provider_preview_truncated",
+                        "structured_metadata_truncated",
+                    )
+                )
+                or not isinstance(payload.get("output"), str)
             ):
                 continue
 
-            reference = (
-                "At the time of this fresh scoped read, output exactly "
-                "matched the complete, untruncated result of prior read_file "
-                f"call {json.dumps(call_id)}. That result is current-turn "
-                "evidence only; re-read before acting if the file may have "
-                "changed, and before use in a later turn."
+            previous_output = payload["output"]
+            freshness_note = (
+                " That result is current-turn evidence only; re-read before "
+                "acting if the file may have changed, and before use in a later turn."
             )
-            if len(reference.encode("utf-8")) >= len(result.output.encode("utf-8")):
-                return None
+            if prior_arguments == call_arguments and previous_output == result.output:
+                reference = (
+                    "At the time of this fresh scoped read, output exactly "
+                    "matched the complete, untruncated result of prior read_file "
+                    f"call {json.dumps(call_id)}." + freshness_note
+                )
+            elif current_range is not None and current_args is not None:
+                try:
+                    prior_args = ReadFileArgs.model_validate(prior_arguments)
+                except (TypeError, ValueError):
+                    continue
+                if prior_args.start_column != 1:
+                    continue
+                prior_range = _parse_automatic_context_read_output(previous_output)
+                if (
+                    prior_range is None
+                    or prior_range.path != current_range.path
+                    or prior_range.total_lines != current_range.total_lines
+                    or prior_range.first_line != prior_args.start_line
+                    or prior_range.last_line != min(
+                        prior_args.end_line
+                        if prior_args.end_line is not None
+                        else prior_range.total_lines,
+                        prior_range.total_lines,
+                    )
+                    or prior_range.first_line > current_range.first_line
+                    or prior_range.last_line < current_range.last_line
+                ):
+                    continue
+                previous_rows = previous_output.split("\n")
+                offset = current_range.first_line - prior_range.first_line + 1
+                if (
+                    previous_rows[0] != current_rows[0]
+                    or previous_rows[offset:offset + len(current_rows) - 1]
+                    != current_rows[1:]
+                ):
+                    continue
+                reference = (
+                    current_rows[0]
+                    + "\nAt the time of this fresh scoped read, lines "
+                    f"{current_range.first_line}-{current_range.last_line} exactly "
+                    "matched those lines in the complete, untruncated result of "
+                    f"prior read_file call {json.dumps(call_id)}."
+                    + freshness_note
+                )
+            else:
+                continue
+            if (
+                len(reference.encode("utf-8")) >= len(result.output.encode("utf-8"))
+                or count_output_tokens(reference) >= count_output_tokens(result.output)
+            ):
+                continue
             return reference
         return None
 
