@@ -18,7 +18,7 @@ emits new tool calls. A :class:`CircuitBreaker` halts the loop after
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 import fnmatch
@@ -6003,6 +6003,31 @@ class AshLoop:
             rewritten.append(replacement)
         return rewritten
 
+    def _navigation_projection_safe(self) -> bool:
+        """Only project read results across known middleware and empty hooks."""
+
+        from ash.core.checkpoints import FileCheckpointMiddleware
+        from ash.core.secret_middleware import SecretRedactionMiddleware
+        from ash.hooks.registry import HookRegistry
+        from ash.lsp.middleware import LSPDiagnosticsMiddleware
+
+        # Checkpointing and LSP diagnostics are inert for read-only tools.
+        # Secret redaction still runs and its output is budgeted separately.
+        builtin_middlewares = (
+            FileCheckpointMiddleware,
+            LSPDiagnosticsMiddleware,
+            SecretRedactionMiddleware,
+        )
+        if any(
+            type(middleware) not in builtin_middlewares
+            for middleware in self.tool_middlewares
+        ):
+            return False
+        hooks = self._active_hooks()
+        return hooks is None or (
+            type(hooks) is HookRegistry and not hooks.has_registered_hooks
+        )
+
     def _navigation_output_budgets(
         self,
         *,
@@ -6029,30 +6054,10 @@ class AshLoop:
         ):
             return {}
 
-        # The production CLI always attaches checkpoint and redaction
-        # middlewares. Only known built-ins have the proven semantics needed
-        # to project a navigation result before it becomes protected history:
-        # checkpointing and LSP diagnostics are inert for navigation, and
-        # secret redaction has a deterministic output transformation. Unknown
-        # middleware or configured hooks may change results or perform effects,
-        # so do not speculate about their pre/post-tool behavior.
-        from ash.core.checkpoints import FileCheckpointMiddleware
+        if not self._navigation_projection_safe():
+            return {}
         from ash.core.secret_middleware import SecretRedactionMiddleware
-        from ash.lsp.middleware import LSPDiagnosticsMiddleware
 
-        builtin_middlewares = (
-            FileCheckpointMiddleware,
-            LSPDiagnosticsMiddleware,
-            SecretRedactionMiddleware,
-        )
-        if any(
-            type(middleware) not in builtin_middlewares
-            for middleware in self.tool_middlewares
-        ):
-            return {}
-        hooks = self._active_hooks()
-        if hooks is not None and hooks.has_registered_hooks:
-            return {}
         redaction_enabled = any(
             type(middleware) is SecretRedactionMiddleware
             for middleware in self.tool_middlewares
@@ -8647,13 +8652,47 @@ class AshLoop:
                             else {}
                         ),
                     }
+                    reference_admission_context: ContextManager[None] = nullcontext()
+                    offered_reference: str | None = None
+                    if (
+                        navigation_budget is not None
+                        and self._navigation_projection_safe()
+                    ):
+                        from ash.tools.filesystem import ReadFileTool
+
+                        if type(tool) is ReadFileTool:
+                            def verified_reference(fresh_result: ToolResult) -> str | None:
+                                nonlocal offered_reference
+                                # The early path must not hide a transformation
+                                # that the real post-tool redactor would make.
+                                if redact_text(fresh_result.output) != fresh_result.output:
+                                    return None
+                                reference = self._verified_prior_read_reference(
+                                    session=session,
+                                    tool=tool,
+                                    call_arguments=arguments,
+                                    result=fresh_result,
+                                    original_result=fresh_result,
+                                )
+                                if (
+                                    reference is None
+                                    or redact_text(reference) != reference
+                                ):
+                                    return None
+                                offered_reference = reference
+                                return reference
+
+                            reference_admission_context = (
+                                tool.reference_admission_context(verified_reference)
+                            )
                     with tool.event_context(tool_context):
-                        tool_started = True
-                        result_dict = await _execute_tool_once(
-                            tool,
-                            deepcopy(arguments),
-                            output_budget=navigation_budget,
-                        )
+                        with reference_admission_context:
+                            tool_started = True
+                            result_dict = await _execute_tool_once(
+                                tool,
+                                deepcopy(arguments),
+                                output_budget=navigation_budget,
+                            )
                     tool_result = ToolResult(
                         success=result_dict["success"],
                         output=result_dict["output"],
@@ -8673,6 +8712,16 @@ class AshLoop:
                         image_blocks=result_dict.get("image_blocks", []),
                     )
                     pre_post_result = tool_result.model_copy(deep=True)
+                    # An offered reference may have failed budget admission.
+                    # Only skip the normal pass when the tool actually returned
+                    # it; treating an admitted reference as raw source could
+                    # create a reference to another reference.
+                    reference_already_admitted = (
+                        offered_reference is not None
+                        and pre_post_result.success
+                        and not pre_post_result.truncated
+                        and pre_post_result.output == offered_reference
+                    )
                     try:
                         if hooks is not None:
                             await hooks.fire_post_tool(
@@ -8715,7 +8764,12 @@ class AshLoop:
                             }
                         )
                         tool_result = ToolResult.model_validate(payload)
-                    if tool_started and tool_name == "read_file" and tool_result.success:
+                    if (
+                        tool_started
+                        and tool_name == "read_file"
+                        and tool_result.success
+                        and not reference_already_admitted
+                    ):
                         reference = self._verified_prior_read_reference(
                             session=session,
                             tool=tool,
@@ -9100,7 +9154,7 @@ class AshLoop:
         """Reference exact current bytes already visible in this active turn.
 
         This intentionally keeps no read cache. ``ReadFileTool`` has already
-        performed its scoped read and digest check before this method runs.
+        performed its fresh scoped read and digest check before this method runs.
         The earlier source result must still be present in this active turn's
         canonical transcript, where active-turn messages are protected from
         local history pruning.
@@ -9201,6 +9255,8 @@ class AshLoop:
                     current_rows = result.output.split("\n")
 
         prior_read_arguments: dict[str, dict[str, Any]] = {}
+        best_reference: str | None = None
+        best_reference_cost: tuple[int, int] | None = None
         for message in session.messages[active_turn_index + 1 :]:
             if message.role == "assistant":
                 calls = message.metadata.get("tool_calls")
@@ -9325,8 +9381,14 @@ class AshLoop:
                 or count_output_tokens(reference) >= count_output_tokens(result.output)
             ):
                 continue
-            return reference
-        return None
+            reference_cost = (
+                len(reference.encode("utf-8")),
+                count_output_tokens(reference),
+            )
+            if best_reference_cost is None or reference_cost < best_reference_cost:
+                best_reference = reference
+                best_reference_cost = reference_cost
+        return best_reference
 
     def _remember_repo_file(self, path: Path) -> None:
         """Keep a bounded least-recently-used list of files relevant to context."""

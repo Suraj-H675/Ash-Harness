@@ -8,6 +8,9 @@ import hashlib
 import re
 import sys
 from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -384,6 +387,25 @@ class ReadFileTool(BaseTool):
     )
     args_schema = ReadFileArgs
 
+    def __init__(self, safety_guard: SafetyGuard) -> None:
+        super().__init__(safety_guard)
+        self._reference_admission_context: ContextVar[
+            Callable[[ToolResult], str | None] | None
+        ] = ContextVar(f"read_reference_admission_{id(self)}", default=None)
+
+    @contextmanager
+    def reference_admission_context(
+        self,
+        callback: Callable[[ToolResult], str | None],
+    ) -> Iterator[None]:
+        """Offer a verified, cheaper evidence reference before result fitting."""
+
+        token = self._reference_admission_context.set(callback)
+        try:
+            yield
+        finally:
+            self._reference_admission_context.reset(token)
+
     def json_schema(self) -> dict[str, Any]:
         # Optional defaults are enforced by ReadFileArgs; omitting their schema
         # annotations keeps this always-visible tool compact on small models.
@@ -592,8 +614,24 @@ class ReadFileTool(BaseTool):
 
         result = build_result(args.max_chars)
         budget = self.output_budget
-        if budget is None or budget.accepts(result):
+        if budget is None:
             return result
+
+        if budget.accepts(result):
+            return result
+
+        reference_admission = self._reference_admission_context.get()
+        if reference_admission is not None and result.success and not result.truncated:
+            reference = reference_admission(result)
+            if isinstance(reference, str) and reference:
+                candidate = result.model_copy(
+                    update={
+                        "output": reference,
+                        "token_count": count_output_tokens(reference),
+                    }
+                )
+                if budget.accepts(candidate):
+                    return candidate
 
         nearest_rejected_limit = args.max_chars
         accepted_source_char_limit: int | None = None

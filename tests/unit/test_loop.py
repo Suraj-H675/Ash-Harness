@@ -29,6 +29,7 @@ from ash.tools.base import (
     ToolExecutionOutcome,
     ToolMiddleware,
     ToolMiddlewareSkip,
+    ToolOutputBudget,
     ToolResult,
 )
 from ash.config import AshConfig
@@ -8495,6 +8496,219 @@ async def test_covered_source_range_reuse_requires_current_bytes_and_complete_ev
         assert "exactly matched" not in compact["output"]
         assert "14: # source line 14:" in compact["output"]
         assert reads == 9
+    finally:
+        loop._turn_running = False
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_covered_range_reference_is_admitted_before_read_result_fitting(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.py"
+    lines = [
+        f"# source line {index}: " + "abcdef0123456789" * 5
+        for index in range(1, 81)
+    ]
+    original = "\n".join(lines) + "\n"
+    source.write_text(original, encoding="utf-8")
+    guard = SafetyGuard(tmp_path)
+    reader = ReadFileTool(guard)
+    loop = AshLoop(
+        SessionStore(tmp_path / "covered-range-budget.db"),
+        MockProvider(),
+        guard,
+        EventUI(),
+        tmp_path,
+        tools={"read_file": reader},
+        safety_tier="auto_approve",
+        config=AshConfig(
+            max_context_tokens=65_536,
+            max_completion_tokens=4_000,
+            workspace_root=tmp_path,
+            db_directory=tmp_path / "db",
+            memory_backend="off",
+        ),
+    )
+    session = loop.session_store.create_session(str(tmp_path))
+    active_user = Message(
+        role="user", content="inspect current source", timestamp=datetime.now(timezone.utc)
+    )
+    session.messages.append(active_user)
+    loop.current_session = session
+    loop._turn_running = True
+    loop._active_turn_user_message = active_user
+    loop.turn_context = TurnContext(session_id=session.session_id, turn_id="range-budget")
+
+    async def record_fresh_read(
+        call_id: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        result = await reader.run(**arguments)
+        assert result.success and not result.truncated
+        call = {"call_id": call_id, "name": "read_file", "arguments": arguments}
+        session.messages.append(
+            Message(
+                role="assistant",
+                content="",
+                timestamp=datetime.now(timezone.utc),
+                metadata={"tool_calls": [call]},
+            )
+        )
+        session.messages.append(
+            Message(
+                role="tool",
+                content=loop_module._render_tool_response(
+                    call_id,
+                    "read_file",
+                    {
+                        "success": result.success,
+                        "output": result.output,
+                        "error": result.error,
+                        "truncated": result.truncated,
+                        "token_count": result.token_count,
+                    },
+                ),
+                timestamp=datetime.now(timezone.utc),
+                metadata={"call_id": call_id},
+            )
+        )
+        return {**result.model_dump(mode="python"), "call_id": call_id}
+
+    async def budgeted_read(call_id: str, limit: int) -> dict[str, Any]:
+        arguments = {
+            "file_path": "source.py",
+            "start_line": 12,
+            "end_line": 45,
+            "max_chars": 8_192,
+        }
+        call = {"call_id": call_id, "name": "read_file", "arguments": arguments}
+        session.messages.append(
+            Message(
+                role="assistant", content="", timestamp=datetime.now(timezone.utc),
+                metadata={"tool_calls": [call]},
+            )
+        )
+        output_budget = ToolOutputBudget(
+            accepts=lambda result: len(result.output.encode("utf-8")) <= limit,
+            can_dispatch=True,
+        )
+        return (
+            await loop._execute_tool_calls(
+                [call],
+                session,
+                navigation_output_budgets={call_id: output_budget},
+                persist_tool_messages=True,
+            )
+        )[0]
+
+    try:
+        containing = await record_fresh_read(
+            "containing-range-reference-anchor-with-long-name",
+            {
+                "file_path": "source.py",
+                "start_line": 1,
+                "end_line": 60,
+                "max_chars": 8_192,
+            },
+        )
+        exact = await record_fresh_read(
+            "e1",
+            {
+                "file_path": "source.py",
+                "start_line": 12,
+                "end_line": 45,
+                "max_chars": 8_192,
+            },
+        )
+        assert len(containing["output"]) > len(exact["output"]) > 800
+
+        pressured = await budgeted_read("pressure-read", 800)
+        assert pressured["success"] is True
+        assert pressured["truncated"] is False
+        assert 'prior read_file call "e1"' in pressured["output"]
+        assert len(pressured["output"].encode("utf-8")) < 800
+
+        fitting = await budgeted_read("fitting-read", 5_000)
+        assert fitting["success"] is True
+        assert fitting["truncated"] is False
+        assert 'prior read_file call "e1"' in fitting["output"]
+        assert "containing-range-reference-anchor-with-long-name" not in fitting[
+            "output"
+        ]
+        assert len(fitting["output"].encode("utf-8")) < len(exact["output"])
+
+        hooks = HookRegistry()
+        hooks.register_lifecycle(LifecycleHook("tool_error", lambda _: None))
+        loop.hooks = hooks
+        hooked = await budgeted_read("hooked-pressure-read", 800)
+        assert hooked["truncated"] is True
+
+        loop.hooks = None
+        loop.tool_middlewares = [ToolMiddleware()]
+        middleware_result = await budgeted_read("middleware-pressure-read", 800)
+        assert middleware_result["truncated"] is True
+
+        from ash.core.checkpoints import FileCheckpointMiddleware
+        loop.tool_middlewares = [
+            FileCheckpointMiddleware(
+                loop.session_store, guard, lambda: (session.session_id, "range-budget"),
+            ),
+            SecretRedactionMiddleware(),
+        ]
+        production_result = await budgeted_read("builtin-pressure-read", 800)
+        assert production_result["success"] is True
+        assert production_result["truncated"] is False
+        assert 'prior read_file call "e1"' in production_result["output"]
+
+        # A short prior reference ID must not become a second-level anchor,
+        # even when another early-admitted reference is longer than that ID.
+        source.write_text(original.replace(lines[11], "# new source generation"))
+        long_anchor = "source-anchor-" + "a" * 350
+        await record_fresh_read(long_anchor, {
+            "file_path": "source.py", "start_line": 12,
+            "end_line": 45, "max_chars": 8_192,
+        })
+        short_reference = await budgeted_read("r", 800)
+        assert short_reference["success"] and not short_reference["truncated"]
+        assert f'prior read_file call "{long_anchor}"' in short_reference["output"]
+        repeated = await budgeted_read("repeat-pressure", 800)
+        assert repeated["success"] and not repeated["truncated"]
+        assert repeated["output"] == short_reference["output"]
+        assert 'prior read_file call "r"' not in repeated["output"]
+        saved = loop.session_store.load_session(session.session_id)
+        recorded = next(
+            call for call in saved.tool_calls if call.call_id == "repeat-pressure"
+        )
+        assert recorded.dispatched and recorded.success
+        assert recorded.result == repeated["output"]
+        visible = next(
+            item for item in loop._build_messages(session)
+            if item.get("tool_call_id") == "repeat-pressure"
+        )
+        assert json.loads(
+            loop_module.ElementTree.fromstring(visible["content"]).text
+        )["output"] == repeated["output"]
+
+        # An offered reference that is too large must still follow normal
+        # budget fitting rather than being treated as an admitted result.
+        rejected_reference = await budgeted_read("reference-too-large", 500)
+        assert rejected_reference["truncated"] is True
+        assert "exactly matched" not in rejected_reference["output"]
+        assert len(rejected_reference["output"].encode("utf-8")) <= 500
+
+        # An unsafe raw anchor is intentionally injected for this negative case.
+        # The early reference path may not conceal a real redaction transformation.
+        synthetic_secret = "sk-proj-" + "C" * 32
+        source.write_text(original.replace(lines[11], f"OPENAI_API_KEY={synthetic_secret}"))
+        await record_fresh_read("unsafe-raw-anchor", {
+            "file_path": "source.py", "start_line": 12,
+            "end_line": 45, "max_chars": 8_192,
+        })
+        redacted = await budgeted_read("redaction-required", 800)
+        assert redacted["truncated"] is True
+        assert "unsafe-raw-anchor" not in redacted["output"]
+        assert synthetic_secret not in redacted["output"]
     finally:
         loop._turn_running = False
         await loop.aclose()

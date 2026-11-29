@@ -199,8 +199,11 @@ complete whole-line read of a range already covered by an earlier complete
 current-turn read can instead return the current file metadata and an exact
 line-range reference. Ash still performs the scoped read, checks identical
 file metadata and source rows, and uses a reference only when it is shorter.
-Partial or truncated reads, new source coverage, changed files, and other
-turns do not use this range optimization. Earlier messages and provider
+If context budgeting would otherwise shorten an available complete read,
+Ash can fit the verified reference first when the built-in middleware and
+hook configuration permit it without hiding a redaction transformation.
+Partial or already truncated source reads, new source coverage, changed
+files, and other turns do not use this range optimization. Earlier messages and provider
 replay state are not rewritten. Re-read before acting if the file may have
 changed; references are not valid evidence of a later file state.
 
