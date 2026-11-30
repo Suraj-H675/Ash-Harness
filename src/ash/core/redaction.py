@@ -799,7 +799,9 @@ _NUMERIC_ONLY_CONTEXT_FIELDS = frozenset(
         "requested_completion_limit",
     }
 )
-_BOOLEAN_ONLY_CONTEXT_FIELDS = frozenset({"opaque_transport_estimate_enabled"})
+_BOOLEAN_ONLY_CONTEXT_FIELDS = frozenset(
+    {"opaque_transport_estimate_enabled", "cache_read_tokens_reported"}
+)
 _USAGE_TOKEN_FIELD = re.compile(
     r"^(?:(?:prompt|completion|input|output|total|estimated|cached|cache|"
     r"context|max|agent|reasoning|turn|attachment|tool|used|added|before|after|"

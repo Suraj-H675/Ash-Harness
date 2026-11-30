@@ -15,7 +15,8 @@ from typing import Any, Callable
 
 import pytest
 
-from ash.core.session import StoredRuntimeEvent
+from ash.core.activity import summarize_context_diagnostics
+from ash.core.session import SessionStore, StoredRuntimeEvent
 
 
 _benchmark_path = Path(__file__).resolve().parents[2] / "devtools/coding_benchmark.py"
@@ -962,6 +963,70 @@ def test_coding_timeline_carries_context_retry_route_and_rejection_evidence() ->
     assert rejection["dispatch_status"] == "not_dispatched"
     assert "PRIVATE_PROMPT" not in str(evidence)
 
+
+@pytest.mark.parametrize(
+    ("reported", "count", "persisted", "diagnostic"),
+    [
+        (True, 0, True, True),
+        (True, 8, True, True),
+        (False, 0, False, False),
+        (None, 0, None, None),
+        ("synthetic-secret", 0, "[REDACTED]", None),
+        (1, 0, "[REDACTED]", None),
+        ({"access_token": "synthetic-secret"}, 0, "[REDACTED]", None),
+    ],
+)
+def test_persisted_cache_counter_provenance_reaches_diagnostics(
+    tmp_path: Path, reported: object, count: int,
+    persisted: object, diagnostic: bool | None,
+) -> None:
+    store = SessionStore(tmp_path / "cache-provenance.db")
+    session = store.create_session(str(tmp_path))
+    base = {
+        "session_id": session.session_id,
+        "context_id": "4d9f9581-212a-4e86-874f-dad6f1c580db",
+        "operation_id": "ff75ac39-52ca-467a-ad2b-44869fb0fe10",
+        "turn_id": "ee39f10b-e55e-45ab-8e78-254314350f91",
+        "attempt": 1,
+    }
+    events = [
+        {**base, "type": "model.request.started"},
+        {
+            **base,
+            "type": "model.request.completed",
+            "prompt_tokens": 20,
+            "completion_tokens": 2,
+            "cache_read_tokens": count,
+            "cache_read_tokens_reported": reported,
+            "usage_source": "provider",
+            "access_token": "synthetic-secret",
+            "unrelated_token_reported": True,
+        },
+    ]
+    assert store.save_runtime_events(events) == 2
+    rows = store.list_runtime_events(session.session_id)
+    completed = rows[-1].event
+    assert completed["cache_read_tokens_reported"] == persisted
+    assert type(completed["cache_read_tokens_reported"]) is type(persisted)
+    assert completed["cache_read_tokens"] == count
+    assert completed["access_token"] == "[REDACTED]"
+    assert completed["unrelated_token_reported"] == "[REDACTED]"
+    assert "synthetic-secret" not in str(completed)
+
+    timeline = summarize_operational_events(rows)["timeline"]
+    projected = next(
+        event for event in timeline if event["type"] == "model.request.completed"
+    )
+    assert projected["cache_read_tokens"] == count
+    if diagnostic is None:
+        assert "cache_read_tokens_reported" not in projected
+    else:
+        assert projected["cache_read_tokens_reported"] is diagnostic
+    request = summarize_context_diagnostics(
+        rows, session_id=session.session_id
+    )["request"]
+    assert request["cache_read_tokens_reported"] is diagnostic
+    assert request["cache_read_tokens"] == count
 
 def test_coding_timeline_measures_only_successful_terminal_requests_and_tools() -> None:
     def event(sequence: int, kind: str, **fields: object) -> StoredRuntimeEvent:
