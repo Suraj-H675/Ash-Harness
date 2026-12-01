@@ -40,8 +40,20 @@ Interactive commands:
 
 ```text
 /fork [message-count] [branch-name]
+/fork --task
+/rewind
 /tree
 ```
+
+Use `/fork --task` to find a recent user prompt and create a child containing
+the conversation before that task. The original conversation and workspace
+files remain unchanged. In a linear or screen-reader terminal, use the
+displayed message count with `/fork N`. Bare `/rewind` lists the same task
+boundaries without changing anything. Explicit `/rewind N` removes later
+transcript history; `/rewind N --files` additionally attempts to restore
+eligible direct file checkpoints. Neither operation reverses arbitrary shell
+commands or external effects. The list is bounded to recent prompts; a fork
+rechecks the boundary and rejects stale interactive selections.
 
 Top-level inspection:
 

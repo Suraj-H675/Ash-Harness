@@ -65,8 +65,8 @@ COMMANDS: tuple[SlashCommand, ...] = (
     ),
     SlashCommand(
         "fork",
-        "Fork the session at a message boundary",
-        "/fork [message-count] [branch-name]",
+        "Branch before a task or message boundary",
+        "/fork [--task | [message-count] [branch-name]]",
         aliases=("branch",),
     ),
     SlashCommand(
@@ -77,8 +77,8 @@ COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("tree", "Show the current session branch tree", "/tree"),
     SlashCommand(
         "rewind",
-        "Rewind transcript, optionally restoring direct file edits",
-        "/rewind <message-count> [--files]",
+        "Find tasks or rewind history and optional file checkpoints",
+        "/rewind [message-count [--files]]",
         aliases=("checkpoint",),
     ),
     SlashCommand("undo", "Undo Ash's latest direct file edits", "/undo"),

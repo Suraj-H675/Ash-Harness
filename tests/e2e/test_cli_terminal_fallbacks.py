@@ -325,6 +325,145 @@ def test_first_run_does_not_prompt_when_stdout_is_redirected(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+def test_recovery_boundaries_are_discoverable_without_mutating_history(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from ash.core.session import Message
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    environment = _terminal_environment(home, workspace, model="lmstudio/local-model")
+    _set_workspace_trust(workspace, environment, trusted=False)
+    store = SessionStore(home / "db/sessions.db")
+    original = store.create_session(str(workspace), model="lmstudio/local-model")
+    now = datetime.now(timezone.utc)
+    for turn_id, prompt in (("first", "Inspect parser"), ("second", "Refactor parser")):
+        for role, content in (("user", prompt), ("assistant", "Completed fixture")):
+            store.save_message(
+                original.session_id, Message(role=role, content=content, timestamp=now),
+                turn_id=turn_id,
+            )
+    master, process = _open_pty_cli(
+        workspace, environment, args=("--session", original.session_id),
+    )
+    captured = bytearray()
+    try:
+        _read_until(master, process, captured, b"> ", timeout=30)
+        captured.clear()
+        os.write(master, b"/rewind\r")
+        _read_until(master, process, captured, b"Before task", timeout=5)
+        _read_until(master, process, captured, b"2  Refactor parser")
+        assert b"0  Inspect parser" in captured
+        assert b"/fork --task" in captured
+        assert b"files" in captured
+        captured.clear()
+        os.write(master, b"/fork --task\r")
+        _read_until(master, process, captured, b"2  Refactor parser")
+        assert len(store.list_sessions(project_path=str(workspace))) == 1
+        captured.clear()
+        os.write(master, b"/fork 2\r")
+        _read_until(master, process, captured, b"Forked")
+        os.write(master, b"/exit\r")
+        assert process.wait(timeout=10) == 0
+    finally:
+        _stop_pty_cli(master, process)
+    sessions = store.list_sessions(project_path=str(workspace))
+    assert len(sessions) == 2
+    child = next(s for s in sessions if s.session_id != original.session_id)
+    assert child.parent_session_id == original.session_id
+    assert child.message_count == 2
+    assert len(store.load_session(original.session_id).messages) == 4
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+def test_task_branch_picker_cancellation_and_selection(tmp_path: Path) -> None:
+    import codecs
+    from datetime import datetime, timezone
+
+    import pyte
+
+    from ash.core.session import Message
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    environment = _terminal_environment(home, workspace, model="lmstudio/local-model")
+    environment.update(TERM="xterm-256color", ASH_SCREEN_READER_MODE="false")
+    _set_workspace_trust(workspace, environment, trusted=False)
+    store = SessionStore(home / "db/sessions.db")
+    parent = store.create_session(str(workspace), model="lmstudio/local-model")
+    now = datetime.now(timezone.utc)
+    for turn, prompt, answer in (
+        ("first", "Inspect parser", "Initial analysis"),
+        ("second", "Refactor parser", "Later changes"),
+        ("third", "Verify parser", "Final verification"),
+    ):
+        for role, content in (("user", prompt), ("assistant", answer)):
+            store.save_message(parent.session_id, Message(
+                role=role, content=content, timestamp=now,
+            ), turn_id=turn)
+    file = workspace / "parser.py"
+    file.write_text("unchanged fixture\n")
+    revision = store.session_history_revision(parent.session_id)
+    master, process = _open_pty_cli(
+        workspace, environment, args=("--session", parent.session_id),
+    )
+    screen = pyte.Screen(columns=80, lines=24)
+    stream = pyte.Stream(screen)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def pump() -> None:
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                data = os.read(master, 65_536)
+            except OSError:
+                return
+            if data:
+                stream.feed(decoder.decode(data))
+
+    def expect(*markers: str, absent: str = "") -> None:
+        deadline = time.monotonic() + 15
+        while process.poll() is None and time.monotonic() < deadline:
+            pump()
+            frame = "\n".join(screen.display)
+            if all(marker in frame for marker in markers) and (not absent or absent not in frame):
+                return
+        pytest.fail(f"Missing {markers!r}: {screen.display!r}")
+
+    try:
+        expect("Final verification", "›")
+        os.write(master, b"/fork --task\r")
+        expect("Branch before task", "> Verify parser")
+        os.write(master, b"\x1b")
+        expect("Final verification", "›", absent="Branch before task")
+        assert len(store.list_sessions(project_path=str(workspace))) == 1
+        os.write(master, b"/fork --task\r")
+        expect("Branch before task")
+        os.write(master, b"Refactor")
+        expect("> Refactor parser")
+        os.write(master, b"\r")
+        expect("Initial analysis", "Forked", "›", absent="Branch before task")
+        sessions = store.list_sessions(project_path=str(workspace))
+        assert len(sessions) == 2
+        child = next(s for s in sessions if s.session_id != parent.session_id)
+        assert child.parent_session_id == parent.session_id and child.message_count == 2
+        assert store.session_history_revision(parent.session_id) == revision
+        assert file.read_text() == "unchanged fixture\n"
+        os.write(master, b"/exit")
+        expect("/exit")
+        os.write(master, b"\r")
+        deadline = time.monotonic() + 10
+        while process.poll() is None and time.monotonic() < deadline:
+            pump()
+        assert process.wait(timeout=2) == 0
+    finally:
+        _stop_pty_cli(master, process)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 def test_diff_inspects_worktree_without_model_or_git_mutation(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"

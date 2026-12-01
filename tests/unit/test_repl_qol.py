@@ -1036,3 +1036,28 @@ async def test_diff_is_local_read_only_and_reports_scope(
     assert "\x1b[31m" not in captured.out
     assert r"change \x1b[31m" in captured.out
     assert "Usage: /diff" in captured.err
+
+@pytest.mark.asyncio
+async def test_recovery_listing_is_read_only_and_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    store = SessionStore(tmp_path / "recovery.db")
+    parent = store.create_session(str(tmp_path), model="ollama/test-model")
+    secret = "sk-proj-abcdefghijklmnopqrstuvwxyz"
+    now = datetime.now(timezone.utc)
+    store.save_message(parent.session_id, Message(
+        role="user", content=f"Fix {secret}\x1b[2J", timestamp=now,
+    ))
+    revision = store.session_history_revision(parent.session_id)
+    turns = []
+    assert await _run_repl(
+        tmp_path, monkeypatch, iter(("/rewind", "/fork --task", "exit")),
+        session_store=store, current_session=store.load_session(parent.session_id),
+        turn_inputs=turns,
+    ) == 0
+    output = capsys.readouterr().out
+    assert "0  Fix [REDACTED]" in output
+    assert secret not in output and "\x1b[2J" not in output
+    assert not turns
+    assert store.session_history_revision(parent.session_id) == revision
+    assert len(store.list_sessions(project_path=str(tmp_path))) == 1

@@ -72,7 +72,7 @@ def test_unknown_command_suggests_close_match() -> None:
 def test_help_lists_core_session_commands() -> None:
     rendered = render_help()
     assert "/sessions [search QUERY|prune DAYS]" in rendered
-    assert "/rewind <message-count> [--files]" in rendered
+    assert "/rewind [message-count [--files]]" in rendered
     assert "/resume [session]" in rendered
     assert "/restart-context <handoff-for-next-turn>" in rendered
     assert "/compact-native" in rendered

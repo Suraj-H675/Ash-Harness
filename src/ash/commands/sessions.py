@@ -11,6 +11,7 @@ from ash.core.activity import summarize_operational_events
 from ash.core.redaction import redact_text, redact_value
 from ash.core.session import (
     SessionLineage,
+    SessionRecoveryPoint,
     SessionSearchHit,
     SessionStore,
     SessionSummary,
@@ -23,6 +24,28 @@ from ash.ui.safe_text import terminal_safe_text
 class StartupSessionSelection:
     session_id: str | None
     cancelled: bool = False
+
+
+def recovery_point_label(point: SessionRecoveryPoint) -> str:
+    text = terminal_safe_text(redact_text(point.prompt_excerpt), single_line=True)
+    text = text.strip() or "(empty prompt)"
+    return text[:160] + ("…" if len(text) > 160 else "")
+
+
+def render_recovery_points(points: tuple[SessionRecoveryPoint, ...]) -> str:
+    """Linear, non-mutating task discovery, including screen-reader mode."""
+    lines = ["Before task (messages to keep; up to 50 recent prompts):"]
+    if not points:
+        lines.append("No eligible task boundaries found.")
+    for point in points:
+        lines.append(f"{point.message_count}  {recovery_point_label(point)}")
+    lines.extend((
+        "Prefer /fork --task or /fork N: preserve the original conversation and files.",
+        "/rewind N removes later conversation history, not files.",
+        "/rewind N --files also attempts to restore eligible checkpointed edits.",
+        "Shell commands and external effects are not reversed by these commands.",
+    ))
+    return "\n".join(lines)
 
 
 def parse_session_retention_days(raw: str) -> int:

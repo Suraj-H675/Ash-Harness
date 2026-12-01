@@ -1282,6 +1282,11 @@ class SessionSearchHit(BaseModel):
     excerpt: str
 
 
+class SessionRecoveryPoint(BaseModel):
+    message_count: int
+    prompt_excerpt: str
+
+
 class SessionPreviewMessage(BaseModel):
     role: Role
     content: str
@@ -5601,6 +5606,58 @@ class SessionStore:
             if isinstance(value, dict):
                 reports.append(value)
         return reports
+
+    def recovery_points(
+        self, session_id: str, *, limit: int = 50,
+    ) -> tuple[str, tuple[SessionRecoveryPoint, ...]]:
+        """Preview recent prompt boundaries from one durable transcript snapshot.
+
+        Counts describe the prefix *before* a prompt, never a live context
+        window. The revision binds a later interactive fork to this snapshot.
+        """
+        if not 1 <= limit <= 100:
+            raise ValueError("recovery point limit must be between 1 and 100")
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            if conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,),
+            ).fetchone() is None:
+                raise KeyError(f"Session not found: {session_id}")
+            rows = conn.execute(
+                """
+                WITH ordered AS (
+                    SELECT role, turn_id,
+                           LAG(turn_id) OVER (ORDER BY message_id) AS previous_turn,
+                           ROW_NUMBER() OVER (ORDER BY message_id) - 1 AS prefix_count,
+                           CASE WHEN role = 'user' THEN SUBSTR(content, 1, 2048) END AS excerpt,
+                           CASE WHEN role = 'user' THEN
+                               CASE WHEN json_valid(metadata_json)
+                                    THEN json_extract(metadata_json, '$.steering')
+                                    ELSE 1 END
+                           END AS steering
+                    FROM messages WHERE session_id = ?
+                )
+                SELECT prefix_count, excerpt FROM ordered
+                WHERE role = 'user' AND COALESCE(steering, 0) = 0 AND (
+                    turn_id IS NULL OR previous_turn IS NULL OR turn_id <> previous_turn
+                )
+                ORDER BY prefix_count DESC LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+            points = []
+            for row in rows:
+                count = int(row["prefix_count"])
+                _, retained, removed = _message_boundary_rows(conn, session_id, count)
+                try:
+                    _validate_sql_fork_boundary(retained, removed)
+                except ValueError:
+                    continue
+                points.append(SessionRecoveryPoint(
+                    message_count=count, prompt_excerpt=str(row["excerpt"]),
+                ))
+            revision = self._session_history_revision_in_connection(conn, session_id)
+            return revision, tuple(points)
 
     def rewind_turn_ids(
         self,

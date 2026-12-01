@@ -2087,8 +2087,52 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     continue
                 try:
                     count: int | None = None
+                    revision: str | None = None
                     name_parts = arguments
-                    if arguments:
+                    if arguments == ["--task"]:
+                        from ash.commands.sessions import (
+                            recovery_point_label,
+                            render_recovery_points,
+                        )
+                        from ash.ui.picker import FilterPicker, PickerOption
+
+                        parent_id = loop.current_session.session_id
+                        revision, points = await asyncio.to_thread(
+                            loop.session_store.recovery_points, parent_id,
+                        )
+                        if not points or not prompt_input.supports_full_screen_ui:
+                            print(render_recovery_points(points), flush=True)
+                            continue
+                        picker = FilterPicker(
+                            "Branch before task",
+                            [
+                                PickerOption(
+                                    value=str(point.message_count),
+                                    label=recovery_point_label(point),
+                                    state=f"{point.message_count} kept",
+                                    description=(
+                                        "Keep the original conversation. "
+                                        "Files stay at their current versions; no file restore."
+                                    ),
+                                )
+                                for point in points
+                            ],
+                            hint="Recent tasks · Enter creates branch · Esc clear/back",
+                            theme=config.theme, no_color=config.no_color,
+                        )
+                        selected_point = await prompt_input.pick(picker)
+                        if not isinstance(selected_point, str):
+                            continue
+                        if selected_point not in {str(point.message_count) for point in points}:
+                            raise ValueError("Invalid recovery point")
+                        if loop.current_session.session_id != parent_id:
+                            raise ValueError("Active session changed; choose a task again")
+                        count = int(selected_point)
+                        name_parts = []
+                    elif arguments and arguments[0] == "--task":
+                        print(f"Usage: {command.usage}", file=sys.stderr, flush=True)
+                        continue
+                    elif arguments:
                         try:
                             count = int(arguments[0])
                         except ValueError:
@@ -2100,10 +2144,11 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                         expected_project_path=loop.project_root,
                         message_count=count,
                         branch_name=" ".join(name_parts),
+                        _expected_parent_revision=revision,
                     )
                     session = await loop.start_session(forked.session_id)
                     _sync_repl_model_config(config, loop)
-                except ValueError as exc:
+                except (KeyError, ValueError) as exc:
                     _print_classified_error(exc)
                     continue
                 loop.ui.load_session_transcript(session)
@@ -2184,6 +2229,18 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     )
                 continue
             if command.name == "rewind":
+                if loop.current_session is not None and not arguments:
+                    from ash.commands.sessions import render_recovery_points
+
+                    try:
+                        _, points = await asyncio.to_thread(
+                            loop.session_store.recovery_points, loop.current_session.session_id,
+                        )
+                    except (KeyError, ValueError) as exc:
+                        _print_classified_error(exc)
+                        continue
+                    print(render_recovery_points(points), flush=True)
+                    continue
                 with_files = arguments[1:] == ["--files"]
                 if (
                     loop.current_session is None

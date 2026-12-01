@@ -2927,6 +2927,74 @@ def test_native_checkpoint_rejects_permission_change_during_remote_compaction(
     assert len(store.session_tree(root.session_id)) == 1
 
 
+def test_recovery_points_skip_steering_and_preserve_full_durable_prefix(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "points.db")
+    parent = store.create_session(str(tmp_path))
+    now = datetime.now(timezone.utc)
+    for turn, role, content in (
+        ("first", "user", "First task"),
+        ("first", "assistant", "Working"),
+        ("first", "user", "Steering message"),
+        ("first", "assistant", "Done"),
+        ("second", "user", "Second task"),
+        ("second", "assistant", "Done"),
+        ("third", "user", "Third task"),
+        ("third", "assistant", "Done"),
+    ):
+        store.save_message(
+            parent.session_id, Message(
+                role=role, content=content, timestamp=now,
+                metadata={"steering": True} if content == "Steering message" else {},
+            ),
+            turn_id=turn,
+        )
+    revision, points = store.recovery_points(parent.session_id)
+    assert [(p.message_count, p.prompt_excerpt) for p in points] == [
+        (6, "Third task"), (4, "Second task"), (0, "First task")
+    ]
+    assert store.recovery_points(parent.session_id, limit=1)[1] == points[:1]
+    assert revision == store.session_history_revision(parent.session_id)
+    child = store.fork_session(
+        parent.session_id, expected_project_path=tmp_path, message_count=4,
+        _expected_parent_revision=revision,
+    )
+    assert len(child.messages) == 4
+    assert len(store.load_session(parent.session_id).messages) == 8
+    # Forked history loses original turn IDs but retains steering metadata.
+    assert [p.message_count for p in store.recovery_points(child.session_id)[1]] == [0]
+
+
+def test_recovery_point_stale_selection_fails_without_creating_child(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "points.db")
+    parent = store.create_session(str(tmp_path))
+    now = datetime.now(timezone.utc)
+    store.save_message(parent.session_id, Message(role="user", content="Task", timestamp=now))
+    revision, points = store.recovery_points(parent.session_id)
+    assert points[0].message_count == 0
+    store.save_message(parent.session_id, Message(role="assistant", content="Later", timestamp=now))
+    with pytest.raises(SessionForkConflictError, match="source session changed"):
+        store.fork_session(
+            parent.session_id, expected_project_path=tmp_path,
+            message_count=points[0].message_count, _expected_parent_revision=revision,
+        )
+    assert len(store.list_sessions(project_path=str(tmp_path))) == 1
+
+
+def test_recovery_point_refuses_split_tool_pair(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "points.db")
+    parent = store.create_session(str(tmp_path))
+    now = datetime.now(timezone.utc)
+    store.save_message(parent.session_id, Message(role="user", content="Task", timestamp=now))
+    store.save_message(parent.session_id, Message(
+        role="assistant", content="", timestamp=now,
+        metadata={"tool_calls": [{"id": "call-1"}]},
+    ))
+    store.save_message(parent.session_id, Message(
+        role="user", content="Not a complete boundary", timestamp=now,
+    ))
+    assert [p.message_count for p in store.recovery_points(parent.session_id)[1]] == [0]
+
+
 def test_session_fork_rejects_incomplete_tool_and_turn_boundaries(
     tmp_path: Path,
 ) -> None:
