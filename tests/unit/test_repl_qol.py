@@ -1003,6 +1003,6 @@ async def test_settings_shows_runtime_terminal_and_safety_preferences(
         "Token meter: on",
         "Sandbox: native",
         "Memory: sqlite",
-        "Run `ash config`",
+        "Run `ash config explain`",
     ):
         assert expected in output
