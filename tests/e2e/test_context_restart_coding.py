@@ -835,7 +835,10 @@ async def test_partial_edits_survive_interrupted_synthetic_remote_effect(
 
 
 @pytest.mark.asyncio
-async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: Path) -> None:
+@pytest.mark.parametrize("parent_edited", [True, False])
+async def test_opted_in_restart_after_harmless_navigation_rejections(
+    tmp_path: Path, parent_edited: bool,
+) -> None:
     """Ordinary coding mistakes must not turn a safe context restart into a dead end."""
     from ash.config import AshConfig
     from ash.core.checkpoints import FileCheckpointMiddleware
@@ -843,7 +846,11 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: P
     from ash.providers.replay_state import ProviderReplayCredentialIdentity
     from ash.safety.grants import ArgumentMatcher, MatchOperator, PermissionRule, RuleEffect
     from ash.tools.search import SearchTextTool
+    from ash.tools.patch import ApplyPatchTool
 
+    repeated = tmp_path / "repeated.py"
+    original = "def first():\n    return 1\n\ndef second():\n    return 1\n"
+    repeated.write_text(original)
     source_file = tmp_path / "module.py"
     source_file.write_text("VALUE = 1\n", encoding="utf-8")
     (tmp_path / "large.py").write_text("# source line\n" * 1500, encoding="utf-8")
@@ -884,22 +891,27 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: P
                     and "Original user coding task (preserved verbatim)"
                     in str(message.get("content", ""))
                 )
-                assert '["module.py"]' in child_handoff
-                assert (
-                    "do not prove current file contents or correctness"
-                    in child_handoff
-                )
+                if parent_edited:
+                    assert '["module.py"]' in child_handoff
+                    assert "do not prove current file contents or correctness" in child_handoff
+                else:
+                    assert "Recorded successful local-edit checkpoint paths" not in child_handoff
+                    assert "ambiguous-patch-first" not in history
                 self.child_requests += 1
-                assert source_file.read_text() == "VALUE = 2\n"
                 if self.child_requests == 1:
+                    assert source_file.read_text() == ("VALUE = 2\n" if parent_edited else "VALUE = 1\n")
                     calls = [{"id": "inspect-child", "name": "read_file",
                               "arguments": {"file_path": "module.py"}}]
-                elif self.child_requests == 2:
+                elif self.child_requests == 2 and not parent_edited:
+                    assert "VALUE = 1" in history
+                    calls = [{"id": "fresh-child-edit", "name": "apply_patch",
+                              "arguments": {"patch": "*** Begin Patch\n*** Update File: module.py\n@@\n-VALUE = 1\n+VALUE = 2\n*** End Patch"}}]
+                elif self.child_requests == (2 if parent_edited else 3):
                     assert "VALUE = 2" in history
                     calls = [{"id": "verify-child", "name": "run_command",
                               "arguments": {"command_line": command}}]
                 else:
-                    assert self.child_requests == 3 and "VERIFIED" in history
+                    assert self.child_requests == (3 if parent_edited else 4) and "VERIFIED" in history
                     yield StreamChunk(content="Verified after safe recovery.", is_done=True)
                     return
                 yield StreamChunk(native_tool_calls=calls, is_done=True)
@@ -908,7 +920,10 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: P
             self.parent_requests += 1
             n = self.parent_requests
             assert n < 20, "expected real context exhaustion"
-            if n == 1:
+            if n == 1 and not parent_edited:
+                calls = [{"id": "ambiguous-patch-first", "name": "apply_patch",
+                          "arguments": {"patch": "*** Begin Patch\n*** Update File: repeated.py\n@@\n-    return 1\n+    return 3\n*** End Patch"}}]
+            elif n == 1:
                 calls = [{"id": "edit-in-parent", "name": "replace_file_content",
                           "arguments": {"file_path": "module.py", "target_content": "VALUE = 1",
                                         "replacement_content": "VALUE = 2"}}]
@@ -918,13 +933,17 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: P
                          {"id": "invalid-regex", "name": "search_text",
                           "arguments": {"pattern": "("}},
                          {"id": "stale-edit", "name": "replace_file_content",
-                          "arguments": {"file_path": "module.py", "target_content": "VALUE = 1",
-                                        "replacement_content": "VALUE = 99"}}]
+                          "arguments": {"file_path": "module.py", "target_content": "VALUE = 404",
+                                        "replacement_content": "VALUE = 99"}},
+                         {"id": "ambiguous-patch", "name": "apply_patch",
+                          "arguments": {"patch": "*** Begin Patch\n*** Update File: repeated.py\n@@\n-    return 1\n+    return 2\n*** End Patch"}}]
             else:
                 calls = [{"id": f"read-{n}", "name": "read_file",
                           "arguments": {"file_path": "large.py", "max_chars": 16000}}]
             state = [{"type": "reasoning", "id": f"parent-state-{n}", "summary": [],
-                      "status": "completed", "encrypted_content": "Q" * 6300}]
+                      "status": "completed", "encrypted_content": "Q" * (
+                          90_000 if not parent_edited and n == 3 else 6300
+                      )}]
             self.states.append(state)
             yield StreamChunk(native_tool_calls=calls, provider_state=state, is_done=True)
 
@@ -935,6 +954,7 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: P
         store, provider, guard, HeadlessUI(output_format="text", stream=io.StringIO()),
         tmp_path, tools={"read_file": ReadFileTool(guard), "search_text": SearchTextTool(guard),
                          "replace_file_content": ReplaceFileContentTool(guard),
+                         "apply_patch": ApplyPatchTool(guard),
                          "run_command": RunCommandTool(guard, project_root=tmp_path)},
         config=AshConfig(model="custom/safe-completion-recovery", workspace_root=tmp_path,
                          db_directory=tmp_path / "db", memory_backend="off",
@@ -964,13 +984,28 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: P
         new = store.load_session(result.session_id)
         assert new.parent_session_id == old.session_id
         assert source_file.read_text() == "VALUE = 2\n"
-        assert sum(c.tool_name == "replace_file_content" and c.success is True for c in old.tool_calls) == 1
+        assert sum(c.tool_name == "replace_file_content" and c.success is True for c in old.tool_calls) == int(parent_edited)
+        if not parent_edited:
+            assert not any(c.tool_name in {"apply_patch", "replace_file_content"} and c.dispatched for c in old.tool_calls)
+            edits = [c for c in new.tool_calls if c.tool_name == "apply_patch"]
+            assert len(edits) == 1 and edits[0].success is True and edits[0].executed and edits[0].approved
+            assert edits[0].call_id == "fresh-child-edit"
         assert sum(c.tool_name == "run_command" and c.success is True for c in new.tool_calls) == 1
         assert not any(c.tool_name == "run_command" for c in old.tool_calls)
         assert all(not c.dispatched and not c.executed and not c.approved and c.success is False
                    for c in old.tool_calls if c.call_id in {"invalid-args", "invalid-regex"})
         assert any(c.tool_name == "read_file" and c.success is False and not c.dispatched
                    for c in old.tool_calls)
+        refused = next(c for c in old.tool_calls if c.call_id == "ambiguous-patch")
+        assert refused.success is False and not refused.approved and not refused.dispatched and not refused.executed
+        assert "exact_match_start_lines=2,5" in (refused.error or "")
+        assert "replace_file_edits" in (refused.error or "")
+        assert repeated.read_text() == original
+        witnesses = [e for e in store.list_audit_logs(old.session_id)
+                     if e.details.get("call_id") == "ambiguous-patch"]
+        assert len(witnesses) == 1
+        assert witnesses[0].details["automatic_context_safe_rejection"] == "model_patch_context"
+        assert witnesses[0].details["dispatched"] is False
         stale = next(c for c in old.tool_calls if c.call_id == "stale-edit")
         assert stale.approved and stale.success is False and not stale.dispatched and not stale.executed
         command_approvals = [a for a in store.list_audit_logs(new.session_id)

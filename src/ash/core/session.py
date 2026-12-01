@@ -6841,7 +6841,13 @@ class SessionStore:
                             details = witness.details if witness is not None else {}
                             marker = details.get("automatic_context_safe_rejection")
                             if not (
-                                row["tool_name"] in AUTOMATIC_CONTEXT_NAVIGATION_TOOLS
+                                (
+                                    row["tool_name"] in AUTOMATIC_CONTEXT_NAVIGATION_TOOLS
+                                    or (
+                                        row["tool_name"] == "apply_patch"
+                                        and marker == "model_patch_context"
+                                    )
+                                )
                                 and row["approved"] == row["dispatched"] == row["executed"] == 0
                                 and row["success"] == 0
                                 and row["result"] is None
@@ -6856,6 +6862,7 @@ class SessionStore:
                                 and (
                                     marker in {"invalid_arguments", "navigation_budget"}
                                     or (marker == "invalid_search" and row["tool_name"] == "search_text")
+                                    or (marker == "model_patch_context" and row["tool_name"] == "apply_patch")
                                 )
                                 and details.get("arguments") == json.loads(row["arguments_json"])
                                 and details.get("error") == row["error"]

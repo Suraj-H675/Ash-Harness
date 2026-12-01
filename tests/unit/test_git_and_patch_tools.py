@@ -2891,3 +2891,50 @@ async def test_model_patch_feedback_uses_original_header_for_long_path(
     assert f"Read {error.split(': hunk 1:', 1)[0]}" not in error
     assert len(error.encode("utf-8")) < 800
     assert target.read_bytes() == original
+
+@pytest.mark.asyncio
+async def test_ambiguous_model_patch_guides_a_revision_bound_edit_without_guessing(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    from ash.tools.filesystem import ReplaceFileEditsTool
+
+    first = tmp_path / "first.py"
+    repeated = tmp_path / "repeated.py"
+    first.write_text("VALUE = 1\n")
+    original = "def first():\n    return 1\n\ndef second():\n    return 1\n"
+    repeated.write_text(original)
+    guard = SafetyGuard(tmp_path)
+    tool = ApplyPatchTool(guard)
+    patch_text = (
+        "*** Begin Patch\n*** Update File: first.py\n@@\n-VALUE = 1\n+VALUE = 2\n"
+        "*** Update File: repeated.py\n@@\n-    return 1\n+    return 2\n*** End Patch"
+    )
+    # No Git command or diff construction is needed to identify the ambiguity.
+    with (
+        patch("ash.tools.patch._git_apply", side_effect=AssertionError("preflight spawned Git")),
+        patch("ash.tools.model_patch._unified_file_diff", side_effect=AssertionError("preflight generated diff")),
+    ):
+        refused = tool.preflight_model_context(patch=patch_text)
+    assert refused is not None and refused.success is False
+    assert "exact_match_start_lines=2,5" in (refused.error or "")
+    assert "replace_file_edits" in (refused.error or "")
+    digest = hashlib.sha256(repeated.read_bytes()).hexdigest()
+    assert "current_sha256=" + digest in (refused.error or "")
+    assert first.read_text() == "VALUE = 1\n" and repeated.read_text() == original
+    edits = ReplaceFileEditsTool(guard)
+    arguments = {
+        "file_path": "repeated.py",
+        "expected_sha256": digest,
+        "edits": [{"start_line": 5, "end_line": 5, "target_content": "    return 1",
+                   "replacement_content": "    return 2"}],
+    }
+    result = await edits.run(**arguments)
+    assert result.success, result.error
+    assert repeated.read_text() == original.replace("def second():\n    return 1", "def second():\n    return 2")
+    assert first.read_text() == "VALUE = 1\n"
+    # A successful edit invalidates the old digest. Do not relocate it.
+    assert not (await edits.run(**arguments)).success
+    assert tool.preflight_model_context(patch=patch_text, dry_run=True) is None
+    assert tool.preflight_model_context(patch="*** Begin Patch\n*** Update File: ../outside.py\n@@\n-x\n+y\n*** End Patch") is None

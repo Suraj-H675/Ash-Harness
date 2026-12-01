@@ -555,6 +555,13 @@ of this invocation (including a tool-free final report, if used). It also
 records the task token budget and number of accounted sessions. It is not a
 claim about unobserved provider usage or independent external work.
 
+For already-allowed model-oriented patches, an exact built-in preflight
+may reject an ambiguous or stale hunk before approval or mutation. A
+durable, matching no-dispatch audit witness permits a fresh context
+window after exhaustion; ordinary dispatched failures, denied actions,
+custom middleware and approval callbacks do not acquire this witness.
+The previous patch is not replayed or automatically relocated.
+
 This option does not resolve context limits automatically in every case. It
 does not extend the outer process deadline, retries neither provider outages
 nor failed tests, and stops after the configured number of restarts. A

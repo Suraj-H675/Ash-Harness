@@ -9,6 +9,7 @@ Actual mutation and authorization remain owned by ApplyPatchTool.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from difflib import unified_diff
 from pathlib import Path
@@ -39,6 +40,10 @@ class _Operation:
     path: str
     additions: tuple[str, ...] = ()
     chunks: tuple[_Chunk, ...] = ()
+
+
+class ModelPatchContextError(ValueError):
+    """A rejected hunk against a scoped source snapshot, before mutation."""
 
 
 class _PatchContextMismatch(ValueError):
@@ -314,6 +319,12 @@ def _format_hunk_failure(
             f"Read {read_target} and add exact context until only one match remains; "
             "do not choose among matches automatically."
         )
+        if isinstance(reason, _PatchContextMismatch) and reason.positions:
+            next_step += (
+                " If prior source evidence identifies the intended range, use "
+                "replace_file_content or replace_file_edits with exact old text, "
+                "line bounds and expected_sha256=current_sha256."
+            )
     else:
         next_step = (
             f"Read {read_target} and rebuild this hunk with exact current context; "
@@ -356,7 +367,7 @@ def _updated_content(content: bytes, chunks: tuple[_Chunk, ...], *, path: str) -
             else:
                 raise ValueError("unanchored insertion; include an @@ anchor or context")
         except ValueError as exc:
-            raise ValueError(
+            raise ModelPatchContextError(
                 _format_hunk_failure(
                     exc,
                     path=path,
@@ -391,15 +402,14 @@ def _unified_file_diff(path: str, before: str | None, after: str | None) -> str:
     )
 
 
-def model_patch_as_unified_diff(
+def _model_patch_changes(
     operations: tuple[_Operation, ...],
     guard: SafetyGuard,
     *,
     max_source_bytes: int,
-) -> str:
-    """Read no-follow source snapshots and build one Git-checkable diff."""
+) -> Iterator[tuple[str, str | None, str | None]]:
+    """Validate bounded source snapshots without mutating the workspace."""
 
-    patches: list[str] = []
     cumulative_source_bytes = 0
     for operation in operations:
         path = guard.validate_mutation_path(operation.path)
@@ -425,10 +435,35 @@ def model_patch_as_unified_diff(
             )
         if before == after:
             raise ValueError(f"patch made no changes to {operation.path}")
-        patch = _unified_file_diff(operation.path, before, after)
+        yield operation.path, before, after
+
+
+def validate_model_patch_context(
+    operations: tuple[_Operation, ...],
+    guard: SafetyGuard,
+    *,
+    max_source_bytes: int,
+) -> None:
+    """Check exact hunks without the cost of constructing unified diffs."""
+    for _ in _model_patch_changes(
+        operations, guard, max_source_bytes=max_source_bytes
+    ):
+        pass
+
+
+def model_patch_as_unified_diff(
+    operations: tuple[_Operation, ...],
+    guard: SafetyGuard,
+    *,
+    max_source_bytes: int,
+) -> str:
+    """Read no-follow source snapshots and build one Git-checkable diff."""
+    patches: list[str] = []
+    for path, before, after in _model_patch_changes(
+        operations, guard, max_source_bytes=max_source_bytes
+    ):
+        patch = _unified_file_diff(path, before, after)
         if not patch:
-            raise ValueError(
-                f"patch cannot represent {operation.path} as a unified diff"
-            )
+            raise ValueError(f"patch cannot represent {path} as a unified diff")
         patches.append(patch)
     return "".join(patches)

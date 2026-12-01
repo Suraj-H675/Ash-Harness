@@ -5093,8 +5093,9 @@ def test_rename_unknown_session_fails(tmp_path: Path) -> None:
     "missing", "arguments", "error", "duplicate", "denial", "command", "dispatched",
     "contradictory", "wrong_kind",
 ])
+@pytest.mark.parametrize("kind", ["invalid_search", "model_patch_context"])
 def test_automatic_context_restart_requires_matching_navigation_refusal_witness(
-    tmp_path: Path, fault: str,
+    tmp_path: Path, fault: str, kind: str,
 ) -> None:
     from ash.core.checkpoints import recover_interrupted_turns
     from ash.safety.guard import SafetyGuard
@@ -5103,7 +5104,9 @@ def test_automatic_context_restart_requires_matching_navigation_refusal_witness(
     source = store.create_session(str(tmp_path))
     turn_id = "interrupted-coding"
     store.start_turn(source.session_id, turn_id, "Inspect the source")
-    tool = {"command": "run_command", "wrong_kind": "read_file"}.get(fault, "search_text")
+    tool = {"command": "run_command", "wrong_kind": "read_file"}.get(
+        fault, "apply_patch" if kind == "model_patch_context" else "search_text"
+    )
     args = {"command_line": "untrusted"} if fault == "command" else (
         {"file_path": "source.py"} if fault == "wrong_kind" else {"pattern": "("}
     )
@@ -5116,7 +5119,7 @@ def test_automatic_context_restart_requires_matching_navigation_refusal_witness(
     details = {
         "call_id": "rejected", "arguments": args if fault != "arguments" else {"pattern": "other"},
         "error": "invalid search" if fault != "error" else "different error",
-        "automatic_context_safe_rejection": "invalid_search", "dispatched": False,
+        "automatic_context_safe_rejection": kind, "dispatched": False,
     }
     if fault != "missing":
         for _ in range(2 if fault == "duplicate" else 1):

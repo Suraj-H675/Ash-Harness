@@ -8197,24 +8197,52 @@ class AshLoop:
                     and not self.ui.has_approval_callback
                 )
 
+            def can_attest_model_patch_rejection() -> bool:
+                from ash.tools.patch import ApplyPatchTool
+
+                return (
+                    self._safe_edit_preflight
+                    and type(tool) is ApplyPatchTool
+                    and tool_name == "apply_patch"
+                    and tool.name == tool_name
+                    and tool.safety_guard is self.safety_guard
+                    and _preapproved_record is None
+                    and not record.approved
+                    and self._navigation_projection_safe()
+                    and self.on_tool_approval is None
+                    and not self.ui.has_approval_callback
+                    and self.permission_policy.evaluate(
+                        tool_name, deepcopy(arguments)
+                    ).action == PolicyAction.ALLOW
+                )
+
             async def reject_invalid_call(
                 *,
                 error: str,
                 provider_error: str | None = None,
                 breaker_failure: bool = True,
-                navigation_rejection: Literal[
-                    "invalid_arguments", "invalid_search", "navigation_budget"
+                safe_rejection_kind: Literal[
+                    "invalid_arguments", "invalid_search", "navigation_budget",
+                    "model_patch_context",
                 ] | None = None,
             ) -> None:
                 """Persist a pre-dispatch refusal without granting approval."""
 
                 record.error = error
                 safe_rejection = (
-                    navigation_rejection is not None
-                    and can_attest_navigation_rejection()
-                    and self.permission_policy.evaluate(
-                        tool_name, deepcopy(arguments)
-                    ).action != PolicyAction.DENY
+                    (
+                        safe_rejection_kind == "model_patch_context"
+                        and can_attest_model_patch_rejection()
+                    )
+                    or (
+                        safe_rejection_kind in {
+                            "invalid_arguments", "invalid_search", "navigation_budget",
+                        }
+                        and can_attest_navigation_rejection()
+                        and self.permission_policy.evaluate(
+                            tool_name, deepcopy(arguments)
+                        ).action != PolicyAction.DENY
+                    )
                 )
                 if safe_rejection:
                     # The exact built-in never reached approval, tool hooks,
@@ -8238,7 +8266,7 @@ class AshLoop:
                         "arguments": record.arguments,
                         "error": record.error,
                         **({
-                            "automatic_context_safe_rejection": navigation_rejection,
+                            "automatic_context_safe_rejection": safe_rejection_kind,
                             "dispatched": False,
                         } if safe_rejection else {}),
                     },
@@ -8292,7 +8320,7 @@ class AshLoop:
                         f"Invalid tool arguments: {exc}",
                         fallback="Invalid tool arguments",
                     ),
-                    navigation_rejection="invalid_arguments",
+                    safe_rejection_kind="invalid_arguments",
                 )
                 continue
 
@@ -8323,7 +8351,7 @@ class AshLoop:
                     error=navigation_refusal,
                     provider_error=navigation_refusal,
                     breaker_failure=False,
-                    navigation_rejection="navigation_budget",
+                    safe_rejection_kind="navigation_budget",
                 )
                 continue
             if (
@@ -8339,9 +8367,22 @@ class AshLoop:
                             error=_bounded_durable_tool_error(
                                 invalid_pattern.error, fallback="Invalid search pattern"
                             ),
-                            navigation_rejection="invalid_search",
+                            safe_rejection_kind="invalid_search",
                         )
                         continue
+            if can_attest_model_patch_rejection():
+                from ash.tools.patch import ApplyPatchTool
+
+                assert type(tool) is ApplyPatchTool
+                refusal = tool.preflight_model_context(**deepcopy(arguments))
+                if refusal is not None:
+                    await reject_invalid_call(
+                        error=_bounded_durable_tool_error(
+                            refusal.error, fallback="Model patch context rejected"
+                        ),
+                        safe_rejection_kind="model_patch_context",
+                    )
+                    continue
             if tool_name in {
                 "write_file",
                 "replace_file_content",

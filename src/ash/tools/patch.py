@@ -35,7 +35,12 @@ from ash.tools.filesystem import (
     _decode_text_bytes,
     _python_syntax_advisory,
 )
-from ash.tools.model_patch import model_patch_as_unified_diff, parse_model_patch
+from ash.tools.model_patch import (
+    ModelPatchContextError,
+    model_patch_as_unified_diff,
+    parse_model_patch,
+    validate_model_patch_context,
+)
 
 
 class ApplyPatchArgs(BaseModel):
@@ -69,6 +74,34 @@ class ApplyPatchTool(BaseTool):
         "Model-oriented patches require unique context and do not support moves."
     )
     args_schema = ApplyPatchArgs
+
+    def preflight_model_context(self, **kwargs: Any) -> ToolResult | None:
+        """Attest only a model-hunk context failure, without subprocess or write.
+
+        Other failures, unified diffs and dry runs retain the ordinary tool
+        path. Passing this check grants no permission and does not replace the
+        fresh validation inside run().
+        """
+        args = ApplyPatchArgs(**kwargs)
+        if (
+            args.dry_run
+            or not args.patch.startswith("*** Begin Patch")
+            or len(args.patch.encode("utf-8")) > MAX_PATCH_BYTES
+        ):
+            return None
+        try:
+            operations = parse_model_patch(args.patch, self.safety_guard)
+            validate_model_patch_context(
+                operations, self.safety_guard, max_source_bytes=MAX_PATCH_BYTES
+            )
+        except ModelPatchContextError as exc:
+            return ToolResult(
+                success=False, output="",
+                error=f"Invalid patch: {exc}; no files changed by this patch.",
+            )
+        except (ValueError, SafetyViolation, ScopedIOError, OSError):
+            return None
+        return None
 
     async def run(self, **kwargs: Any) -> ToolResult:
         args = ApplyPatchArgs(**kwargs)

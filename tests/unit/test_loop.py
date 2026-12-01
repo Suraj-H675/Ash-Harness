@@ -14790,3 +14790,59 @@ async def test_clipped_read_can_anchor_only_fully_visible_fresh_lines(tmp_path: 
     finally:
         loop._turn_running = False
         await loop.aclose()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["allowed", "denied", "callback", "middleware", "custom", "disabled"])
+async def test_model_patch_preflight_witness_respects_effect_boundaries(tmp_path, case):
+    from ash.safety.grants import PermissionRule, RuleEffect
+    from ash.tools.patch import ApplyPatchTool
+
+    class CustomPatch(ApplyPatchTool):
+        pass
+
+    target = tmp_path / "repeated.py"
+    original = "def a():\n    return 1\n\ndef b():\n    return 1\n"
+    target.write_text(original)
+    guard = SafetyGuard(tmp_path)
+    store = SessionStore(tmp_path / "patch-refusal.db")
+    tool = CustomPatch(guard) if case == "custom" else ApplyPatchTool(guard)
+    approvals = []
+    async def approve(name, _arguments):
+        approvals.append(name)
+        return True
+    spy = SpyMiddleware()
+    loop = AshLoop(
+        store, MockProvider(), guard, EventUI(), tmp_path,
+        tools={tool.name: tool}, safety_tier="auto_approve",
+        on_tool_approval=approve if case == "callback" else None,
+        tool_middlewares=[spy] if case == "middleware" else None,
+    )
+    loop._safe_edit_preflight = case != "disabled"
+    if case == "denied":
+        loop.permission_policy.set_persistent_rules(
+            [PermissionRule.create(RuleEffect.DENY, "apply_patch")]
+        )
+    try:
+        session = await loop.start_session()
+        result = await loop.execute_tool("apply_patch", {
+            "patch": "*** Begin Patch\n*** Update File: repeated.py\n@@\n-    return 1\n+    return 2\n*** End Patch",
+        })
+        assert result["success"] is False
+        assert target.read_text() == original
+        record = store.load_session(session.session_id).tool_calls[-1]
+        marks = [a for a in store.list_audit_logs(session.session_id)
+                 if a.details.get("automatic_context_safe_rejection") == "model_patch_context"]
+        assert bool(marks) == (case == "allowed")
+        if case == "allowed":
+            assert record.success is False and not record.approved and not record.dispatched and not record.executed
+        elif case == "denied":
+            assert not record.approved and not record.dispatched
+            assert any(a.action_type == "safety_block" for a in store.list_audit_logs(session.session_id))
+        else:
+            assert record.approved and record.dispatched and record.executed
+        assert approvals == (["apply_patch"] if case == "callback" else [])
+        if case == "middleware":
+            assert spy.before_calls
+        assert not store.verify_audit_log(session.session_id)
+    finally:
+        await loop.aclose()
