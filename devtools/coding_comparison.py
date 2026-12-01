@@ -461,6 +461,26 @@ def compare(ash_dir: Path, codex_dir: Path) -> dict[str, Any]:
         and abs(codex_cli_seconds - codex_elapsed) <= 0.02
     )
 
+    # Historical receipts did not record the subprocess deadline. Preserve
+    # their existing grades, but never claim equal requested time budgets.
+    # New receipts must agree across both arms and Codex's dispatch receipt.
+    timeout_key = "cli_timeout_seconds_requested"
+    timeout_receipts = (ash, invocation, codex)
+    timeout_values = tuple(receipt.get(timeout_key) for receipt in timeout_receipts)
+    timeout_recorded = any(timeout_key in receipt for receipt in timeout_receipts)
+    timeout_matches: bool | None = None
+    if timeout_recorded:
+        timeout_matches = (
+            all(type(value) is int and 30 <= value <= 300 for value in timeout_values)
+            and timeout_values[0] == timeout_values[1] == timeout_values[2]
+        )
+    if timeout_matches is not True:
+        comparison_caveats.append(
+            "Requested CLI timeout is mismatched or incompletely recorded."
+            if timeout_recorded
+            else "Legacy receipts do not attest the requested CLI timeout."
+        )
+
     recorded_host_isolation = _recorded_bool(
         codex, "host_connector_isolation_verified"
     )
@@ -658,6 +678,7 @@ def compare(ash_dir: Path, codex_dir: Path) -> dict[str, Any]:
         and provenance_verified
         and (diagnostic_retake_of is None or preflight_verified is True)
         and requested_model_effort_match
+        and timeout_matches is not False
         and type(ash.get("context_tokens")) is int
         and ash.get("context_tokens") == codex.get("context_tokens_requested")
         and type(ash.get("turn_token_budget")) is int
@@ -782,6 +803,10 @@ def compare(ash_dir: Path, codex_dir: Path) -> dict[str, Any]:
         },
         "evaluation": {
             "matching_cli_timing_available": cli_timing_compatible,
+            "same_requested_cli_timeout": timeout_matches,
+            "cli_timeout_seconds_requested": (
+                timeout_values[0] if timeout_matches is True else None
+            ),
             # A provider outage before any Codex work is not a coding loss.
             # Other parity gaps below still apply even to scorable trials.
             "excluded_provider_outage": (

@@ -229,3 +229,20 @@ untrusted model-generated code only inside an appropriately restricted sandbox
 or disposable container, with filesystem, process, and network access limited.
 The scripted test above uses fixed, trusted fixture code and does not establish
 safe execution of arbitrary candidate code.
+
+## Paired repository benchmark time-budget evidence
+
+New Ash/plain-Codex pair receipts record the requested CLI subprocess timeout
+in Ash's result, Codex's invocation, and Codex's grade. A newly executed pair
+is score-eligible only when those three values agree with the coordinator's
+requested deadline, in addition to the existing grading and isolation checks.
+This verifies the configured limit, not equal effective provider budgets,
+identical model service, or identical process-cleanup overhead. Historical
+receipts without the timeout field retain their earlier standalone comparison
+semantics; requested timeout parity is unknown, not verified.
+
+Batch reports distinguish sequential pair execution from uncontended
+latency. A single worker prevents concurrent pairs in that batch, but does
+not prove absence of unrelated host or provider load. The latter remains
+unknown in sequential mode; parallel batches must not be used for latency
+rankings.

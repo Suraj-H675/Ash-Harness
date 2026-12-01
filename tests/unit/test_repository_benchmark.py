@@ -1815,6 +1815,8 @@ def test_r17_ash_fake_grade_accepts_one_semantic_source_repair(
         prepared_source=handoff,
     )
     assert result["passed"] is (expected and not late_edit), result
+    assert result["cli_timeout_seconds_requested"] == 30
+    assert json.loads((evidence / "result.json").read_text())["cli_timeout_seconds_requested"] == 30
     assert result["observed_edit_after_passing_test"] is late_edit
     assert result["verification_order_version"] == 1
     assert result["verification_freshness"] == ("observed_stale" if late_edit else "unknown")

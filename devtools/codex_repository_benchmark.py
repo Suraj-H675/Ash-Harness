@@ -795,6 +795,7 @@ def _run_codex(
         "exit_code": child.returncode,
         "timed_out": timed_out,
         "cli_seconds": cli_seconds,
+        "cli_timeout_seconds_requested": timeout,
         "codex_model": model,
         "codex_reasoning_effort": effort,
         "context_tokens_requested": context_tokens,
@@ -972,6 +973,7 @@ def run_task(
             "model_requested": model,
             "reasoning_effort_requested": effort,
             "context_tokens_requested": context_tokens,
+            "cli_timeout_seconds_requested": timeout,
             # A simulated invocation may not report an actual sandbox. Never
             # manufacture an effective-permission attestation from argv alone.
             "sandbox": invocation.get("sandbox", "unverified"),

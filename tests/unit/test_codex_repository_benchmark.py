@@ -716,6 +716,7 @@ def test_codex_timeout_terminates_process_group_without_leaking_keys(
         scratch=tmp_path,
     )
     assert receipt["timed_out"] is True
+    assert receipt["cli_timeout_seconds_requested"] == 50
     assert receipt["exit_code"] == -15
     assert signals == [runner.signal.SIGTERM]
     assert "--ephemeral" in child_args
@@ -838,6 +839,8 @@ def test_scoring_rejects_modified_oracle_and_cleans_scratch(
         authorize_model_trial=True,  # mock executor only; no model call
     )
     assert result["passed"] is expected_passed
+    assert result["cli_timeout_seconds_requested"] == 170
+    assert json.loads((evidence / "grade.json").read_text())["cli_timeout_seconds_requested"] == 170
     assert result["protected_files_unchanged"] is not tamper_visible
     assert result["visible_test_command_executed"] is True
     assert result["visible_test_command_passed"] is (test_exit_code == 0)

@@ -144,6 +144,8 @@ def test_comparison_separates_correct_code_from_terminal_completion(
     assert report["evaluation"]["codex_native_binary_direct"] is True
     assert report["evaluation"]["excluded_provider_outage"] is False
     assert report["evaluation"]["matching_cli_timing_available"] is True
+    assert report["evaluation"]["same_requested_cli_timeout"] is None
+    assert report["evaluation"]["cli_timeout_seconds_requested"] is None
     assert report["evaluation"]["ash_unbounded_turn_configured"] is True
     assert report["evaluation"]["asymmetric_ash_turn_token_cap"] is False
     assert report["ash"]["cli_seconds"] == 72.5

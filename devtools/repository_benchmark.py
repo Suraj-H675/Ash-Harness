@@ -6152,6 +6152,7 @@ def run_task(
             "context_tokens": context_tokens,
             "turn_token_budget": turn_token_budget,
             "iteration_limit": CHATGPT_TURN_ITERATIONS,
+            "cli_timeout_seconds_requested": timeout,
             "reasoning_effort": reasoning_effort,
             "requested_context_continuations": context_continuations,
             "requested_turn_time_budget": turn_time_budget,

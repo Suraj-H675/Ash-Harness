@@ -32,7 +32,9 @@ from repository_benchmark import (  # noqa: E402
 )
 
 
-def _emit_receipt(task_name: str, evidence: Path, *, outage: bool = False) -> None:
+def _emit_receipt(
+    task_name: str, evidence: Path, *, outage: bool = False, timeout: int = 170,
+) -> None:
     """Synthetic receipts exercise the real read-only comparator, not a model."""
     evidence.mkdir(mode=0o700)
     task = TASKS[task_name]
@@ -79,7 +81,7 @@ def _emit_receipt(task_name: str, evidence: Path, *, outage: bool = False) -> No
         (evidence / "result.json").write_text(json.dumps({
             **base, **hashes, "provider_model": "openai/gpt-6-luna",
             "reasoning_effort": "xhigh", "context_tokens": 32768,
-            "turn_token_budget": 0,
+            "turn_token_budget": 0, "cli_timeout_seconds_requested": timeout,
             "passed": True, "oracle": {"correct": True},
             "visible_test_command_executed": True,
             "visible_test_command_passed": True,
@@ -95,6 +97,7 @@ def _emit_receipt(task_name: str, evidence: Path, *, outage: bool = False) -> No
     (evidence / "prompt.txt").write_text(shared_user_prompt(task))
     (evidence / "invocation.json").write_text(json.dumps({
         "ephemeral": True, "memory_backed_auth_copy_cleaned": True, "cli_seconds": 30.0,
+        "cli_timeout_seconds_requested": timeout,
         "native_binary_direct": True,
         "host_connector_isolation_verified": True,
         "host_connector_disable_method": "native-features-and-mcp-list-per-invocation",
@@ -108,6 +111,7 @@ def _emit_receipt(task_name: str, evidence: Path, *, outage: bool = False) -> No
         "diagnostic_retake_of": diagnostic_retake_of,
         "evidence_classification": evidence_classification,
         "reasoning_effort_requested": "xhigh", "context_tokens_requested": 32768,
+        "cli_timeout_seconds_requested": timeout,
         "passed": not outage,
         "oracles": {"correct": not outage},
         "protected_files_unchanged": True,
@@ -368,7 +372,7 @@ def test_real_pair_path_binds_shared_preparation_to_both_arms(
         assert Path(argv[i+1]) == prepared_paths[0]
         digest = argv[i+2]
         assert hashlib.sha256((prepared_paths[0] / "manifest.json").read_bytes()).hexdigest() == digest
-        _emit_receipt("h11-chunk-footer", evidence)
+        _emit_receipt("h11-chunk-footer", evidence, timeout=int(argv[argv.index("--timeout") + 1]))
         p = evidence / ("result.json" if evidence.name == "ash" else "manifest.json")
         row = json.loads(p.read_text())
         if evidence.name == "codex" and fault == "mismatch":
@@ -429,7 +433,8 @@ def test_paired_cli_with_explicit_consent_passes_authorization_to_batch(
 
     def fake_batch(*args: object, **kwargs: object) -> dict[str, object]:
         observed.append({"args": args, **kwargs})
-        return {"parallel_pairs": 1, "uncontended_latency_mode": True, "results": [
+        return {"parallel_pairs": 1, "sequential_pair_execution": True,
+                "uncontended_latency_mode": None, "latency_note": "unverified external load", "results": [
             {"comparison_verified": True}
         ]}
 
@@ -595,7 +600,7 @@ def test_pair_preserves_correct_code_and_test_but_failed_completion(
     task = "pytest-mro-marker-precedence"
 
     def fake_invoke(_argv: list[str], evidence: Path) -> int:
-        _emit_receipt(task, evidence)
+        _emit_receipt(task, evidence, timeout=300)
         filename = "result.json" if evidence.name == "ash" else "grade.json"
         path = evidence / filename
         receipt = json.loads(path.read_text())
@@ -792,6 +797,7 @@ def test_two_scenarios_execute_concurrently_with_separate_evidence(
     ]
     assert all(not pair["comparison_verified"] for pair in report["results"])
     assert all("engine_outcomes" not in pair for pair in report["results"])
+    assert report["sequential_pair_execution"] is False
     assert report["uncontended_latency_mode"] is False
     assert "do not use elapsed times" in report["latency_note"]
     assert (root.stat().st_mode & 0o777) == 0o700
@@ -856,7 +862,7 @@ def test_r23b_rejects_inconsistent_evidence_without_model(tmp_path: Path, fault:
     task = "packaging-legacy-dataclass-pickles-r23b"
 
     def fake_invoke(_argv: list[str], evidence: Path) -> int:
-        _emit_receipt(task, evidence)
+        _emit_receipt(task, evidence, timeout=300)
         if evidence.name == "ash":
             return 0
         grade_path = evidence / "grade.json"
@@ -904,7 +910,7 @@ def test_versioned_ash_completion_evidence_in_pair(tmp_path: Path, fault: str, e
     task = "h11-chunk-footer"
 
     def fake_invoke(_argv: list[str], evidence: Path) -> int:
-        _emit_receipt(task, evidence)
+        _emit_receipt(task, evidence, timeout=300)
         if evidence.name != "ash":
             return 0
         path = evidence / "result.json"
@@ -933,3 +939,64 @@ def test_versioned_ash_completion_evidence_in_pair(tmp_path: Path, fault: str, e
         assert result["ash_pass"] is False
         assert result["engine_outcomes"]["ash"]["completion_verified"] is False
         assert result["engine_outcomes"]["ash"]["cli_complete"] is False
+
+
+@pytest.mark.parametrize(("ash_limit", "invocation_limit", "grade_limit", "eligible"), [
+    (170, 170, 170, True),
+    (170, 300, 300, False),
+    (170, 170, 300, False),
+    (300, 300, 300, False),
+    (170, None, 170, False),
+    (None, None, None, False),
+    (True, 170, 170, False),
+    (0, 0, 0, False),
+])
+def test_pair_requires_consistent_requested_cli_deadline(
+    tmp_path: Path, ash_limit, invocation_limit, grade_limit, eligible: bool,
+) -> None:
+    task = "h11-chunk-footer"
+
+    def fake_invoke(argv, evidence):
+        _emit_receipt(task, evidence)
+        fields = (
+            [("result.json", ash_limit)] if evidence.name == "ash"
+            else [("invocation.json", invocation_limit), ("grade.json", grade_limit)]
+        )
+        for name, limit in fields:
+            path = evidence / name
+            receipt = json.loads(path.read_text())
+            if limit is not None:
+                receipt["cli_timeout_seconds_requested"] = limit
+            else:
+                receipt.pop("cli_timeout_seconds_requested")
+            path.write_text(json.dumps(receipt))
+        return 0
+
+    report = run_pair(task, 1, tmp_path, 170, 32768,
+                      invoke=fake_invoke, authorize_model_trial=True)
+    assert report["score_eligible"] is eligible
+    assert report["comparison_verified"] is eligible
+    # A mismatch in trial eligibility does not erase an independently
+    # observed source or completion outcome.
+    assert report["ash_pass"] is True and report["codex_pass"] is True
+    assert report["engine_outcomes"]["ash"]["correct_source"] is True
+    assert report["engine_outcomes"]["codex"]["correct_source"] is True
+    assert report["requested_cli_timeout_verified"] is eligible
+
+
+def test_sequential_pairs_do_not_attest_external_contention(tmp_path: Path) -> None:
+    def fake_invoke(argv: list[str], evidence: Path) -> int:
+        _emit_receipt("h11-chunk-footer", evidence, timeout=int(argv[argv.index("--timeout") + 1]))
+        return 0
+
+    root = tmp_path / "private-batch"
+    report = run_batch(
+        ["h11-chunk-footer"], 1, 1, root, 170, 32768,
+        invoke=fake_invoke, authorize_model_trial=True,
+    )
+    assert report["sequential_pair_execution"] is True
+    assert report["uncontended_latency_mode"] is None
+    assert report["results"][0]["requested_cli_timeout_verified"] is True
+    assert report["results"][0]["score_eligible"] is True
+    assert "external host/provider contention is not attested" in report["latency_note"]
+    assert json.loads((root / "batch.json").read_text()) == report

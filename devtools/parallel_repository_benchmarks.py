@@ -229,9 +229,20 @@ def run_pair(
                     (directory / "prepared-source.json").read_bytes()
                 ).hexdigest() == digest
             )
+        same_timeout = evaluation["same_requested_cli_timeout"]
+        # Old receipts can still be read by the standalone comparator, but
+        # a new native pair must independently match its own launch budget.
+        deadline_verified = (
+            same_timeout is True
+            and evaluation["cli_timeout_seconds_requested"] == timeout
+        )
+        if not deadline_verified:
+            comparison_caveats.append(
+                "Pair's requested CLI timeout is not independently matched to the launch."
+            )
         matched = (
             comparison["comparison_verified"] is True
-            and exit_codes_consistent and preparation_matches
+            and exit_codes_consistent and preparation_matches and deadline_verified
         )
         result.update(
             comparison_verified=bool(matched),
@@ -285,6 +296,8 @@ def run_pair(
             ash_cli_seconds=comparison["ash"]["cli_seconds"],
             codex_cli_seconds=comparison["codex"]["cli_seconds"],
             timing_available=evaluation["matching_cli_timing_available"],
+            requested_cli_timeout_verified=deadline_verified,
+            cli_timeout_seconds_requested=timeout,
             same_verification_order_rubric=evaluation["same_verification_order_rubric"],
             verification_order_evidence_consistent=evaluation["verification_order_evidence_consistent"],
         )
@@ -350,9 +363,10 @@ def run_batch(
         "context_requested": context,
         "timeout_seconds_per_engine": timeout,
         "parallel_pairs": parallel,
-        "uncontended_latency_mode": parallel == 1,
+        "sequential_pair_execution": parallel == 1,
+        "uncontended_latency_mode": None if parallel == 1 else False,
         "latency_note": (
-            "Sequential single-pair mode; model and tool parity limitations remain"
+            "Sequential pairs; external host/provider contention is not attested; model and tool parity limitations remain"
             if parallel == 1
             else "Concurrent model load; do not use elapsed times for speed rankings"
         ),
@@ -434,7 +448,9 @@ def main() -> int:
     print(json.dumps({
         "evidence_root": str(root),
         "parallel_pairs": report["parallel_pairs"],
+        "sequential_pair_execution": report["sequential_pair_execution"],
         "uncontended_latency_mode": report["uncontended_latency_mode"],
+        "latency_note": report["latency_note"],
         "results": report["results"],
     }, indent=2))
     return 0 if all(row["comparison_verified"] for row in report["results"]) else 1
