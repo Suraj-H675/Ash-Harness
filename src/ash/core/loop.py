@@ -6251,6 +6251,16 @@ class AshLoop:
                 truncated=True,
                 token_count=64,
             )
+            reader = tools_snapshot.get(tool_name)
+            if type(reader) is ReadFileTool:
+                # The real read envelope includes the absolute path, encoding,
+                # digest, line numbers and paging marker. The generic sample
+                # underestimates that overhead near the admission boundary.
+                try:
+                    useful_sample = reader.budget_probe(**call["arguments"])
+                except (TypeError, ValueError, RuntimeError, OSError):
+                    # Malformed arguments and paths retain normal validation.
+                    pass
             budgets[call_id] = ToolOutputBudget(
                 accepts=accepts,
                 can_dispatch=accepts(useful_sample),

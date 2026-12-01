@@ -1605,3 +1605,84 @@ async def test_chatgpt_replay_accounting_preserves_final_edit_and_retest(
         assert not store.verify_audit_log(session.session_id)
     finally:
         await loop.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("nested", "encoding"), [
+    (False, "utf-8"), (True, "utf-8"), (True, "utf-16"),
+])
+async def test_read_admission_accounts_for_real_metadata_at_budget_edge(
+    tmp_path: Path, nested: bool, encoding: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A first admitted read should fit a real source cursor, not a short dummy."""
+    from ash.context.history import RequestTokenBudget
+
+    class Provider(ProviderABC):
+        model_name = "offline-read-admission"
+
+        def count_tokens(self, text: str) -> int:
+            return max(1, (len(text.encode("utf-8")) + 3) // 4)
+
+        async def stream_chat(self, messages, temperature=0.0, tools=None):
+            raise AssertionError("no provider inference")
+            yield StreamChunk(is_done=True)
+
+    target = tmp_path / "large.py"
+    if nested:
+        target = tmp_path / ("deep_" + "a" * 64) / ("nested_" + "b" * 64) / "large.py"
+        target.parent.mkdir(parents=True)
+    original = "# source line\n" * 1500
+    target.write_text(original, encoding=encoding)
+    guard = SafetyGuard(tmp_path)
+    reader = ReadFileTool(guard)
+    loop = AshLoop(
+        SessionStore(tmp_path / "budget-edge.db"), Provider(), guard,
+        HeadlessUI(output_format="text", stream=io.StringIO()), tmp_path,
+        tools={"read_file": reader}, safety_tier="auto_approve",
+        config=AshConfig(model="custom/offline-read-admission",
+                         workspace_root=tmp_path, db_directory=tmp_path / "db",
+                         memory_backend="off", repo_map_enabled=False),
+    )
+    arguments = {"file_path": str(target if encoding == "utf-16" else target.relative_to(tmp_path)),
+                 "start_line": 1200 if nested else 1,
+                 "start_column": 3 if nested else 1, "max_chars": 16000}
+    call = {"call_id": "budget-edge", "name": "read_file", "arguments": arguments}
+    state = [{"type": "reasoning", "id": "state", "summary": [],
+              "status": "completed", "encrypted_content": "Q" * 6300}]
+
+    def budget(limit: int):
+        return loop._navigation_output_budgets(
+            messages=[{"role": "user", "content": "Inspect source"}],
+            assistant_text="", tool_calls=[call], provider_state=state,
+            tool_schema=[], request_budget=RequestTokenBudget(limit + 512, limit, 512),
+            tools_snapshot={"read_file": reader},
+        )["budget-edge"]
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("admission must not open source before permission")
+
+    try:
+        # Under this deterministic counter, below the large-window reserve
+        # threshold, find the first admitted input limit.
+        with monkeypatch.context() as patch:
+            patch.setattr("ash.tools.filesystem.read_scoped_bytes", unexpected_read)
+            low, high = 1000, 6000
+            assert not budget(low).can_dispatch and budget(high).can_dispatch
+            while high - low > 1:
+                mid = (low + high) // 2
+                if budget(mid).can_dispatch:
+                    high = mid
+                else:
+                    low = mid
+            admitted = budget(high)
+        session = await loop.start_session()
+        result = (await loop._execute_tool_calls(
+            [call], session, navigation_output_budgets={"budget-edge": admitted},
+        ))[0]
+        assert result["success"], result["error"]
+        assert "sha256=" in result["output"]
+        assert "next_start_line=" in result["output"]
+        assert target.read_text(encoding=encoding) == original
+        assert not loop.session_store.verify_audit_log(session.session_id)
+    finally:
+        await loop.aclose()

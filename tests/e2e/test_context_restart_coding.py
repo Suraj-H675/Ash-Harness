@@ -835,9 +835,11 @@ async def test_partial_edits_survive_interrupted_synthetic_remote_effect(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parent_edited", [True, False])
+@pytest.mark.parametrize(("parent_edited", "opaque_spike"), [
+    (True, False), (False, True), (False, False),
+])
 async def test_opted_in_restart_after_harmless_navigation_rejections(
-    tmp_path: Path, parent_edited: bool,
+    tmp_path: Path, parent_edited: bool, opaque_spike: bool,
 ) -> None:
     """Ordinary coding mistakes must not turn a safe context restart into a dead end."""
     from ash.config import AshConfig
@@ -942,7 +944,7 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(
                           "arguments": {"file_path": "large.py", "max_chars": 16000}}]
             state = [{"type": "reasoning", "id": f"parent-state-{n}", "summary": [],
                       "status": "completed", "encrypted_content": "Q" * (
-                          90_000 if not parent_edited and n == 3 else 6300
+                          90_000 if opaque_spike and n == 3 else 6300
                       )}]
             self.states.append(state)
             yield StreamChunk(native_tool_calls=calls, provider_state=state, is_done=True)

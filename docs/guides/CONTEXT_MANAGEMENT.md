@@ -226,6 +226,11 @@ For multi-line definitions, `find_symbol` includes the indexed `end_line`
 so a subsequent read can select its full line range rather than guessing
 a fixed window. Locations are navigation hints; read current source before
 editing, and honor any read truncation or continuation marker.
+Single-file read admission estimates the real metadata and continuation
+envelope for the requested path and range without opening source before
+approval. This reduces avoidable dispatch when even a minimal source cursor
+is unlikely to fit; the real result still needs to pass budget admission.
+It does not reclassify a failed dispatched read as an undispatched refusal.
 This result-budgeting change does not expand the automatic context handoff
 allowlist. At effective input limits of
 at least 24,576 tokens, it also reserves additional room based on recent

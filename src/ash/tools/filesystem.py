@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from ash.core.redaction import redact_text
 from ash.safety.guard import SafetyGuard, SafetyViolation
+from ash.safety.path_scope import lexical_target_path
 from ash.safety.scoped_io import (
     ScopedEffectUncertain,
     ScopedFileChanged,
@@ -415,6 +416,31 @@ class ReadFileTool(BaseTool):
                 prop.pop("default", None)
         return schema
 
+    def budget_probe(self, **kwargs: Any) -> ToolResult:
+        """Estimate a minimal cursor-bearing response without inspecting source.
+
+        This is an admission heuristic, not evidence of a read or permission
+        to perform one. Actual result fitting and scoped I/O remain authoritative.
+        """
+        args = ReadFileArgs(**kwargs)
+        path = lexical_target_path(args.file_path, self.safety_guard.project_root)
+        snapshot = _ReadFileSnapshot(
+            args=args,
+            metadata=_format_read_metadata(
+                path,
+                MAX_TEXT_FILE_BYTES,
+                args.expected_sha256 or _sha256_bytes(b"read budget probe"),
+                BOM_ENCODINGS[0],
+            ),
+            line_prefixes=("x",),
+            line_lengths=(args.start_column + 1,),
+            visible_line_count=1,
+            selected_count=1,
+            total_lines=MAX_TEXT_FILE_BYTES,
+            end_index=args.start_line,
+        )
+        return self._render_snapshot(snapshot, 1)
+
     async def _read_snapshot(
         self, args: ReadFileArgs
     ) -> _ReadFileSnapshot | ToolResult:
@@ -484,7 +510,7 @@ class ReadFileTool(BaseTool):
         visible = selected[:DEFAULT_MAX_READ_LINES]
         metadata = _format_read_metadata(
             resolved_path,
-            lines,
+            len(lines),
             digest,
             encoding,
         )
@@ -1588,14 +1614,14 @@ def _format_read_truncation_metadata(
 
 def _format_read_metadata(
     path: Path,
-    lines: list[str],
+    total_lines: int,
     digest: str,
     encoding: TextEncoding,
 ) -> str:
     return (
         "[read_file metadata: "
         f"path={path}; sha256={digest}; encoding={encoding.label}; "
-        f"total_file_lines={len(lines)}]"
+        f"total_file_lines={total_lines}]"
     )
 
 
