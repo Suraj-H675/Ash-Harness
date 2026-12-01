@@ -458,7 +458,8 @@ def test_inline_tool_lifecycle_uses_shared_semantic_label() -> None:
         }
     )
 
-    assert "TOOL  read_file [completed]" in output.getvalue()
+    assert "Read file  Completed" in output.getvalue()
+    assert "read_file" not in output.getvalue()
 
 
 def test_terminal_reports_iteration_limit_without_reprinting_response() -> None:
@@ -806,9 +807,9 @@ def test_multiple_tools_keep_only_terminal_lifecycle_rows() -> None:
             }
         )
 
-    assert [entry.content for entry in ui.transcript.snapshot()] == [
-        "read_file [completed]",
-        "search_text [completed]",
+    assert [(entry.title, entry.content) for entry in ui.transcript.snapshot()] == [
+        ("Read file", "Completed"),
+        ("Search text", "Completed"),
     ]
     assert ui._activity_status == ""
 
@@ -877,6 +878,8 @@ def test_terminal_ui_hydrates_bounded_durable_session_transcript() -> None:
     assert entries[0].content == "question"
     assert entries[1].content == "answer"
     assert len(entries[2].content) < 4100
+    assert entries[2].content.endswith("[tool result truncated in transcript]")
+    assert entries[2].title == "tool result"
     assert entries[2].metadata == {"call_id": "c1"}
 
 
@@ -1276,10 +1279,12 @@ def test_terminal_ui_renders_tool_lifecycle_without_arguments() -> None:
             "arguments": {"file_path": "secret"},
         }
     )
-    assert "TOOL  read_file [completed]" in output.getvalue()
+    entry = ui.transcript.snapshot()[-1]
+    assert "Read file  Completed" in output.getvalue()
+    assert "read_file" not in output.getvalue()
     assert "secret" not in output.getvalue()
-    assert ui.transcript.snapshot()[-1].content == "read_file [completed]"
-    assert "arguments" not in (ui.transcript.snapshot()[-1].metadata or {})
+    assert (entry.title, entry.content) == ("Read file", "Completed")
+    assert "arguments" not in (entry.metadata or {})
 
 
 def test_terminal_ui_streams_and_finalizes_command_output() -> None:
@@ -1315,11 +1320,236 @@ def test_terminal_ui_streams_and_finalizes_command_output() -> None:
     )
 
     entries = ui.transcript.snapshot()
-    streamed = next(entry for entry in entries if entry.title == "run_command output")
+    streamed = next(entry for entry in entries if entry.title == "Run command output")
     assert streamed.content == "one\nwarning\n"
     assert streamed.finalized is True
+    assert "Run command output" in output.getvalue()
     assert "one" in output.getvalue()
     assert "warning" in output.getvalue()
+
+
+def test_terminal_ui_renders_tool_output_with_distinct_transcript_style() -> None:
+    from ash.ui.transcript_view import TranscriptView
+
+    ui = TerminalUI(console=Console(file=StringIO(), force_terminal=False))
+    ui.emit_event(
+        {
+            "type": "tool.output",
+            "tool": "run_command",
+            "call_id": "c1",
+            "stream": "stdout",
+            "delta": "3 passed in 0.12s",
+        }
+    )
+    ui.emit_event(
+        {
+            "type": "tool.completed",
+            "tool": "run_command",
+            "call_id": "c1",
+            "success": True,
+            "exit_code": 0,
+        }
+    )
+
+    view = TranscriptView(ui.transcript)
+    content = view.create_content(80, 12)
+    rows = [content.get_line(index) for index in range(content.line_count)]
+    output_row = next(row for row in rows if "3 passed" in "".join(text for _, text in row))
+    outcome_row = next(row for row in rows if "exit code 0" in "".join(text for _, text in row))
+
+    assert ("class:assistant-body", "3 passed in 0.12s") in output_row
+    assert ("class:transcript-body", "Completed · exit code 0") in outcome_row
+
+
+def test_tool_lifecycle_summary_uses_only_explicit_safe_facts() -> None:
+    output = StringIO()
+    ui = TerminalUI(console=Console(file=output, force_terminal=False))
+
+    ui.emit_event(
+        {
+            "type": "tool.error",
+            "tool": "run_command",
+            "call_id": "c1",
+            "success": False,
+            "exit_code": 1,
+            "truncated": True,
+            "dispatched": True,
+            "ambiguous": True,
+            "replayed": True,
+            "output": "private stdout",
+            "error": "private error",
+            "arguments": {"command": "private command"},
+        }
+    )
+
+    entry = ui.transcript.snapshot()[-1]
+    assert entry.title == "Run command"
+    assert entry.content == (
+        "Outcome unknown · dispatched; an external effect may have occurred · "
+        "exit code 1 · output truncated · result replayed"
+    )
+    assert "private" not in output.getvalue()
+    assert "private command" not in output.getvalue()
+    assert entry.metadata == {"type": "tool.error", "call_id": "c1", "success": False}
+
+
+def test_tool_skips_and_denials_are_visible_without_claiming_execution() -> None:
+    ui = TerminalUI(console=Console(file=StringIO(), force_terminal=False))
+    ui.emit_event(
+        {
+            "type": "tool.skipped",
+            "tool": "write_file",
+            "call_id": "skip-1",
+            "success": False,
+            "dispatched": True,
+            "ambiguous": False,
+        }
+    )
+    ui.emit_event(
+        {
+            "type": "tool.denied",
+            "tool": "replace_file_content",
+            "call_id": "denied-1",
+            "reason": "private path detail",
+        }
+    )
+
+    entries = ui.transcript.snapshot()
+    assert (entries[0].title, entries[0].content) == (
+        "Write file",
+        "Skipped · tool did not run; earlier hooks may have run",
+    )
+    assert (entries[1].title, entries[1].content) == (
+        "Edit file",
+        "Denied · not dispatched",
+    )
+    assert "private path detail" not in " ".join(entry.content for entry in entries)
+
+
+def test_tool_error_before_dispatch_and_conflicting_lifecycle_flags_are_explicit() -> None:
+    ui = TerminalUI(console=Console(file=StringIO(), force_terminal=False))
+    ui.emit_event(
+        {
+            "type": "tool.error",
+            "tool": "write_file",
+            "call_id": "preflight-1",
+            "dispatched": False,
+        }
+    )
+    ui.emit_event(
+        {
+            "type": "tool.denied",
+            "tool": "write_file",
+            "call_id": "conflict-1",
+            "success": True,
+            "dispatched": True,
+        }
+    )
+    ui.emit_event(
+        {
+            "type": "tool.skipped",
+            "tool": "write_file",
+            "call_id": "skip-conflict-1",
+            "success": False,
+            "dispatched": False,
+            "ambiguous": True,
+        }
+    )
+
+    entries = ui.transcript.snapshot()
+    assert entries[0].content == "Failed before dispatch"
+    assert entries[1].content == (
+        "Outcome unknown · denial conflicts with reported execution state"
+    )
+    assert entries[2].content == (
+        "Outcome unknown · skip and ambiguity conflict with no-dispatch report"
+    )
+
+
+def test_success_and_error_receipts_are_not_conflated() -> None:
+    ui = TerminalUI(console=Console(file=StringIO(), force_terminal=False))
+    for event in (
+        {"type": "tool.completed", "success": True, "dispatched": False},
+        {"type": "tool.error", "success": True, "dispatched": True},
+        {"type": "tool.completed", "success": True, "dispatched": False, "replayed": True},
+    ):
+        ui.emit_event({**event, "tool": "run_command"})
+    assert [entry.content for entry in ui.transcript.snapshot()] == [
+        "Outcome unknown · success conflicts with no-dispatch report",
+        "Completed with error",
+        "Completed · result replayed",
+    ]
+
+
+def test_malformed_lifecycle_values_render_unknown_without_untrusted_identifiers() -> None:
+    output = StringIO()
+    ui = TerminalUI(console=Console(file=output, force_terminal=False))
+
+    ui.emit_event(
+        {
+            "type": "tool.completed",
+            "tool": "remote\nname\u202ehidden\u202c",
+            "call_id": "call-1",
+            "success": "true",
+            "exit_code": True,
+            "truncated": "true",
+            "dispatched": "true",
+            "ambiguous": "false",
+            "replayed": 1,
+        }
+    )
+    ui.emit_event(
+        {
+            "type": "tool.output",
+            "tool": "run_command",
+            "call_id": "call-2",
+            "delta": {"untrusted": "object representation"},
+        }
+    )
+    ui.emit_event({"type": ["malformed", "event"], "tool": "untrusted"})
+
+    entry = ui.transcript.snapshot()[-1]
+    assert (entry.title, entry.content) == ("Tool", "Outcome unknown")
+    assert entry.metadata == {"type": "tool.completed", "call_id": "call-1"}
+    assert "remote" not in output.getvalue()
+    assert "untrusted" not in output.getvalue()
+    assert "object representation" not in output.getvalue()
+    assert "\u202e" not in output.getvalue()
+
+
+def test_screen_reader_prints_labeled_tool_output_and_lifecycle_without_color() -> None:
+    output = StringIO()
+    ui = TerminalUI(
+        console=Console(file=output, force_terminal=False, width=80),
+        screen_reader_mode=True,
+    )
+
+    ui.emit_event({"type": "tool.started", "tool": "run_command", "call_id": "c1"})
+    ui.emit_event(
+        {
+            "type": "tool.output",
+            "tool": "run_command",
+            "call_id": "c1",
+            "stream": "stderr",
+            "delta": "1 failed",
+        }
+    )
+    ui.emit_event(
+        {
+            "type": "tool.completed",
+            "tool": "run_command",
+            "call_id": "c1",
+            "success": False,
+            "exit_code": 1,
+            "truncated": True,
+        }
+    )
+
+    rendered = output.getvalue()
+    assert "Run command output" in rendered
+    assert "1 failed" in rendered
+    assert "Run command  Failed · exit code 1 · output truncated" in rendered
+    assert "\x1b" not in rendered
 
 
 def test_terminal_ui_neutralizes_terminal_controls_in_untrusted_output() -> None:
@@ -1408,7 +1638,9 @@ def test_terminal_ui_renders_bidi_and_single_line_identifier_controls() -> None:
     )
 
     rendered = output.getvalue()
-    assert "remote\\x0aname\\u202ehidden\\u202c" in rendered
+    assert "Tool" in rendered
+    assert "Completed" in rendered
+    assert "remote" not in rendered
     assert "remote\nname" not in rendered
     assert "\u202e" not in rendered
     assert "\u202c" not in rendered

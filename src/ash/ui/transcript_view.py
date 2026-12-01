@@ -251,6 +251,17 @@ class TranscriptView(UIControl):
                 if entry.kind == "tool"
                 else "class:status-prefix"
             )
+            metadata = entry.metadata
+            is_tool_output = (
+                entry.kind == "tool"
+                and isinstance(metadata, dict)
+                and metadata.get("type") in ("tool.output", "tool.output.tail")
+            )
+            content_style = (
+                "class:assistant-body"
+                if is_tool_output
+                else "class:transcript-body"
+            )
             content_lines = entry.content.split("\n") or [""]
             line_offsets: list[int] = []
             offset = 0
@@ -261,7 +272,7 @@ class TranscriptView(UIControl):
                 (
                     line_offsets[index],
                     ((label_style, f"{label}  ") if index == 0 else ("", ""),)
-                    + (("class:transcript-body", line),),
+                    + ((content_style, line),),
                 )
                 for index, line in enumerate(content_lines)
             )

@@ -105,6 +105,163 @@ asyncio.run(main())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize(("columns", "rows"), [(80, 24), (40, 12)])
+def test_coding_turn_lifecycle_is_readable_in_prompt_pty(
+    tmp_path: Path,
+    columns: int,
+    rows: int,
+) -> None:
+    import fcntl
+    import termios
+
+    root = Path(__file__).parents[2]
+    home = tmp_path / "home"
+    home.mkdir()
+    history_path = json.dumps(str(tmp_path / "history"))
+    code = r"""
+import asyncio
+from pathlib import Path
+
+from ash.ui.prompt import PromptInput
+from ash.ui.terminal import TerminalUI
+from ash.ui.transcript import Transcript
+
+async def main():
+    transcript = Transcript()
+    ui = TerminalUI(no_color=True, reduced_motion=True, transcript=transcript)
+    prompt = PromptInput(
+        history_path=Path(__HISTORY__),
+        status_provider=lambda: "fixture · no model request",
+        transcript=transcript,
+        no_color=True,
+        reduced_motion=True,
+    )
+    ui.bind_prompt_surface(prompt.invalidate, prompt.write_terminal, prompt.aclose)
+    try:
+        ui.record_user_input(await prompt.read())
+        with ui.begin_turn():
+            ui.emit_event({"type": "tool.started", "tool": "read_file", "call_id": "inspect"})
+            ui.emit_event({"type": "tool.output", "tool": "read_file", "call_id": "inspect", "delta": "Existing parser accepts this input."})
+            ui.emit_event({"type": "tool.completed", "tool": "read_file", "call_id": "inspect", "success": True, "dispatched": True, "ambiguous": False, "replayed": False, "truncated": False})
+            ui.emit_event({"type": "tool.started", "tool": "replace_file_content", "call_id": "edit"})
+            ui.emit_event({"type": "tool.output", "tool": "replace_file_content", "call_id": "edit", "delta": "Edit applied."})
+            ui.emit_event({"type": "tool.completed", "tool": "replace_file_content", "call_id": "edit", "success": True, "dispatched": True, "ambiguous": False, "replayed": False, "truncated": False})
+            ui.emit_event({"type": "tool.started", "tool": "run_command", "call_id": "test-ok"})
+            ui.emit_event({"type": "tool.output", "tool": "run_command", "call_id": "test-ok", "stream": "stdout", "delta": "3 passed in 0.12s"})
+            ui.emit_event({"type": "tool.completed", "tool": "run_command", "call_id": "test-ok", "success": True, "exit_code": 0, "dispatched": True, "ambiguous": False, "replayed": False, "truncated": False})
+            ui.emit_event({"type": "tool.started", "tool": "run_command", "call_id": "test-fail"})
+            ui.emit_event({"type": "tool.output", "tool": "run_command", "call_id": "test-fail", "stream": "stderr", "delta": "1 failed; later output omitted."})
+            ui.emit_event({"type": "tool.completed", "tool": "run_command", "call_id": "test-fail", "success": False, "exit_code": 1, "dispatched": True, "ambiguous": False, "replayed": False, "truncated": True})
+            ui.emit_event({"type": "tool.skipped", "tool": "write_file", "call_id": "skip", "success": False, "dispatched": False, "ambiguous": False, "replayed": False, "truncated": False})
+            ui.emit_event({"type": "tool.error", "tool": "background_process", "call_id": "unknown", "success": False, "dispatched": True, "ambiguous": True, "replayed": False, "truncated": False})
+            ui.emit_event({"type": "turn.cancelled", "iterations": 1, "usage": {"prompt_tokens": 20, "completion_tokens": 4}})
+            ui.write_status("An external outcome remains unknown. Inspect /recovery before retrying.", error=True)
+        ui.finalize_turn()
+
+        ui.emit_event({"type": "turn.started"})
+        with ui.begin_turn():
+            ui.print_token("Fixture final result: the command exited 1 and output was truncated. Recovery review is required before retrying.")
+            ui.emit_event({"type": "turn.completed", "stop_reason": "completed"})
+        ui.finalize_turn()
+        await prompt.read()
+    finally:
+        await prompt.aclose()
+
+asyncio.run(main())
+""".replace("__HISTORY__", history_path)
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(
+        slave_fd,
+        termios.TIOCSWINSZ,
+        struct.pack("HHHH", rows, columns, 0, 0),
+    )
+    environment = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "TMPDIR": str(tmp_path),
+        "PYTHONPATH": str(root / "src"),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TERM": "xterm-256color",
+        "NO_COLOR": "1",
+    }
+    process = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd=root,
+        env=environment,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    screen = pyte.Screen(columns=columns, lines=rows)
+    stream = pyte.Stream(screen)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def pump(seconds: float = 0.05) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if select.select([master_fd], [], [], 0.02)[0]:
+                try:
+                    chunk = os.read(master_fd, 65_536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                stream.feed(decoder.decode(chunk))
+
+    def wait_for(*markers: str, timeout: float = 10) -> str:
+        deadline = time.monotonic() + timeout
+        visible = ""
+        while time.monotonic() < deadline:
+            pump()
+            visible = "\n".join(screen.display)
+            if all(marker in visible for marker in markers):
+                return visible
+            if process.poll() is not None:
+                break
+        pytest.fail(
+            f"prompt did not render {markers}: {visible!r}; exit={process.poll()}"
+        )
+
+    try:
+        wait_for("›")
+        os.write(master_fd, b"Review the failing command after editing the parser\r")
+        visible = wait_for("Fixture final result:", "›")
+        if columns >= 80:
+            for marker in (
+                "Read file  Completed",
+                "Edit file  Completed",
+                "Run command  Completed · exit code 0",
+                "Run command  Failed · dispatched · exit code 1 · output truncated",
+                "Write file  Skipped · not dispatched",
+                "Outcome unknown",
+                "Inspect /recovery",
+            ):
+                assert marker in visible
+        else:
+            os.write(master_fd, b"\x1b[5~")
+            failed_page = wait_for("↓ latest", "Outcome unknown")
+            assert "output truncated" in failed_page
+            assert "Skipped" in failed_page
+            os.write(master_fd, b"\x1b[5~")
+            success_page = wait_for("Run command  Completed · exit code 0")
+            assert "3 passed in 0.12s" in success_page
+            os.write(master_fd, b"\x1b[5~")
+            inspect_page = wait_for("Read file  Completed")
+            assert "Review the failing command" in inspect_page
+        os.write(master_fd, b"/exit\r")
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        os.close(master_fd)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 def test_real_repl_help_returns_to_clean_composer_in_six_row_pty(tmp_path: Path) -> None:
     import fcntl
     import termios

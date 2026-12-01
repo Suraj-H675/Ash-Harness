@@ -41,7 +41,7 @@ from ash.safety.environment import build_scrubbed_environment, resolve_host_exec
 from ash.ui.inline_surface import ActivityDockView
 from ash.ui.safe_text import terminal_safe_text
 from ash.ui.transcript import Transcript, TranscriptEntry
-from ash.ui.theme import get_theme
+from ash.ui.theme import Theme, get_theme
 
 
 ApprovalCallback = Callable[[str, dict[str, Any]], bool | str]
@@ -186,6 +186,135 @@ class _LiveBuffers:
     @property
     def response(self) -> str:
         return "".join(self.response_chunks)
+
+
+@dataclass(frozen=True)
+class _ToolLifecycleDisplay:
+    activity: str
+    outcome: str
+    details: tuple[str, ...]
+    style: str
+
+    @property
+    def summary(self) -> str:
+        return " · ".join((self.outcome, *self.details))
+
+
+_CODING_ACTION_LABELS = {
+    "read_file": "Read file",
+    "read_files": "Read files",
+    "list_dir": "List directory",
+    "glob_files": "Find files",
+    "search_text": "Search text",
+    "git_status": "Git status",
+    "git_diff": "Git diff",
+    "git_log": "Git history",
+    "find_symbol": "Find symbol",
+    "find_references": "Find references",
+    "lsp": "Language server",
+    "write_file": "Write file",
+    "replace_file_content": "Edit file",
+    "replace_file_edits": "Edit file",
+    "whole_edit": "Edit file",
+    "apply_patch": "Apply patch",
+    "run_command": "Run command",
+    "background_process": "Background process",
+    "auto_commit": "Git commit",
+}
+
+
+def _tool_activity_label(tool_name: object) -> str:
+    if type(tool_name) is not str:
+        return "Tool"
+    return _CODING_ACTION_LABELS.get(tool_name, _TOOL_ACTIVITY.get(tool_name, "Tool"))
+
+
+def _tool_lifecycle_display(
+    payload: dict[str, Any],
+    *,
+    theme: Theme,
+) -> _ToolLifecycleDisplay:
+    event_type = payload.get("type")
+    success = payload.get("success")
+    dispatched = payload.get("dispatched")
+    activity = _tool_activity_label(payload.get("tool"))
+    details: list[str] = []
+
+    if payload.get("ambiguous") is True:
+        outcome = "Outcome unknown"
+        style = theme.error
+        if event_type == "tool.skipped":
+            if dispatched is True:
+                details.append("tool did not run; earlier hooks may have run")
+            elif dispatched is False:
+                details.append("skip and ambiguity conflict with no-dispatch report")
+            else:
+                details.append("tool did not run; dispatch status unavailable")
+        elif event_type == "tool.denied" and dispatched is True:
+            details.append("denial conflicts with reported dispatch")
+        elif event_type == "tool.denied":
+            details.append("denial conflicts with ambiguous outcome")
+        elif dispatched is True:
+            details.append("dispatched; an external effect may have occurred")
+    elif event_type == "tool.denied" and (
+        success is True or dispatched is True
+    ):
+        outcome = "Outcome unknown"
+        style = theme.error
+        details.append("denial conflicts with reported execution state")
+    elif event_type == "tool.denied":
+        outcome = "Denied"
+        style = theme.border_approval
+        details.append("not dispatched")
+    elif event_type == "tool.skipped" and success is True:
+        outcome = "Outcome unknown"
+        style = theme.error
+        details.append("skip conflicts with reported success")
+    elif event_type == "tool.skipped":
+        outcome = "Skipped"
+        style = theme.border_approval
+        if dispatched is True:
+            details.append("tool did not run; earlier hooks may have run")
+        elif dispatched is False:
+            details.append("not dispatched")
+    elif success is True and dispatched is False and payload.get("replayed") is not True:
+        outcome = "Outcome unknown"
+        style = theme.error
+        details.append("success conflicts with no-dispatch report")
+    elif event_type == "tool.error" and success is True:
+        outcome = "Completed with error"
+        style = theme.error
+    elif event_type == "tool.error" and dispatched is False:
+        outcome = "Failed before dispatch"
+        style = theme.error
+    elif success is True:
+        outcome = "Completed"
+        style = theme.success
+    elif success is False:
+        outcome = "Failed"
+        style = theme.error
+        if dispatched is True:
+            details.append("dispatched")
+    else:
+        outcome = "Outcome unknown"
+        style = theme.error
+        if dispatched is False:
+            details.append("not dispatched")
+        elif dispatched is True:
+            details.append("dispatched")
+
+    exit_code = payload.get("exit_code")
+    if (
+        type(exit_code) is int
+        and -(2**31) <= exit_code <= 2**31 - 1
+    ):
+        details.append(f"exit code {exit_code}")
+    if payload.get("truncated") is True:
+        details.append("output truncated")
+    if payload.get("replayed") is True:
+        details.append("result replayed")
+
+    return _ToolLifecycleDisplay(activity, outcome, tuple(details), style)
 
 
 def _bounded_preview_lines(value: str) -> tuple[list[str], bool]:
@@ -1137,6 +1266,8 @@ class TerminalUI:
         """Render concise tool lifecycle state outside the assistant panel."""
 
         event_type = payload.get("type")
+        if type(event_type) is not str:
+            return
         if event_type in {"tool.output", "tool.output.tail"} and self._activity_turn_closed:
             return
         if event_type in _TURN_TERMINAL_EVENTS or event_type == "turn.started":
@@ -1244,33 +1375,33 @@ class TerminalUI:
                     error=True,
                 )
 
-        if event_type not in {
+        if event_type not in _TOOL_TERMINAL_EVENTS | {
             "tool.started",
             "tool.output",
             "tool.output.tail",
-            "tool.completed",
-            "tool.denied",
-            "tool.error",
         }:
             return
-        tool = terminal_safe_text(str(payload.get("tool", "unknown")), single_line=True)
-        # Keep the provider/runtime call identity exact for internal lookup and
-        # metadata.  Only the human-facing title/content is sanitized.
-        call_id = str(payload.get("call_id", ""))
+        activity = _tool_activity_label(payload.get("tool"))
+        call_id_value = payload.get("call_id")
+        call_id = call_id_value if type(call_id_value) is str else ""
         if event_type == "tool.started":
             return
         if event_type in {"tool.output", "tool.output.tail"}:
-            delta = terminal_safe_text(str(payload.get("delta", "")))
+            delta_value = payload.get("delta")
+            if type(delta_value) is not str:
+                return
+            delta = terminal_safe_text(delta_value)
             if not delta:
                 return
             stream = "stderr" if payload.get("stream") == "stderr" else "stdout"
             if event_type == "tool.output.tail":
                 delta = f"\n[Last captured {stream}]\n{delta}"
             entry_id = self._tool_output_entries.get(call_id)
+            new_output_entry = entry_id is None
             if entry_id is None:
                 entry_id = self.transcript.begin(
                     "tool",
-                    title=f"{tool} output",
+                    title=f"{activity} output",
                     metadata={"type": event_type, "call_id": call_id},
                 )
                 self._tool_output_entries[call_id] = entry_id
@@ -1278,10 +1409,37 @@ class TerminalUI:
             style = "red" if stream == "stderr" else ""
             if self._prompt_invalidator is not None:
                 self._conversation_needs_user_gap = True
+            elif self.screen_reader_mode:
+                if new_output_entry:
+                    self.console.print(
+                        Text(f"{activity} output", style="bold"),
+                        markup=False,
+                        highlight=False,
+                    )
+                self.console.print(
+                    delta,
+                    style=style,
+                    markup=False,
+                    highlight=False,
+                    end="" if delta.endswith("\n") else "\n",
+                )
             elif self._active_buffers is not None:
+                if new_output_entry:
+                    if self._active_buffers.tool_output:
+                        self._active_buffers.tool_output.append("\n")
+                    self._active_buffers.tool_output.append(
+                        f"{activity} output\n",
+                        style="bold",
+                    )
                 self._active_buffers.tool_output.append(delta, style=style)
                 self._refresh_live()
             else:
+                if new_output_entry:
+                    self.console.print(
+                        Text(f"{activity} output", style="bold"),
+                        markup=False,
+                        highlight=False,
+                    )
                 self.console.print(
                     delta,
                     style=style,
@@ -1293,31 +1451,24 @@ class TerminalUI:
         output_entry = self._tool_output_entries.pop(call_id, None)
         if output_entry is not None:
             self.transcript.finalize(output_entry)
-        labels = {
-            "tool.started": ("started", self.theme.prompt),
-            "tool.completed": (
-                "completed" if payload.get("success") else "failed",
-                self.theme.success if payload.get("success") else self.theme.error,
-            ),
-            "tool.denied": ("denied", self.theme.border_approval),
-            "tool.error": ("error", self.theme.error),
-        }
-        label, style = labels[event_type]
+        display = _tool_lifecycle_display(payload, theme=self.theme)
+        metadata = {"type": event_type}
+        call_id_value = payload.get("call_id")
+        if type(call_id_value) is str:
+            metadata["call_id"] = call_id_value
+        if type(payload.get("success")) is bool:
+            metadata["success"] = payload["success"]
         self.transcript.append(
             "tool",
-            f"{tool} [{label}]",
-            title=tool,
-            metadata={
-                key: payload[key]
-                for key in ("type", "call_id", "success")
-                if key in payload
-            },
+            display.summary,
+            title=display.activity,
+            metadata=metadata,
         )
         line = Text(
-            "TOOL  ", style="dim italic" if self.theme.name == "light" else "dim"
+            f"{display.activity}  ",
+            style="dim italic" if self.theme.name == "light" else "dim",
         )
-        line.append(tool, style="bold")
-        line.append(f" [{label}]", style=style)
+        line.append(display.summary, style=display.style)
         if self._prompt_invalidator is not None:
             self._conversation_needs_user_gap = True
         else:
