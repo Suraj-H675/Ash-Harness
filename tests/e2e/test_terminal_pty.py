@@ -105,6 +105,105 @@ asyncio.run(main())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize(("columns", "rows"), [(80, 24), (24, 6)])
+def test_session_picker_keeps_selection_visible_and_recovers_empty_search(
+    tmp_path: Path, columns: int, rows: int
+) -> None:
+    import fcntl
+    import termios
+
+    code = """
+import asyncio
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from ash.core.session import SessionPreviewMessage, SessionSummary
+from ash.ui.session_picker import SessionPicker
+
+async def main():
+    now = datetime.now(timezone.utc)
+    sessions = [
+        SessionSummary(
+            session_id=f"session-{i:02}", project_path="/fixture",
+            title=f"Task {i:02} parser work", created_at=now, updated_at=now,
+            message_count=4, model="fixture/model",
+        ) for i in range(12)
+    ]
+    selected = await SessionPicker(
+        sessions, no_color=True,
+        load_preview=lambda _: (
+            SessionPreviewMessage(role="assistant", content="Parser fix verified"),
+        ),
+    ).run()
+    Path(sys.argv[1]).write_text(json.dumps(selected))
+
+asyncio.run(main())
+"""
+    root = Path(__file__).parents[2]
+    result = tmp_path / "selected.json"
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, str(result)],
+        stdin=slave, stdout=slave, stderr=slave, cwd=root,
+        env={
+            "PATH": os.defpath, "HOME": str(tmp_path),
+            "PYTHONPATH": str(root / "src"), "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1", "TERM": "xterm-256color",
+            "NO_COLOR": "1",
+        },
+        close_fds=True,
+    )
+    os.close(slave)
+    screen = pyte.Screen(columns=columns, lines=rows)
+    stream = pyte.Stream(screen)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def wait_for(*markers: str) -> str:
+        deadline = time.monotonic() + 8
+        visible = ""
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 65_536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                stream.feed(decoder.decode(chunk))
+            visible = "\n".join(screen.display)
+            if all(marker in visible for marker in markers):
+                return visible
+            if process.poll() is not None:
+                break
+        pytest.fail(f"Session picker did not render {markers!r}: {visible!r}")
+
+    try:
+        wait_for("Resume session", "> Task 00", "Task 01", "Esc")
+        os.write(master, b"\x1b[A")
+        wait_for("> Task 11")
+        os.write(master, b"\x00")
+        preview = wait_for("> Task 11", "Excerpt:", "verified")
+        assert "Window too small" not in preview
+        os.write(master, b"zz-no-match")
+        wait_for("No matching sessions")
+        os.write(master, b"\r")
+        # Recover in the same picker, not a newly opened session.
+        os.write(master, b"\x15Task 03")
+        wait_for("> Task 03")
+        assert not result.exists()
+        os.write(master, b"\r")
+        assert process.wait(timeout=5) == 0
+        assert json.loads(result.read_text()) == "session-03"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        os.close(master)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 @pytest.mark.parametrize(("columns", "rows"), [(80, 24), (40, 12)])
 def test_coding_turn_lifecycle_is_readable_in_prompt_pty(
     tmp_path: Path,
@@ -1576,7 +1675,10 @@ asyncio.run(main())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
-def test_resume_and_clear_replace_the_active_conversation_view(tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_picker", [False, True])
+def test_resume_and_clear_replace_the_active_conversation_view(
+    tmp_path: Path, use_picker: bool
+) -> None:
     from datetime import datetime, timezone
 
     from ash.core.session import Message, SessionStore
@@ -1610,6 +1712,7 @@ def test_resume_and_clear_replace_the_active_conversation_view(tmp_path: Path) -
     store = SessionStore(db_directory / "sessions.db")
     active = store.create_session(str(workspace), model="lmstudio/local-model")
     selected = store.create_session(str(workspace), model="lmstudio/local-model")
+    store.rename_session(selected.session_id, "Session resume target")
     timestamp = datetime.now(timezone.utc)
     store.save_message(
         active.session_id,
@@ -1661,7 +1764,14 @@ def test_resume_and_clear_replace_the_active_conversation_view(tmp_path: Path) -
     try:
         expect(b"abandoned answer")
         expect("›".encode())
-        os.write(master_fd, f"/resume {selected.session_id}\r".encode())
+        if use_picker:
+            os.write(master_fd, b"/resume\r")
+            expect(b"Resume session")
+            os.write(master_fd, b"Session resume target")
+            expect(b"Session resume target")
+            os.write(master_fd, b"\r")
+        else:
+            os.write(master_fd, f"/resume {selected.session_id}\r".encode())
         expect(b"selected answer")
         resume_start = len(captured)
         os.write(master_fd, b"/status\r")

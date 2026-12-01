@@ -40,6 +40,34 @@ def _plain(value) -> str:
 
 
 @pytest.mark.asyncio
+async def test_no_match_enter_keeps_search_open_and_allows_recovery() -> None:
+    with create_pipe_input() as pipe:
+        picker = SessionPicker(
+            [_summary("first-id", "Frontend"), _summary("second-id", "Backend")],
+            search_sessions=lambda _: (),
+            input=pipe,
+            output=DummyOutput(),
+        )
+        pending = asyncio.create_task(picker.run())
+        pipe.send_text("unmatched\r")
+        try:
+            for _ in range(100):
+                if picker._query == "unmatched" and picker._accept_task is None and picker._search_task is None:
+                    break
+                await asyncio.sleep(0.01)
+            assert picker._query == "unmatched"
+            assert picker._accept_task is None
+            assert not pending.done()
+            picker.search_buffer.text = "backend"
+            pipe.send_text("\r")
+            assert await asyncio.wait_for(pending, 2) == "second-id"
+        finally:
+            if not pending.done():
+                pipe.send_bytes(b"\x03")
+                await asyncio.wait_for(pending, 2)
+
+
+@pytest.mark.asyncio
 async def test_session_picker_navigates_and_selects() -> None:
     with create_pipe_input() as pipe:
         picker = SessionPicker(
@@ -168,12 +196,12 @@ def test_session_picker_sanitizes_persisted_list_metadata() -> None:
     summary.model = "openai/model\x1b]0;owned\x07\nforged-model"
     picker = SessionPicker([summary], output=DummyOutput())
 
-    rendered = _plain(picker._render_list())
+    rendered = _plain(picker._list_control.create_content(80, 1).get_line(0))
 
     assert "\x1b[2J" not in rendered
     assert "\x1b]0;" not in rendered
     assert "\u202e" not in rendered
-    assert rendered.count("\n") == 1
+    assert "\n" not in rendered
     assert "s\\x1b" in rendered
     assert "openai/model\\x1b]0;owned" in rendered
 
@@ -184,7 +212,7 @@ def test_session_picker_redacts_credentials_in_titles() -> None:
         [_summary("first-id", f"Investigate {secret}")], output=DummyOutput()
     )
 
-    rendered = _plain(picker._render_list())
+    rendered = _plain(picker._list_control.create_content(80, 1).get_line(0))
     assert secret not in rendered
     assert "[REDACTED]" in rendered
 
@@ -238,7 +266,7 @@ def test_session_picker_uses_ash_identity_and_cell_safe_narrow_rows(
     )
 
     title = _plain(picker.application.layout.container.children[0].content.text)
-    row = _plain(picker._render_list()).rstrip("\n")
+    row = _plain(picker._list_control.create_content(34, 1).get_line(0))
 
     assert title.startswith("ASH  ·  Resume session")
     assert cell_len(row) <= 34
@@ -258,7 +286,7 @@ def test_session_picker_prioritizes_titles_and_fits_tiny_terminals(
         lambda: picker.application,
     )
 
-    row = _plain(picker._render_list()).rstrip("\n")
+    row = _plain(picker._list_control.create_content(columns, 1).get_line(0))
     assert cell_len(row) <= columns
     assert row.startswith(">")
     if 4 <= columns <= 12:
@@ -360,7 +388,7 @@ async def test_session_picker_enter_does_not_wait_for_search_after_clearing_quer
 
 
 @pytest.mark.asyncio
-async def test_session_picker_enter_rechecks_metadata_after_query_changes() -> None:
+async def test_session_picker_query_change_cancels_pending_acceptance() -> None:
     search_started = threading.Event()
     release_search = threading.Event()
     search_finished = threading.Event()
@@ -386,6 +414,10 @@ async def test_session_picker_enter_rechecks_metadata_after_query_changes() -> N
                 asyncio.to_thread(search_started.wait, 1), 1
             )
             picker.search_buffer.text = "frontend"
+            await asyncio.sleep(0)
+            assert not pending.done()
+            assert picker._accept_task is None
+            pipe.send_text("\r")
             assert await asyncio.wait_for(pending, 3) == "frontend-id"
             assert not search_finished.is_set()
         finally:

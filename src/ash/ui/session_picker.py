@@ -9,11 +9,13 @@ from typing import Any
 
 from prompt_toolkit.application import Application, get_app_or_none
 from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import FormattedText, StyleAndTextTuples
 from prompt_toolkit.input.base import Input
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import (
     BufferControl,
+    ConditionalContainer,
     FormattedTextControl,
     HSplit,
     Layout,
@@ -25,6 +27,7 @@ from prompt_toolkit.output.base import Output
 from rich.cells import cell_len, set_cell_size
 from ash.core.session import SessionPreviewMessage, SessionSummary
 from ash.core.redaction import redact_text
+from ash.ui.picker import SelectedRowsControl
 from ash.ui.safe_text import terminal_safe_text
 from ash.ui.theme import get_theme, overlay_styles, prompt_style
 
@@ -68,10 +71,9 @@ class SessionPicker:
         self._selected = 0
         self._query = ""
         self._search_generation = 0
-        self._query_changed_event = asyncio.Event()
         self._search_task: asyncio.Task[None] | None = None
         self._active = False
-        self._accept_pending = False
+        self._accept_task: asyncio.Task[None] | None = None
         self._previewed_id: str | None = None
         self._preview_text = ""
         self._preview_generation = 0
@@ -106,19 +108,31 @@ class SessionPicker:
                 ),
             ]
         )
-        self._list_control = FormattedTextControl(self._render_list)
+        self._list_control = SelectedRowsControl(
+            lambda: len(self._filtered), lambda: self._selected, self._render_row
+        )
         self._preview_control = FormattedTextControl(self._render_preview)
         root = HSplit(
             [
                 title,
                 search,
-                Window(height=1, char="─", style="class:separator"),
-                Window(self._list_control, wrap_lines=False),
                 Window(
-                    self._preview_control,
-                    height=Dimension(min=2, max=6),
-                    wrap_lines=True,
-                    style="class:preview",
+                    self._list_control,
+                    height=Dimension(min=1, weight=4),
+                    wrap_lines=False,
+                    always_hide_cursor=True,
+                ),
+                ConditionalContainer(
+                    Window(
+                        self._preview_control,
+                        height=self._preview_height,
+                        wrap_lines=True,
+                        style="class:preview",
+                    ),
+                    filter=Condition(
+                        lambda: self._previewed_id is not None
+                        and self.application.output.get_size().rows >= 5
+                    ),
                 ),
                 Window(
                     FormattedTextControl(self._render_footer),
@@ -153,7 +167,9 @@ class SessionPicker:
     def _on_query_changed(self, _: Buffer) -> None:
         self._query = " ".join(self.search_buffer.text.casefold().split())
         self._search_generation += 1
-        self._query_changed_event.set()
+        if self._accept_task is not None:
+            self._accept_task.cancel()
+            self._accept_task = None
         self._content_matches = ()
         self._apply_filter()
         self._clear_preview()
@@ -197,6 +213,7 @@ class SessionPicker:
         finally:
             if self._search_task is current_task:
                 self._search_task = None
+                self.application.invalidate()
 
     def _apply_filter(self, *, preferred_session_id: str | None = None) -> None:
         terms = self._query.split()
@@ -244,60 +261,43 @@ class SessionPicker:
             )
         ).casefold()
 
-    def _page(self) -> tuple[int, int]:
-        app = get_app_or_none()
-        rows = app.output.get_size().rows if app is self.application else 24
-        page_size = max(1, rows - 9)
-        start = min(
-            max(0, self._selected - page_size + 1),
-            max(0, len(self._filtered) - page_size),
-        )
-        return start, start + page_size
-
-    def _render_list(self) -> FormattedText:
+    def _render_row(self, index: int, columns: int) -> StyleAndTextTuples:
         if not self._filtered:
-            return FormattedText([("class:empty", " No matching sessions")])
-        app = get_app_or_none()
-        columns = app.output.get_size().columns if app is self.application else 80
-        fragments: list[tuple[str, str]] = []
-        start, end = self._page()
-        for index, session in enumerate(self._filtered[start:end], start=start):
-            style = "class:selected" if index == self._selected else ""
-            marker = ("> " if index == self._selected else "  ")[:columns]
-            title = terminal_safe_text(
-                redact_text(session.title or "(untitled)"), single_line=True
-            )
-            model = terminal_safe_text(
-                redact_text(session.model or "unknown model"), single_line=True
-            )
-            session_id = terminal_safe_text(session.session_id[:8], single_line=True)
-            metadata = (
-                f"{session.message_count} msg  {_relative_time(session.updated_at)}  "
-                f"{model}  {session_id}"
-            )
-            row_budget = max(0, columns - cell_len(marker))
-            if row_budget >= 16:
-                metadata_budget = min(
-                    cell_len(metadata),
-                    max(8, row_budget // 2),
-                    row_budget - 6,
-                )
-                metadata = _fit_cell_text(metadata, metadata_budget)
-            else:
-                metadata = ""
-            separator = "  " if metadata else ""
-            title_budget = max(0, row_budget - cell_len(separator) - cell_len(metadata))
-            title = _fit_cell_text(title, title_budget)
-            fragments.extend(
-                [
-                    (style, marker),
-                    (f"{style} class:session-title".strip(), title),
-                    (style, separator),
-                    (f"{style} class:meta".strip(), metadata),
-                    (style, "\n"),
-                ]
-            )
-        return FormattedText(fragments)
+            searching = self._search_task is not None and not self._search_task.done()
+            message = " Searching history…" if searching else " No matching sessions"
+            return [("class:empty", _fit_cell_text(message, columns))]
+        session = self._filtered[index]
+        style = "class:selected" if index == self._selected else ""
+        marker = ("> " if index == self._selected else "  ")[:columns]
+        title = terminal_safe_text(
+            redact_text(session.title or "(untitled)"), single_line=True
+        )
+        model = terminal_safe_text(
+            redact_text(session.model or "unknown model"), single_line=True
+        )
+        session_id = terminal_safe_text(session.session_id[:8], single_line=True)
+        row_budget = max(0, columns - cell_len(marker))
+        age = _relative_time(session.updated_at)
+        metadata = f"{session.message_count} msg  {age}"
+        if row_budget >= 64:
+            metadata += f"  {model}  {session_id}"
+        if row_budget >= 24:
+            metadata = _fit_cell_text(metadata, min(cell_len(metadata), row_budget // 2))
+        else:
+            metadata = ""
+        separator = "  " if metadata else ""
+        title_budget = max(0, row_budget - cell_len(separator) - cell_len(metadata))
+        return [
+            (style, marker),
+            (f"{style} class:session-title".strip(), _fit_cell_text(title, title_budget)),
+            (style, separator),
+            (f"{style} class:meta".strip(), metadata),
+        ]
+
+    def _preview_height(self) -> Dimension:
+        rows = self.application.output.get_size().rows
+        maximum = max(1, min(6, rows // 3))
+        return Dimension(min=min(2, maximum), max=maximum)
 
     def _render_preview(self) -> FormattedText:
         if not self._previewed_id:
@@ -361,8 +361,9 @@ class SessionPicker:
                         if message.content
                     ]
                     text = "\n".join(messages_text)
-                    preview_text = text[:1200] + (
-                        "…" if len(text) > 1200 else ""
+                    preview_text = (
+                        "Excerpt: " + text[:1200] + ("…" if len(text) > 1200 else "")
+                        if text else "No transcript messages"
                     )
                 if (
                     generation != self._preview_generation
@@ -392,8 +393,9 @@ class SessionPicker:
         hints = (
             "↑/↓ navigate  Enter resume  Ctrl-Space preview  Esc cancel",
             "↑/↓ move  Enter resume  Ctrl-Space preview  Esc",
-            "↑/↓  Enter resume  Ctrl-Space",
-            "↑/↓  Enter  Ctrl-Space",
+            "↑/↓ Enter  Ctrl-Space preview  Esc",
+            "↑↓ Enter Ctrl-Space Esc",
+            "↑/↓ Enter  ^Space  Esc",
             "Enter  Esc",
             "Esc",
         )
@@ -415,37 +417,34 @@ class SessionPicker:
 
         @bindings.add("enter", eager=True)
         def accept(event: Any) -> None:
-            if self._accept_pending:
+            if event.app.is_done or self._accept_task is not None:
                 return
-            self._accept_pending = True
+            selected = self._selected_session_id()
+            search_task = self._search_task
+            if search_task is None or search_task.done() or self._selected_session_matches_metadata():
+                if selected is not None:
+                    event.app.exit(result=selected)
+                return
+
+            generation = self._search_generation
 
             async def accept_after_search() -> None:
+                current_task = asyncio.current_task()
                 try:
-                    while self._query and not self._selected_session_matches_metadata():
-                        search_task = self._search_task
-                        if search_task is None:
-                            break
-                        self._query_changed_event.clear()
-                        query_change_task = asyncio.create_task(
-                            self._query_changed_event.wait()
-                        )
-                        try:
-                            await asyncio.wait(
-                                (search_task, query_change_task),
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                        finally:
-                            if not query_change_task.done():
-                                query_change_task.cancel()
-                            await asyncio.gather(
-                                query_change_task,
-                                return_exceptions=True,
-                            )
-                    event.app.exit(result=self._selected_session_id())
+                    # Editing the query cancels this selection intent, not the
+                    # shared search worker. A new query needs a new Enter.
+                    await asyncio.shield(search_task)
+                    if generation != self._search_generation or event.app.is_done:
+                        return
+                    selected_id = self._selected_session_id()
+                    if selected_id is not None:
+                        event.app.exit(result=selected_id)
                 finally:
-                    self._accept_pending = False
+                    if self._accept_task is current_task:
+                        self._accept_task = None
+                    self.application.invalidate()
 
-            event.app.create_background_task(accept_after_search())
+            self._accept_task = event.app.create_background_task(accept_after_search())
 
         @bindings.add("c-space", eager=True)
         def preview(event: Any) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,26 +46,37 @@ class PickerInterrupted:
     """Distinguish Ctrl-C from picker actions that return no selection."""
 
 
-class _PickerListControl(UIControl):
-    """Keep the actual selection visible using the renderer's scroll geometry."""
+class SelectedRowsControl(UIControl):
+    """Render selectable rows lazily; terminal geometry keeps selection visible."""
 
-    def __init__(self, picker: FilterPicker) -> None:
-        self.picker = picker
+    def __init__(
+        self,
+        count: Callable[[], int],
+        selected: Callable[[], int],
+        render_row: Callable[[int, int], StyleAndTextTuples],
+        *,
+        focusable: bool = False,
+    ) -> None:
+        self._count = count
+        self._selected = selected
+        self._render_row = render_row
+        self._focusable = focusable
 
     def is_focusable(self) -> bool:
-        return not self.picker.filterable
+        return self._focusable
 
     def preferred_height(
         self, width: int, max_available_height: int, wrap_lines: bool,
         get_line_prefix: Any,
     ) -> int:
-        return min(max_available_height, max(1, len(self.picker._filtered)))
+        return min(max_available_height, max(1, self._count()))
 
     def create_content(self, width: int, height: int) -> UIContent:
+        count = max(1, self._count())
         return UIContent(
-            get_line=lambda index: self.picker._render_row(index, width),
-            line_count=max(1, len(self.picker._filtered)),
-            cursor_position=Point(x=0, y=self.picker._selected),
+            get_line=lambda index: self._render_row(index, width),
+            line_count=count,
+            cursor_position=Point(x=0, y=min(max(0, self._selected()), count - 1)),
             show_cursor=False,
         )
 
@@ -124,7 +135,12 @@ class FilterPicker:
         filter_container = ConditionalContainer(
             filter_row, filter=Condition(lambda: self.filterable)
         )
-        self._list_control = _PickerListControl(self)
+        self._list_control = SelectedRowsControl(
+            lambda: len(self._filtered),
+            lambda: self._selected,
+            self._render_row,
+            focusable=not filterable,
+        )
         self._detail_control = FormattedTextControl(self._render_detail)
         self._footer_control = FormattedTextControl(self._render_footer)
         self._embedded_list_window = Window(
