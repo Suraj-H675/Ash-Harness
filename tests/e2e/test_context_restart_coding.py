@@ -985,8 +985,9 @@ async def test_opted_in_restart_after_harmless_navigation_rejections(tmp_path: P
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late_edit", [False, True])
+@pytest.mark.parametrize("output_format", ["direct", "stream-json"])
 async def test_real_edit_check_context_overflow_reports_only_fresh_recorded_evidence(
-    tmp_path: Path, late_edit: bool,
+    tmp_path: Path, late_edit: bool, output_format: str,
 ) -> None:
     import json
 
@@ -1064,8 +1065,11 @@ async def test_real_edit_check_context_overflow_reports_only_fresh_recorded_evid
     guard = SafetyGuard(tmp_path)
     store = SessionStore(tmp_path / "report.db")
     provider = Provider()
+    output = io.StringIO()
+    ui = HeadlessUI(output_format="text" if output_format == "direct" else output_format,
+                    stream=output)
     loop = AshLoop(
-        store, provider, guard, HeadlessUI(output_format="text", stream=io.StringIO()),
+        store, provider, guard, ui,
         tmp_path, tools={"replace_file_content": ReplaceFileContentTool(guard),
                          "run_command": RunCommandTool(guard, project_root=tmp_path)},
         config=AshConfig(model="custom/real-final-report-evidence", workspace_root=tmp_path,
@@ -1087,16 +1091,50 @@ async def test_real_edit_check_context_overflow_reports_only_fresh_recorded_evid
         FileCheckpointMiddleware(store, guard, checkpoint_context), SecretRedactionMiddleware(),
     ])
     try:
-        session = await loop.start_session()
+        if output_format == "direct":
+            session = await loop.start_session()
+            if late_edit:
+                with pytest.raises(SessionForkConflictError):
+                    await run_with_context_continuation(loop, task, max_continuations=1, allow_tool_free_finalization=True)
+            else:
+                result = await run_with_context_continuation(loop, task, max_continuations=1, allow_tool_free_finalization=True)
+                assert result.tool_free_finalized and result.context_continuations == 0
+                assert result.session_id == session.session_id
+        else:
+            from ash.cli import _bootstrap_and_headless
+
+            code = await _bootstrap_and_headless(
+                loop, loop._config, prompt=task, session_id=None, ui=ui,
+                context_continuations=1,
+            )
+            sessions = store.list_sessions(project_path=str(tmp_path))
+            assert len(sessions) == 1
+            session = sessions[0]
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            assert not any(e["type"] == "turn.completed" for e in rows)
+            if late_edit:
+                assert code != 0 and rows[-1]["type"] == "error"
+                assert not any(e["type"] == "turn.finalized.tool_free" for e in rows)
+            else:
+                assert code == 0
+                final = rows[-1]
+                assert final["type"] == "turn.finalized.tool_free"
+                assert final["tool_free_finalized"] is True
+                assert final["context_continuations"] == 0
+                assert final["session_id"] == session.session_id
+                assert final["task_usage"]["total_tokens"] == store.get_session_usage(session.session_id).total_tokens
+                assert final["task_usage"]["session_count"] == 1
+                durable = [e.event for e in store.list_runtime_events(session.session_id)
+                           if e.event.get("type") == "turn.finalized.tool_free"]
+                assert len(durable) == 1
+                assert final["event_id"] == durable[0]["event_id"]
+                assert final["turn_id"] == durable[0]["turn_id"]
+                assert final["source_interrupted_turn_id"] == durable[0]["source_interrupted_turn_id"]
+                assert final["tool_calls_executed"] == 0
         if late_edit:
-            with pytest.raises(SessionForkConflictError):
-                await run_with_context_continuation(loop, task, max_continuations=1, allow_tool_free_finalization=True)
             assert provider.report_requests == 0 and source.read_text() == "VALUE = 3\n"
         else:
-            result = await run_with_context_continuation(loop, task, max_continuations=1, allow_tool_free_finalization=True)
-            assert result.tool_free_finalized and result.context_continuations == 0
-            assert result.session_id == session.session_id and provider.report_requests == 1
-            assert source.read_text() == "VALUE = 2\n"
+            assert provider.report_requests == 1 and source.read_text() == "VALUE = 2\n"
         saved = store.load_session(session.session_id)
         commands = [call for call in saved.tool_calls if call.tool_name == "run_command"]
         assert len(commands) == 1 and commands[0].success is True and commands[0].exit_code == 0
@@ -1104,5 +1142,172 @@ async def test_real_edit_check_context_overflow_reports_only_fresh_recorded_evid
         assert [m.metadata["provider_state"] for m in saved.messages if m.metadata.get("provider_state")] == provider.states
         assert len(store.session_tree(session.session_id)) == 1
         assert not store.verify_audit_log(session.session_id)
+    finally:
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_budget", [18_500, 20_000, 0])
+@pytest.mark.parametrize("output_format", ["direct", "stream-json"])
+async def test_context_restart_shares_configured_token_allowance(
+    tmp_path: Path, token_budget: int, output_format: str,
+) -> None:
+    """An opt-in restart must not reset the operator's token allowance."""
+    from ash.config import AshConfig
+    from ash.core.secret_middleware import SecretRedactionMiddleware
+    from ash.providers.replay_state import ProviderReplayCredentialIdentity
+
+    source = tmp_path / "value.py"
+    source.write_text("VALUE = 1\n")
+    guard = SafetyGuard(tmp_path)
+    store = SessionStore(tmp_path / "task-budget.db")
+
+    class Provider(ProviderABC):
+        model_name = "shared-task-budget-fixture"
+        _ash_declared_capabilities = ProviderCapabilities(native_tools=True)
+
+        def __init__(self) -> None:
+            self.parent_requests = 0
+            self.child_requests = 0
+
+        def count_tokens(self, text: str) -> int:
+            return max(1, (len(text) + 3) // 4)
+
+        def replay_credential_identity(self):
+            return ProviderReplayCredentialIdentity.from_secret(
+                "synthetic-budget-fixture", scope=("shared-task-budget",)
+            )
+
+        async def stream_chat(self, messages, temperature=0.0, tools=None):
+            child = any(
+                "Original user coding task (preserved verbatim)" in m.get("content", "")
+                for m in messages if m.get("role") == "user"
+            )
+            if not child:
+                self.parent_requests += 1
+                assert self.parent_requests == 1
+                yield StreamChunk(
+                    native_tool_calls=[{"id": "parent-read", "name": "read_file",
+                                        "arguments": {"file_path": "value.py"}}],
+                    provider_state=[{"type": "reasoning", "id": "parent-state",
+                                     "summary": [], "status": "completed",
+                                     "encrypted_content": "Ab0_" * 12_000}],
+                    prompt_tokens=3500, completion_tokens=500, is_done=True,
+                )
+                return
+            self.child_requests += 1
+            assert not any(m.get("provider_state") for m in messages)
+            if self.child_requests <= 3:
+                name, args = "read_file", {"file_path": "value.py"}
+            elif self.child_requests == 4:
+                name, args = "replace_file_content", {
+                    "file_path": "value.py", "target_content": "VALUE = 1",
+                    "replacement_content": "VALUE = 2",
+                }
+            else:
+                assert self.child_requests == 5
+                yield StreamChunk(content="Completed.", prompt_tokens=1000,
+                                  completion_tokens=100, is_done=True)
+                return
+            yield StreamChunk(
+                native_tool_calls=[{"id": f"child-{self.child_requests}", "name": name,
+                                    "arguments": args}],
+                prompt_tokens=4000, completion_tokens=500, is_done=True,
+            )
+
+    provider = Provider()
+    output = io.StringIO()
+    ui = HeadlessUI(output_format="text" if output_format == "direct" else output_format,
+                    stream=output)
+    loop = AshLoop(
+        store, provider, guard, ui,
+        tmp_path, tools={"read_file": ReadFileTool(guard),
+                         "replace_file_content": ReplaceFileContentTool(guard)},
+        config=AshConfig(model="custom/shared-task-budget-fixture",
+                         workspace_root=tmp_path, db_directory=tmp_path / "db",
+                         memory_backend="off", max_context_tokens=8192,
+                         max_completion_tokens=1000, max_turn_total_tokens=token_budget),
+        system_prompt="Inspect the source before changing it.",
+        safety_tier="auto_approve",
+    )
+    loop.tool_middlewares.append(SecretRedactionMiddleware())
+    loop._safe_edit_preflight = True
+    try:
+        if output_format == "direct":
+            parent = await loop.start_session()
+            result = await run_with_context_continuation(
+                loop, "Change VALUE to 2.", max_continuations=1,
+            )
+        else:
+            import json
+            from types import SimpleNamespace
+            from ash.cli import _bootstrap_and_headless
+
+            code = await _bootstrap_and_headless(
+                loop, loop._config, prompt="Change VALUE to 2.", session_id=None,
+                ui=ui, context_continuations=1,
+            )
+            assert code == (1 if token_budget else 0)
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            terminals = [e for e in rows if e["type"] == "turn.completed"]
+            assert len(terminals) == 1 and rows[-1] == terminals[0]
+            final = terminals[0]
+            assert final["context_continuations"] == 1
+            assert final["tool_free_finalized"] is False
+            result = SimpleNamespace(**final)
+            sessions = store.list_sessions(project_path=str(tmp_path))
+            assert len(sessions) == 2
+            parent = next(s for s in sessions if s.parent_session_id is None)
+            child_events = [e.event for e in store.list_runtime_events(result.session_id)
+                            if e.event.get("type") == "turn.completed"]
+            assert len(child_events) == 1
+            assert final["event_id"] == child_events[0]["event_id"]
+            assert final["turn_id"] == child_events[0]["turn_id"]
+            assert final["stop_reason"] == child_events[0]["stop_reason"]
+            assert "task_usage" not in child_events[0]
+        assert result.context_continuations == 1
+        assert result.session_id != parent.session_id
+        parent_usage = store.get_session_usage(parent.session_id)
+        child_usage = store.get_session_usage(result.session_id)
+        print("TASK_BUDGET", token_budget, "parent", parent_usage.total_tokens,
+              "child", child_usage.total_tokens, "requests", provider.child_requests,
+              "stop", loop._last_turn_stop_reason)
+        assert parent_usage.total_tokens == 4000
+        if token_budget:
+            assert source.read_text() == "VALUE = 1\n"
+            assert loop._last_turn_stop_reason == "token_budget"
+            child_calls = store.load_session(result.session_id).tool_calls
+            assert not any(c.tool_name == "replace_file_content" and c.dispatched
+                           for c in child_calls)
+            assert loop._last_turn_token_budget == token_budget - 4000
+            if token_budget == 18_500:
+                assert provider.child_requests == 3
+                assert child_usage.total_tokens == 13_500
+                events = [e.event for e in store.list_runtime_events(result.session_id)]
+                rejection = next(e for e in events if e.get("type") == "context.request.rejected")
+                assert rejection["cause"] == "turn_budget"
+                assert rejection["dispatch_status"] == "not_dispatched"
+                assert rejection["turn_token_limit"] == 14_500
+            else:
+                # Even if the provider reports more usage than locally
+                # reserved, the pending edit must not be dispatched.
+                assert provider.child_requests == 4
+                assert child_usage.total_tokens == 18_000
+                edit = next(c for c in child_calls if c.tool_name == "replace_file_content")
+                assert not edit.approved and not edit.dispatched and not edit.executed
+        else:
+            assert source.read_text() == "VALUE = 2\n"
+            assert result.response == "Completed."
+            assert provider.child_requests == 5
+        assert result.task_usage is not None
+        assert result.task_usage["total_tokens"] == (
+            parent_usage.total_tokens + child_usage.total_tokens
+        )
+        assert result.task_usage["token_budget"] == token_budget
+        assert result.task_usage["session_count"] == 2
+        assert loop._config.max_turn_total_tokens == token_budget
+        assert loop._continuation_accounting is None
+        assert not store.verify_audit_log(parent.session_id)
+        assert not store.verify_audit_log(result.session_id)
     finally:
         await loop.aclose()

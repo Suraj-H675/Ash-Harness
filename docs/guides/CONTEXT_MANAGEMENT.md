@@ -14,7 +14,13 @@ in `~/.ash/ash.toml` or `ASH_MAX_TURN_ITERATIONS` to choose a value from 1 to
 100. This user-owned limit does not include extra cycles Ash may allow to apply
 queued steering messages. A configured `max_turn_total_tokens` also limits the
 combined prompt and completion tokens for a turn; `0` disables that token
-limit.
+limit. For a fresh one-shot task with context continuations enabled, this
+allowance is shared across the original and subsequent reasoning windows.
+Recorded usage is subtracted before a new turn, including optional planning.
+Local admission and response limits are estimates; provider-reported usage
+may exceed an estimate on the last request, but the normal exhausted-budget
+boundary prevents dispatching its pending tools. This is not an account-wide
+billing or hard provider-side spending limit.
 
 For a more involved **one-shot** coding task, explicitly opt into more cycles
 without editing your persistent profile, for example:
@@ -541,6 +547,13 @@ queries or permissions. The active path guard and permission policy can omit
 hints; the child must perform fresh permitted inspection. Truncated reads,
 batch reads and search-only results do not supply these hints. Explicit
 user-authored restart handoffs stay unchanged.
+
+One-shot JSON keeps the existing `usage` field and, with continuations
+enabled, includes `task_usage`: recorded prompt, completion, cache and
+estimated usage totals across the actual parent and any fresh child windows
+of this invocation (including a tool-free final report, if used). It also
+records the task token budget and number of accounted sessions. It is not a
+claim about unobserved provider usage or independent external work.
 
 This option does not resolve context limits automatically in every case. It
 does not extend the outer process deadline, retries neither provider outages

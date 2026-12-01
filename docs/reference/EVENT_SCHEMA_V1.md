@@ -188,6 +188,15 @@ or cancelled report leaves its reporting turn interrupted and emits no
 `turn.usage`; the interrupted coding turn's usage is unchanged. The
 `turn.finalized.tool_free` event retains `source_interrupted_turn_id`.
 
+With opt-in one-shot context continuations, the final streamed terminal
+event is withheld until one-shot result accounting and cleanup finish.
+It preserves the durable event identity and type (`turn.completed` or
+`turn.finalized.tool_free`) and adds continuation count and task-wide
+recorded usage. The single-result JSON form retains its existing
+`turn.completed` discriminator, with `runtime_terminal_type` identifying
+a tool-free reporting event. These result fields are a projection, not
+another durable turn or evidence that the requested coding task passed.
+
 The estimate and provider-reported usage are separate units of evidence. A
 provider's reported prompt count may omit retained opaque reasoning or count
 schemas and other input differently. It does not prove the full occupied

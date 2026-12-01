@@ -48,6 +48,8 @@ class FailingThenSuccessfulCodingLoop:
         self.inputs: list[str] = []
         self.recovered_calls = 0
         self.observed_wall_budget: float | None = None
+        self._config = None
+        self._continuation_accounting = None
 
     @asynccontextmanager
     async def wall_time_budget(self, seconds: float):
@@ -231,6 +233,7 @@ async def test_unrecoverable_context_failures_are_not_silently_retried(
         )
     assert loop.model_attempts == 1
     assert loop.recovered_calls == 0
+    assert loop._continuation_accounting is None
 
 
 @pytest.mark.asyncio
@@ -334,7 +337,10 @@ async def test_headless_json_reports_child_session_after_safe_context_restart(
     assert rows[0]["context_continuations"] == 1
     assert rows[0]["tool_free_finalized"] is False
     assert rows[0]["response"] == "Completed after verifying actual workspace"
+    assert rows[0]["task_usage"]["session_count"] == 2
+    assert rows[0]["task_usage"]["scope"] == "recorded_one_shot_context_continuation_task"
     assert loop._safe_edit_preflight is False
+    assert loop._continuation_accounting is None
 
 
 def test_automatic_context_edit_progress_is_bounded_and_sanitized(
@@ -625,3 +631,49 @@ def test_automatic_context_edit_progress_qualifies_stale_and_omits_unsafe_rows(
     assert "Recorded successful local-edit checkpoint paths" not in (
         no_edit_child.messages[0].content
     )
+
+def test_continuation_accounting_counts_only_current_invocation_and_never_resets() -> None:
+    from ash.core.context_continuation import ContinuationAccounting
+    from ash.core.session import SessionUsage
+    from ash.exceptions import AshError
+
+    # Persisted snapshot values are inputs to this narrow arithmetic test.
+    class Store:
+        usage = {
+            "parent": SessionUsage(total_tokens=70, prompt_tokens=60, completion_tokens=10),
+            "child": SessionUsage(),
+            "unrelated": SessionUsage(total_tokens=900, prompt_tokens=900),
+        }
+        def get_session_usage(self, session_id):
+            return self.usage[session_id].model_copy()
+
+    store = Store()
+    accounting = ContinuationAccounting(store, 200)
+    accounting.include_session("parent")
+    store.usage["parent"] = SessionUsage(
+        total_tokens=150, prompt_tokens=120, completion_tokens=30,
+        cache_read_tokens=40, cost_usd=0.01,
+    )
+    accounting.include_session("child")
+    assert accounting.limit_for_turn("child", 200) == 120
+    assert accounting.limit_for_turn("child", 30) == 30
+    assert accounting.limit_for_turn("child", 0) == 120
+    store.usage["child"] = SessionUsage(
+        total_tokens=120, prompt_tokens=100, completion_tokens=20,
+        estimated_prompt_tokens=100, estimated_completion_tokens=20,
+        pricing_unknown_turns=1,
+    )
+    totals = accounting.summary()
+    assert totals["total_tokens"] == 200 and totals["prompt_tokens"] == 160
+    assert totals["completion_tokens"] == 40 and totals["cache_read_tokens"] == 40
+    assert totals["has_estimates"] is True and totals["cost_known"] is False
+    assert totals["session_count"] == 2 and totals["cost_usd"] == 0.01
+    with pytest.raises(AshError, match="no further model request authorized"):
+        accounting.limit_for_turn("child", 0)
+    with pytest.raises(RuntimeError, match="untracked"):
+        accounting.limit_for_turn("unrelated", 0)
+    with pytest.raises(RuntimeError, match="duplicate"):
+        accounting.include_session("child")
+    store.usage["parent"] = SessionUsage()
+    with pytest.raises(RuntimeError, match="invalid context-continuation usage"):
+        accounting.summary()

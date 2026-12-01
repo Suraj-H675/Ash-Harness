@@ -692,6 +692,20 @@ class ReadFilesTool(BaseTool):
     def __init__(self, safety_guard: SafetyGuard) -> None:
         super().__init__(safety_guard)
         self._reader = ReadFileTool(safety_guard)
+        self._reference_admission_context: ContextVar[
+            Callable[[ReadFileTool, dict[str, Any], ToolResult], str | None] | None
+        ] = ContextVar(f"batch_read_reference_admission_{id(self)}", default=None)
+
+    @contextmanager
+    def reference_admission_context(
+        self, callback: Callable[[ReadFileTool, dict[str, Any], ToolResult], str | None],
+    ) -> Iterator[None]:
+        """Offer exact current-turn references for complete, freshly scoped reads."""
+        token = self._reference_admission_context.set(callback)
+        try:
+            yield
+        finally:
+            self._reference_admission_context.reset(token)
 
     async def run(self, **kwargs: Any) -> ToolResult:
         args = ReadFilesArgs(**kwargs)
@@ -788,6 +802,39 @@ class ReadFilesTool(BaseTool):
             return complete
         if retained == len(args.files) and budget.accepts(complete):
             return complete
+
+        # Preserve new source instead of uniformly shortening every range
+        # when complete prior single-read evidence can be safely referenced.
+        # Never reference a failed or partial observation, or turn a redacted
+        # batch into an apparently complete result. The original fitting path
+        # remains authoritative if the alternative still cannot fit.
+        reference_admission = self._reference_admission_context.get()
+        if (
+            reference_admission is not None
+            and all(r.success and not r.truncated and r.error is None for r in full_results)
+            and redact_text(complete.output) == complete.output
+        ):
+            referenced_results = []
+            for item, result in zip(args.files, full_results, strict=True):
+                reference = reference_admission(
+                    self._reader, item.model_dump(exclude_unset=True), result,
+                )
+                referenced_results.append(
+                    result.model_copy(update={
+                        "output": reference, "token_count": count_output_tokens(reference),
+                    }) if reference else result
+                )
+            if any(a is not b for a, b in zip(full_results, referenced_results, strict=True)):
+                count, candidate = build_candidate(referenced_results)
+                if (
+                    count == len(args.files)
+                    and candidate.success
+                    and not candidate.truncated
+                    and redact_text(candidate.output) == candidate.output
+                    and len(candidate.output.encode("utf-8")) < len(complete.output.encode("utf-8"))
+                    and budget.accepts(candidate)
+                ):
+                    return candidate
 
         candidate_limits: set[int] = {1, *requested_limits}
         limit = 1

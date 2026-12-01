@@ -110,11 +110,12 @@ class HeadlessUI:
                     self._defer_runtime_completion
                     and self._last_runtime_completion is not None
                 ):
-                    event = {
-                        **self._last_runtime_completion,
-                        **payload,
-                        "type": "turn.completed",
-                    }
+                    # The one-shot result enriches the terminal event, not the
+                    # durable journal. Preserve its actual runtime identity.
+                    terminal = self._last_runtime_completion
+                    event = {**terminal, **payload, "type": terminal["type"]}
+                    if "model" in terminal:
+                        event["model"] = terminal["model"]
                     self._notify(event)
                     self._emit(event)
                     return
@@ -124,7 +125,12 @@ class HeadlessUI:
             if self.output_format == "json" and self._last_runtime_completion is not None:
                 # Reuse the authoritative runtime envelope. Calling the runtime
                 # enricher here would queue a second durable turn.completed event.
-                event = {**self._last_runtime_completion, **payload, "type": "turn.completed"}
+                terminal = self._last_runtime_completion
+                event = {**terminal, **payload, "type": "turn.completed"}
+                if terminal["type"] != "turn.completed":
+                    # Keep the existing one-shot JSON result discriminator,
+                    # while identifying the actual durable event it projects.
+                    event["runtime_terminal_type"] = terminal["type"]
                 self._emit(event)
                 return
         if self.output_format in {"json", "stream-json"}:
@@ -160,7 +166,13 @@ class HeadlessUI:
 
     def emit_event(self, payload: dict[str, Any]) -> None:
         event = self._prepare(payload)
-        if self._runtime_events_bound and event.get("type") == "turn.completed":
+        if self._runtime_events_bound and (
+            event.get("type") == "turn.completed"
+            or (
+                self._defer_runtime_completion
+                and event.get("type") == "turn.finalized.tool_free"
+            )
+        ):
             self._last_runtime_completion = dict(event)
             if self.output_format == "stream-json" and self._defer_runtime_completion:
                 return

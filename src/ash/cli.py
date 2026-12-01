@@ -6065,7 +6065,7 @@ async def _bootstrap_and_headless(
                 f"{prompt}\n\nReturn only JSON matching this schema:\n"
                 f"{json.dumps(schema, ensure_ascii=False)}"
             )
-        if require_check_command is not None:
+        if require_check_command is not None or context_continuations:
             defer_completion = getattr(ui, "set_defer_runtime_completion", None)
             if callable(defer_completion):
                 defer_completion(True)
@@ -6129,6 +6129,8 @@ async def _bootstrap_and_headless(
         }
         if context_continuations:
             payload["context_continuations"] = completed_restarts
+            if continued.task_usage is not None:
+                payload["task_usage"] = continued.task_usage
             payload["tool_free_finalized"] = bool(continued.tool_free_finalized)
             if continued.tool_free_finalization_usage is not None:
                 payload["tool_free_finalization_usage"] = (

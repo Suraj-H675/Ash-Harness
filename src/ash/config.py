@@ -545,7 +545,8 @@ class AshConfig(BaseSettings):
         le=10_000_000,
         description=(
             "Maximum prompt plus completion tokens consumed by one agent turn; "
-            "0 disables the turn-wide limit."
+            "Opt-in one-shot context continuations share this allowance; "
+            "0 disables the limit."
         ),
     )
     max_turn_iterations: int = Field(

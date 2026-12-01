@@ -14587,3 +14587,206 @@ async def test_loop_negotiates_mistral_catalog_before_native_tool_prompt(
     await loop.start_session()
     assert "provider's native tool-calling interface" in loop.system_prompt
     await loop.aclose()
+
+@pytest.mark.asyncio
+async def test_budgeted_batch_reuses_single_read_evidence_to_preserve_new_source(
+    tmp_path: Path,
+) -> None:
+    """Reuse only fresh, verified prior single reads when all batch outcomes fit."""
+    from ash.tools.filesystem import ReadFilesTool
+
+    known = tmp_path / "known.py"
+    source = "".join(f"# known line {i:02d} " + "a" * 65 + "\n" for i in range(40))
+    known.write_text(source)
+    novel = tmp_path / "novel.py"
+    novel_source = "".join(f"# novel line {i:02d} " + "b" * 65 + "\n" for i in range(8))
+    novel.write_text(novel_source)
+    guard = SafetyGuard(tmp_path)
+    reader = ReadFileTool(guard)
+    batch = ReadFilesTool(guard)
+    loop = AshLoop(
+        SessionStore(tmp_path / "batch-reference.db"), MockProvider(), guard, EventUI(),
+        tmp_path, tools={"read_file": reader, "read_files": batch},
+        safety_tier="auto_approve",
+        config=AshConfig(max_context_tokens=65_536, max_completion_tokens=4_000,
+                         workspace_root=tmp_path, db_directory=tmp_path / "db",
+                         memory_backend="off"),
+    )
+    session = loop.session_store.create_session(str(tmp_path))
+    user = Message(role="user", content="Inspect both files.", timestamp=datetime.now(timezone.utc))
+    session.messages.append(user)
+    loop.current_session = session
+    loop._turn_running = True
+    loop._active_turn_user_message = user
+    loop.turn_context = TurnContext(session_id=session.session_id, turn_id="batch-reference")
+
+    async def invoke(call_id, name, arguments, limit=None):
+        call = {"call_id": call_id, "name": name, "arguments": arguments}
+        session.messages.append(Message(
+            role="assistant", content="", timestamp=datetime.now(timezone.utc),
+            metadata={"tool_calls": [call]},
+        ))
+        budgets = ({call_id: ToolOutputBudget(
+            accepts=lambda result: len(result.output.encode("utf-8")) <= limit,
+            can_dispatch=True,
+        )} if limit is not None else {})
+        return (await loop._execute_tool_calls(
+            [call], session, navigation_output_budgets=budgets,
+            persist_tool_messages=True,
+        ))[0]
+
+    args = {"file_path": "known.py", "max_chars": 4096}
+    batch_args = {"files": [args, {"file_path": "novel.py", "max_chars": 4096}]}
+    try:
+        first = await invoke("known-anchor", "read_file", args)
+        assert first["success"] and not first["truncated"]
+        assert len(first["output"]) > 3000
+        prior = next(m for m in session.messages if m.metadata.get("call_id") == "known-anchor")
+        prior_content = prior.content
+        # The budget is too small for both full raw results, but can contain
+        # a verified reference to the known range plus the entire novel range.
+        result = await invoke("batch-pressure", "read_files", batch_args, 1600)
+        assert result["success"] and not result["truncated"]
+        assert 'prior read_file call "known-anchor"' in result["output"]
+        novel_read = await reader.run(file_path="novel.py", max_chars=4096)
+        assert novel_read.success and not novel_read.truncated
+        assert novel_read.output in result["output"]
+        assert "# novel line 07" in result["output"]
+        assert len(result["output"].encode("utf-8")) <= 1600
+        print("Complete novel read bytes:", len(novel_read.output.encode("utf-8")),
+              "batch reference bytes:", len(result["output"].encode("utf-8")))
+        with batch.output_budget_context(ToolOutputBudget(
+            accepts=lambda value: len(value.output.encode("utf-8")) <= 1600,
+            can_dispatch=True,
+        )):
+            isolated = await batch.run(**batch_args)
+        assert isolated.truncated
+        assert 'prior read_file call "known-anchor"' not in isolated.output
+        assert prior.content == prior_content
+        assert known.read_text() == source and novel.read_text() == novel_source
+
+        changed = source.replace("# known line 00", "# new generation")
+        known.write_text(changed)
+        stale = await invoke("changed-batch", "read_files", batch_args, 1600)
+        assert 'prior read_file call "known-anchor"' not in stale["output"]
+        assert stale["truncated"]
+        known.write_text(source)
+
+        loop.tool_middlewares = [ToolMiddleware()]
+        custom = await invoke("custom-middleware-batch", "read_files", batch_args, 1600)
+        assert 'prior read_file call "known-anchor"' not in custom["output"]
+        assert custom["truncated"]
+        loop.tool_middlewares = []
+        hooks = HookRegistry()
+        hooks.register_lifecycle(LifecycleHook("tool_error", lambda _: None))
+        loop.hooks = hooks
+        hooked = await invoke("hooked-batch", "read_files", batch_args, 1600)
+        assert hooked["truncated"]
+        assert 'prior read_file call "known-anchor"' not in hooked["output"]
+        loop.hooks = None
+        loop.tool_middlewares = [SecretRedactionMiddleware()]
+        builtin = await invoke("builtin-batch", "read_files", batch_args, 1600)
+        assert builtin["success"] and not builtin["truncated"]
+        assert novel_read.output in builtin["output"]
+        assert 'prior read_file call "known-anchor"' in builtin["output"]
+
+        novel.write_text("https://example.com/path?token=x\n" + novel_source)
+        redacted = await invoke("redacted-batch", "read_files", batch_args, 1600)
+        assert 'prior read_file call "known-anchor"' not in redacted["output"]
+        assert "token=x" not in redacted["output"]
+        novel.write_text(novel_source)
+        failed = await invoke("failed-entry", "read_files", {
+            "files": [args, {"file_path": "novel.py", "expected_sha256": "0" * 64}]
+        }, 1600)
+        assert not failed["success"]
+        assert 'prior read_file call "known-anchor"' not in failed["output"]
+        denied = await invoke("out-of-scope-entry", "read_files", {
+            "files": [args, {"file_path": "../outside.py"}]
+        }, 1600)
+        assert not denied["success"]
+        assert 'prior read_file call "known-anchor"' not in denied["output"]
+        loop.tool_middlewares = []
+        full = await invoke("full-budget-batch", "read_files", batch_args, 10000)
+        assert full["success"] and not full["truncated"]
+        assert "# known line 39" in full["output"] and "# novel line 07" in full["output"]
+        assert 'prior read_file call "known-anchor"' not in full["output"]
+    finally:
+        loop._turn_running = False
+        await loop.aclose()
+
+@pytest.mark.asyncio
+async def test_clipped_read_can_anchor_only_fully_visible_fresh_lines(tmp_path: Path) -> None:
+    source = tmp_path / "source.py"
+    lines = [f"# row {i:03d} " + "a" * 90 for i in range(1, 81)]
+    assert all(len(line) == 100 for line in lines)
+    original = "\n".join(lines) + "\n"
+    source.write_text(original)
+    guard = SafetyGuard(tmp_path)
+    reader = ReadFileTool(guard)
+    loop = AshLoop(
+        SessionStore(tmp_path / "clipped-prefix.db"), MockProvider(), guard, EventUI(),
+        tmp_path, tools={"read_file": reader}, safety_tier="auto_approve",
+        config=AshConfig(max_context_tokens=65536, max_completion_tokens=4000),
+    )
+    session = loop.session_store.create_session(str(tmp_path))
+    user = Message(role="user", content="Inspect source.", timestamp=datetime.now(timezone.utc))
+    session.messages.append(user)
+    loop.current_session = session
+    loop._turn_running = True
+    loop._active_turn_user_message = user
+    loop.turn_context = TurnContext(session_id=session.session_id, turn_id="clipped-prefix")
+
+    async def read(call_id, **kwargs):
+        args = {"file_path": "source.py", **kwargs}
+        call = {"call_id": call_id, "name": "read_file", "arguments": args}
+        session.messages.append(Message(role="assistant", content="",
+            timestamp=datetime.now(timezone.utc), metadata={"tool_calls": [call]}))
+        return (await loop._execute_tool_calls([call], session, persist_tool_messages=True))[0]
+
+    try:
+        clipped = await read("clipped-anchor", max_chars=2550)
+        assert clipped["success"] and clipped["truncated"]
+        assert "next_start_line=26; next_start_column=51" in clipped["output"]
+        anchor = next(m for m in session.messages if m.role == "tool"
+                      and m.metadata.get("call_id") == "clipped-anchor")
+        saved_anchor = anchor.content
+        subset = await read("covered", start_line=5, end_line=20)
+        assert subset["success"] and not subset["truncated"]
+        assert 'prior read_file call "clipped-anchor"' in subset["output"]
+        assert "previously visible complete lines" in subset["output"]
+        assert "truncated" in subset["output"]
+        assert anchor.content == saved_anchor
+        assert len(subset["output"]) < len(clipped["output"]) // 3
+
+        # The boundary line was only partly returned. Even with unchanged
+        # digest, a complete read including it must return new source.
+        crossing = await read("crossing", start_line=20, end_line=26)
+        assert crossing["success"] and not crossing["truncated"]
+        assert "26: " + lines[25] in crossing["output"]
+        assert 'prior read_file call "clipped-anchor"' not in crossing["output"]
+
+        # Probe corrupted prior metadata directly, without creating another
+        # genuine source anchor in the transcript.
+        args = {"file_path": "source.py", "start_line": 5, "end_line": 20}
+        fresh = await reader.run(**args)
+        for corrupted in (
+            saved_anchor.replace("next_start_column=51", "next_start_column=1"),
+            saved_anchor.replace("next_start_line=26", "next_start_line=25"),
+            saved_anchor.replace("source_chars_limit=2550", "source_chars_limit=9000"),
+            saved_anchor.replace('"truncated": true', '"provider_preview_truncated": true, "truncated": true'),
+            saved_anchor.replace("5: # row 005", "5: # changed"),
+        ):
+            assert corrupted != saved_anchor
+            anchor.content = corrupted
+            assert loop._verified_prior_read_reference(
+                session=session, tool=reader, call_arguments=args,
+                result=fresh, original_result=fresh,
+            ) is None
+        anchor.content = saved_anchor
+        source.write_text(original.replace(lines[-1], "# edit outside the requested range"))
+        changed = await read("changed", start_line=5, end_line=20)
+        assert "5: " + lines[4] in changed["output"]
+        assert "prior read_file call" not in changed["output"]
+    finally:
+        loop._turn_running = False
+        await loop.aclose()

@@ -26,6 +26,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping
@@ -344,6 +345,7 @@ def _command_memory_allowance_text(
 if TYPE_CHECKING:
     from ash.config import AshConfig
     from ash.context.turn import TurnContext
+    from ash.core.context_continuation import ContinuationAccounting
     from ash.core.planner import Planner
     from ash.core.sprint import SprintExecution
     from ash.hooks import HookRegistry
@@ -1844,6 +1846,7 @@ class AshLoop:
         self._last_turn_token_budget = int(
             getattr(config, "max_turn_total_tokens", 0)
         )
+        self._continuation_accounting: ContinuationAccounting | None = None
         self._turn_wall_deadline: float | None = None
         self._turn_wall_timeout: asyncio.Timeout | None = None
         self._turn_wall_budget_seconds: float | None = None
@@ -4369,6 +4372,11 @@ class AshLoop:
         if self.current_session is None:
             raise RuntimeError("turn started without an active session")
         session = self.current_session
+        turn_token_budget = int(getattr(self._config, "max_turn_total_tokens", 0))
+        if self._continuation_accounting is not None:
+            turn_token_budget = self._continuation_accounting.limit_for_turn(
+                session.session_id, turn_token_budget,
+            )
         tool_result_images = _TurnToolResultImages(
             enabled=_provider_capabilities(self.provider).vision
         )
@@ -4394,6 +4402,7 @@ class AshLoop:
             turn_id=str(uuid4()),
         )
         self._reset_last_turn_state()
+        self._last_turn_token_budget = turn_token_budget
         set_log_context(
             session_id=session.session_id,
             turn_id=self.turn_context.turn_id,
@@ -4564,8 +4573,6 @@ class AshLoop:
         usage_sources: set[str] = (
             {planning_usage.usage_source} if planning_usage is not None else set()
         )
-        turn_token_budget = int(getattr(self._config, "max_turn_total_tokens", 0))
-        self._last_turn_token_budget = turn_token_budget
         iteration = 0
         iteration_budget = self.max_turn_iterations
         maximum_iteration_budget = self.max_turn_iterations + self.max_steering_messages
@@ -5712,9 +5719,7 @@ class AshLoop:
             timeout_seconds=float(
                 getattr(self._config, "provider_request_timeout_seconds", 1800.0)
             ),
-            total_token_budget=int(
-                getattr(self._config, "max_turn_total_tokens", 0)
-            ),
+            total_token_budget=self._last_turn_token_budget,
             request_budget=self._resolve_request_token_budget(
                 planner.provider
             ),
@@ -8658,7 +8663,7 @@ class AshLoop:
                         navigation_budget is not None
                         and self._navigation_projection_safe()
                     ):
-                        from ash.tools.filesystem import ReadFileTool
+                        from ash.tools.filesystem import ReadFileTool, ReadFilesTool
 
                         if type(tool) is ReadFileTool:
                             def verified_reference(fresh_result: ToolResult) -> str | None:
@@ -8684,6 +8689,28 @@ class AshLoop:
 
                             reference_admission_context = (
                                 tool.reference_admission_context(verified_reference)
+                            )
+                        elif type(tool) is ReadFilesTool and tool.safety_guard is self.safety_guard:
+                            def verified_batch_reference(
+                                reader: ReadFileTool,
+                                read_arguments: dict[str, Any],
+                                fresh_result: ToolResult,
+                            ) -> str | None:
+                                if redact_text(fresh_result.output) != fresh_result.output:
+                                    return None
+                                reference = self._verified_prior_read_reference(
+                                    session=session,
+                                    tool=reader,
+                                    call_arguments=read_arguments,
+                                    result=fresh_result,
+                                    original_result=fresh_result,
+                                )
+                                if reference is None or redact_text(reference) != reference:
+                                    return None
+                                return reference
+
+                            reference_admission_context = (
+                                tool.reference_admission_context(verified_batch_reference)
                             )
                     with tool.event_context(tool_context):
                         with reference_admission_context:
@@ -9311,7 +9338,7 @@ class AshLoop:
                 or payload.get("provenance") != "untrusted_tool_output"
                 or payload.get("success") is not True
                 or payload.get("error") is not None
-                or payload.get("truncated") is not False
+                or type(payload.get("truncated")) is not bool
                 or any(
                     marker in payload and payload[marker] is not False
                     for marker in (
@@ -9325,11 +9352,16 @@ class AshLoop:
                 continue
 
             previous_output = payload["output"]
+            prior_truncated = payload["truncated"]
             freshness_note = (
                 " That result is current-turn evidence only; re-read before "
                 "acting if the file may have changed, and before use in a later turn."
             )
-            if prior_arguments == call_arguments and previous_output == result.output:
+            if (
+                not prior_truncated
+                and prior_arguments == call_arguments
+                and previous_output == result.output
+            ):
                 reference = (
                     "At the time of this fresh scoped read, output exactly "
                     "matched the complete, untruncated result of prior read_file "
@@ -9342,23 +9374,63 @@ class AshLoop:
                     continue
                 if prior_args.start_column != 1:
                     continue
-                prior_range = _parse_automatic_context_read_output(previous_output)
+                visible_output = previous_output
+                cursor: tuple[int, int] | None = None
+                if prior_truncated:
+                    # Only a renderer-owned source-character clipping footer
+                    # can establish a bounded visible prefix. Never reuse a
+                    # provider-preview clipping marker or a partial last row.
+                    visible_output, separator, footer = previous_output.rpartition("\n")
+                    marker = re.fullmatch(
+                        r"\[read_file truncated: (?:context budget; )?"
+                        r"source_chars_limit=([1-9][0-9]{0,5}); "
+                        r"next_start_line=([1-9][0-9]{0,9}); "
+                        r"next_start_column=([1-9][0-9]{0,9})\]",
+                        footer,
+                    )
+                    if not separator or marker is None:
+                        continue
+                    cap, next_line, next_column = map(int, marker.groups())
+                    if cap > prior_args.max_chars:
+                        continue
+                    cursor = (next_line, next_column)
+                prior_range = _parse_automatic_context_read_output(visible_output)
                 if (
                     prior_range is None
                     or prior_range.path != current_range.path
                     or prior_range.total_lines != current_range.total_lines
                     or prior_range.first_line != prior_args.start_line
-                    or prior_range.last_line != min(
-                        prior_args.end_line
-                        if prior_args.end_line is not None
-                        else prior_range.total_lines,
-                        prior_range.total_lines,
-                    )
-                    or prior_range.first_line > current_range.first_line
-                    or prior_range.last_line < current_range.last_line
                 ):
                     continue
-                previous_rows = previous_output.split("\n")
+                requested_end = min(
+                    prior_args.end_line
+                    if prior_args.end_line is not None
+                    else prior_range.total_lines,
+                    prior_range.total_lines,
+                )
+                previous_rows = visible_output.split("\n")
+                visible_last = prior_range.last_line
+                if cursor is None:
+                    if visible_last != requested_end:
+                        continue
+                else:
+                    next_line, next_column = cursor
+                    if next_line > requested_end:
+                        continue
+                    if next_column == 1:
+                        if next_line != visible_last + 1:
+                            continue
+                    else:
+                        last_source = previous_rows[-1].partition(": ")[2]
+                        if next_line != visible_last or len(last_source) + 1 != next_column:
+                            continue
+                        visible_last -= 1
+                        previous_rows.pop()
+                if (
+                    prior_range.first_line > current_range.first_line
+                    or visible_last < current_range.last_line
+                ):
+                    continue
                 offset = current_range.first_line - prior_range.first_line + 1
                 if (
                     previous_rows[0] != current_rows[0]
@@ -9370,8 +9442,12 @@ class AshLoop:
                     current_rows[0]
                     + "\nAt the time of this fresh scoped read, lines "
                     f"{current_range.first_line}-{current_range.last_line} exactly "
-                    "matched those lines in the complete, untruncated result of "
-                    f"prior read_file call {json.dumps(call_id)}."
+                    + (
+                        "matched the previously visible complete lines of the truncated result of "
+                        if prior_truncated
+                        else "matched those lines in the complete, untruncated result of "
+                    )
+                    + f"prior read_file call {json.dumps(call_id)}."
                     + freshness_note
                 )
             else:

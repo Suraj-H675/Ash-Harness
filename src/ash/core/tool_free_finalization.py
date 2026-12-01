@@ -116,7 +116,13 @@ async def finalize_tool_free(
     if session is None:
         raise RuntimeError("tool-free finalization requires an active session")
     provider = loop.provider
-    if int(getattr(loop._config, "max_turn_total_tokens", 0)) > 0:
+    if (
+        int(getattr(loop._config, "max_turn_total_tokens", 0)) > 0
+        or (
+            loop._continuation_accounting is not None
+            and loop._continuation_accounting.token_budget > 0
+        )
+    ):
         raise RuntimeError("tool-free finalization cannot bypass a turn token cap")
     original = redact_text(original_task)
     evidence = _compact_actions(actions)

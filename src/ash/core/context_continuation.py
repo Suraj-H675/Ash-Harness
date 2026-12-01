@@ -7,12 +7,16 @@ session boundary. The original user task is retained without model summaries.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+import math
 from typing import TYPE_CHECKING
 
 from ash.context.history import ContextBudgetExceededError
 from ash.core.checkpoints import recover_interrupted_turns
-from ash.core.session import SessionForkConflictError, validate_context_restart_handoff
+from ash.core.session import (
+    SessionForkConflictError, SessionUsage, validate_context_restart_handoff,
+)
+from ash.exceptions import AshError, ErrorCategory
 
 if TYPE_CHECKING:
     from ash.core.loop import AshLoop
@@ -40,6 +44,73 @@ class ContinuationResult:
     context_continuations: int
     tool_free_finalized: bool = False
     tool_free_finalization_usage: dict[str, int] | None = None
+    task_usage: dict[str, int | float | bool | str] | None = None
+
+
+@dataclass
+class ContinuationAccounting:
+    """One explicitly opted-in task's recorded usage, not an account bill.
+
+    Track only the actual parent and children created by this invocation.
+    Session snapshots already include each durably recorded model outcome,
+    including interrupted turns and tool-free reports. Do not count a
+    historical session's earlier usage or unrelated sibling sessions.
+    """
+
+    store: SessionStore
+    token_budget: int
+    _baselines: dict[str, SessionUsage] = field(default_factory=dict)
+
+    def include_session(self, session_id: str) -> None:
+        if session_id in self._baselines:
+            raise RuntimeError("duplicate context-continuation accounting session")
+        self._baselines[session_id] = self.store.get_session_usage(session_id)
+
+    def totals(self) -> SessionUsage:
+        summed = SessionUsage().model_dump()
+        for session_id, before in self._baselines.items():
+            now = self.store.get_session_usage(session_id).model_dump()
+            for name, initial in before.model_dump().items():
+                delta = now[name] - initial
+                if not math.isfinite(delta) or delta < 0:
+                    raise RuntimeError("invalid context-continuation usage accounting")
+                summed[name] += delta
+        totals = SessionUsage.model_validate(summed)
+        if totals.total_tokens != totals.prompt_tokens + totals.completion_tokens:
+            raise RuntimeError("inconsistent context-continuation token accounting")
+        return totals
+
+    def limit_for_turn(self, session_id: str, configured_limit: int) -> int:
+        if session_id not in self._baselines:
+            raise RuntimeError("untracked context-continuation accounting session")
+        if not self.token_budget:
+            return configured_limit
+        used = self.totals().total_tokens
+        remaining = self.token_budget - used
+        if remaining <= 0:
+            raise AshError(
+                f"One-shot task token budget exhausted: recorded {used} of "
+                f"{self.token_budget} tokens; no further model request authorized.",
+                category=ErrorCategory.CONTEXT,
+                remedy=(
+                    "Inspect the workspace and recorded outcomes before "
+                    "authorizing additional work. Do not replay uncertain actions."
+                ),
+            )
+        # Never turn the exhausted-budget case into the existing zero
+        # sentinel (unlimited), nor weaken a smaller configured turn cap.
+        return min(remaining, configured_limit) if configured_limit else remaining
+
+    def summary(self) -> dict[str, int | float | bool | str]:
+        totals = self.totals()
+        return {
+            **totals.model_dump(),
+            "scope": "recorded_one_shot_context_continuation_task",
+            "session_count": len(self._baselines),
+            "token_budget": self.token_budget,
+            "has_estimates": totals.has_estimates,
+            "cost_known": totals.cost_known,
+        }
 
 
 def restart_context_with_handoff(
@@ -103,6 +174,37 @@ async def run_with_context_continuation(
         raise ValueError("automatic context continuation requires a bounded user task")
     if loop.current_session is None:
         raise RuntimeError("context continuation requires an active session")
+    if not max_continuations:
+        return await _run_context_windows(
+            loop, original_task, max_continuations=0,
+            allow_tool_free_finalization=False, accounting=None,
+        )
+    if loop._continuation_accounting is not None:
+        raise RuntimeError("context-continuation accounting is already active")
+    accounting = ContinuationAccounting(
+        loop.session_store, int(getattr(loop._config, "max_turn_total_tokens", 0)),
+    )
+    accounting.include_session(loop.current_session.session_id)
+    loop._continuation_accounting = accounting
+    try:
+        result = await _run_context_windows(
+            loop, original_task, max_continuations=max_continuations,
+            allow_tool_free_finalization=allow_tool_free_finalization,
+            accounting=accounting,
+        )
+        return replace(result, task_usage=accounting.summary())
+    finally:
+        loop._continuation_accounting = None
+
+
+async def _run_context_windows(
+    loop: AshLoop,
+    original_task: str,
+    *,
+    max_continuations: int,
+    allow_tool_free_finalization: bool,
+    accounting: ContinuationAccounting | None,
+) -> ContinuationResult:
     requested_task = original_task
     completed_restarts = 0
     while True:
@@ -117,6 +219,10 @@ async def run_with_context_continuation(
             parent = loop.current_session
             if parent is None:
                 raise
+            if accounting is not None:
+                accounting.limit_for_turn(
+                    parent.session_id, int(getattr(loop._config, "max_turn_total_tokens", 0)),
+                )
             lease = loop.session_store.acquire_session_runtime_lease(
                 parent.session_id
             )
@@ -189,6 +295,8 @@ async def run_with_context_continuation(
                     )
             finally:
                 lease.close()
+            if accounting is not None:
+                accounting.include_session(child.session_id)
             await loop.start_session(child.session_id)
             requested_task = _CONTINUATION_INSTRUCTION
             completed_restarts += 1

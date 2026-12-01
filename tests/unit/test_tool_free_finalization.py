@@ -712,8 +712,9 @@ async def test_context_overflow_after_successful_command_uses_only_report_reques
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("output_format", ["json", "stream-json"])
 async def test_headless_one_shot_marks_tool_free_finalization_without_replaying(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_format: str,
 ) -> None:
     provider = FinalReportProvider()
     loop = build_loop(tmp_path, provider)
@@ -725,7 +726,11 @@ async def test_headless_one_shot_marks_tool_free_finalization_without_replaying(
         executions += 1
         assert loop.current_session is not None
         active_session_id = loop.current_session.session_id
-        record_completed_coding_turn(loop.session_store, active_session_id)
+        turn_id = record_completed_coding_turn(loop.session_store, active_session_id)
+        loop.session_store.save_turn_usage_snapshot(turn_id, {
+            "prompt_tokens": 600, "completion_tokens": 100,
+            "cost_known": False,
+        })
         raise ContextBudgetExceededError(
             72_904, 59_141, protected_current_turn=True,
             provider_replay_state_preserved=True,
@@ -733,7 +738,8 @@ async def test_headless_one_shot_marks_tool_free_finalization_without_replaying(
 
     monkeypatch.setattr(loop, "run_turn", interrupted)
     output = io.StringIO()
-    loop.ui = HeadlessUI(output_format="json", stream=output)
+    loop.ui = HeadlessUI(output_format=output_format, stream=output)
+    loop.ui.set_event_enricher(loop._envelope_event)
     result = await _bootstrap_and_headless(
         loop, SimpleNamespace(attachment_token_budget=1024),
         prompt="Repair two modules and run a test", session_id=None,
@@ -742,10 +748,32 @@ async def test_headless_one_shot_marks_tool_free_finalization_without_replaying(
     assert result == 0, output.getvalue()
     assert executions == 1
     assert len(provider.requests) == 1 and provider.requests[0][1] is None
-    payload = json.loads(output.getvalue())
-    assert payload["type"] == "turn.completed"
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    payload = rows[-1]
+    if output_format == "stream-json":
+        assert payload["type"] == "turn.finalized.tool_free"
+        assert sum(e["type"] == "turn.finalized.tool_free" for e in rows) == 1
+        assert not any(e["type"] == "turn.completed" for e in rows)
+    else:
+        assert len(rows) == 1 and payload["type"] == "turn.completed"
+        assert payload["runtime_terminal_type"] == "turn.finalized.tool_free"
+    durable = [e.event for e in loop.session_store.list_runtime_events(active_session_id)
+               if e.event.get("type") == "turn.finalized.tool_free"]
+    assert len(durable) == 1
+    assert payload["event_id"] == durable[0]["event_id"]
+    assert payload["turn_id"] == durable[0]["turn_id"]
+    assert payload["source_interrupted_turn_id"] == durable[0]["source_interrupted_turn_id"]
+    assert payload["tool_calls_executed"] == 0
+    assert not any(e.event.get("type") == "turn.completed"
+                   for e in loop.session_store.list_runtime_events(active_session_id))
     assert payload["tool_free_finalized"] is True
     assert payload["tool_free_finalization_usage"]["completion_tokens"] == 32
+    assert payload["task_usage"]["prompt_tokens"] == 750
+    assert payload["task_usage"]["completion_tokens"] == 132
+    assert payload["task_usage"]["total_tokens"] == 882
+    assert payload["task_usage"]["session_count"] == 1
+    assert payload["task_usage"]["cost_known"] is False
+    assert loop._continuation_accounting is None
     assert payload["context_continuations"] == 0
     assert payload["session_id"] == active_session_id
     assert "Tool-free final report" in payload["response"]
