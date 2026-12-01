@@ -1006,3 +1006,33 @@ async def test_settings_shows_runtime_terminal_and_safety_preferences(
         "Run `ash config explain`",
     ):
         assert expected in output
+
+@pytest.mark.asyncio
+async def test_diff_is_local_read_only_and_reports_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    from ash.commands import review
+
+    calls = []
+    turns: list[str] = []
+
+    async def collect(guard, path="", *, scope="all"):
+        calls.append((guard.project_root, path, scope))
+        return "change \x1b[31m"
+
+    monkeypatch.setattr(review, "collect_worktree_changes", collect)
+    assert await _run_repl(
+        tmp_path, monkeypatch,
+        iter(("/diff", "/diff --staged sample.py", "/diff --unstaged",
+              "/diff --staged --turn", "exit")),
+        turn_inputs=turns,
+    ) == 0
+    assert calls == [
+        (tmp_path, "", "all"), (tmp_path, "sample.py", "staged"),
+        (tmp_path, "", "unstaged"),
+    ]
+    assert not turns
+    captured = capsys.readouterr()
+    assert "\x1b[31m" not in captured.out
+    assert r"change \x1b[31m" in captured.out
+    assert "Usage: /diff" in captured.err

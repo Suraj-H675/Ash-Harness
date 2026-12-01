@@ -2696,14 +2696,15 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                 continue
             if command.name == "diff":
                 staged = "--staged" in arguments
+                unstaged = "--unstaged" in arguments
                 turn_diff = "--turn" in arguments
-                if staged and turn_diff:
+                if sum((staged, unstaged, turn_diff)) > 1:
                     print(f"Usage: {command.usage}", file=sys.stderr, flush=True)
                     continue
                 paths = [
                     argument
                     for argument in arguments
-                    if argument not in {"--staged", "--turn"}
+                    if argument not in {"--staged", "--unstaged", "--turn"}
                 ]
                 if len(paths) > 1:
                     print(f"Usage: {command.usage}", file=sys.stderr, flush=True)
@@ -2729,10 +2730,21 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     except RuntimeError as exc:
                         _print_classified_error(exc)
                     continue
-                result = await loop.tools["git_diff"].run(
-                    staged=staged, path=paths[0] if paths else ""
+                from ash.commands.review import collect_worktree_changes
+                from ash.safety.guard import SafetyViolation
+
+                try:
+                    changes = await collect_worktree_changes(
+                        loop.safety_guard, paths[0] if paths else "",
+                        scope="staged" if staged else "unstaged" if unstaged else "all",
+                    )
+                except (ValueError, OSError, SafetyViolation) as exc:
+                    _print_classified_error(exc)
+                    continue
+                print(
+                    terminal_safe_text(redact_text(changes)) or "No changes in requested scope.",
+                    flush=True,
                 )
-                print(result.output or result.error or "No changes.", flush=True)
                 continue
             if command.name == "review":
                 from ash.commands.review import (
@@ -2740,11 +2752,13 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     collect_review_changes,
                 )
 
+                from ash.safety.guard import SafetyViolation
+
                 try:
                     label, changes = await collect_review_changes(
                         loop.project_root, arguments
                     )
-                except ValueError as exc:
+                except (ValueError, OSError, SafetyViolation) as exc:
                     _print_classified_error(exc)
                     continue
                 if not changes.strip():

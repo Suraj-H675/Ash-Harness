@@ -325,6 +325,57 @@ def test_first_run_does_not_prompt_when_stdout_is_redirected(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+def test_diff_inspects_worktree_without_model_or_git_mutation(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    environment = _terminal_environment(home, workspace, model="lmstudio/local-model")
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", *args], cwd=workspace, env=environment)
+
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    for name in ("staged.txt", "edited.txt", "deleted.txt"):
+        (workspace / name).write_text("original\n")
+    git("add", "--", ".")
+    git("commit", "-qm", "fixture")
+    (workspace / "staged.txt").write_text("staged fixture\n")
+    git("add", "--", "staged.txt")
+    (workspace / "edited.txt").write_text("unstaged fixture\n")
+    (workspace / "deleted.txt").unlink()
+    (workspace / "new.txt").write_text("new fixture\n")
+    (workspace / "empty.txt").touch()
+    (workspace / "binary.bin").write_bytes(b"\x00")
+    before = git("status", "--porcelain=v1", "-z")
+    index = (workspace / ".git/index").read_bytes()
+    _set_workspace_trust(workspace, environment, trusted=False)
+    master, process = _open_pty_cli(workspace, environment)
+    captured = bytearray()
+    try:
+        _read_until(master, process, captured, b"> ", timeout=30)
+        captured.clear()
+        os.write(master, b"/diff\r")
+        _read_until(master, process, captured, b"Untracked empty file: empty.txt")
+        _read_until(master, process, captured, b"+new fixture")
+        for marker in (
+            b"+staged fixture", b"+unstaged fixture", b"deleted file mode",
+            b"Untracked binary file: binary.bin",
+        ):
+            assert marker in captured
+        os.write(master, b"/exit\r")
+        process.wait(timeout=10)
+        assert process.returncode == 0
+    finally:
+        _stop_pty_cli(master, process)
+    assert git("status", "--porcelain=v1", "-z") == before
+    assert (workspace / ".git/index").read_bytes() == index
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 def test_linear_help_search_matches_multiple_terms(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"

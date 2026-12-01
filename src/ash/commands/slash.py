@@ -139,8 +139,8 @@ COMMANDS: tuple[SlashCommand, ...] = (
     ),
     SlashCommand(
         "diff",
-        "Show the current Git diff or latest Ash turn checkpoint diff",
-        "/diff [--staged|--turn] [path]",
+        "Inspect Git staged, unstaged and new files, or latest Ash turn checkpoint",
+        "/diff [--staged|--unstaged|--turn] [path]",
     ),
     SlashCommand(
         "review",

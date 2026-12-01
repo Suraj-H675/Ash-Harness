@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 from pathlib import Path
+from typing import Literal
 
-from ash.safe_io import read_bounded_bytes
+from ash.safety.guard import SafetyGuard, SafetyViolation
+from ash.safety.scoped_io import snapshot_scoped_file
 from ash.tools.git import GIT_OUTPUT_LIMIT_EXIT, _run_git
+from ash.ui.safe_text import terminal_safe_text
 
 
 MAX_REVIEW_CHARS = 160_000
 MAX_UNTRACKED_FILE_BYTES = 1_000_000
+MAX_UNTRACKED_FILES = 128
 
 
 async def collect_review_changes(root: Path, arguments: list[str]) -> tuple[str, str]:
@@ -18,17 +23,7 @@ async def collect_review_changes(root: Path, arguments: list[str]) -> tuple[str,
 
     root = root.resolve()
     if not arguments or arguments == ["worktree"]:
-        sections = [
-            await _git(root, ["status", "--short"], "read worktree status"),
-            await _git(root, ["diff", "--no-ext-diff"], "read unstaged changes"),
-            await _git(
-                root,
-                ["diff", "--cached", "--no-ext-diff"],
-                "read staged changes",
-            ),
-            await _untracked_patches(root),
-        ]
-        return "uncommitted worktree", _bounded("\n\n".join(filter(None, sections)))
+        return "uncommitted worktree", await collect_worktree_changes(SafetyGuard(root))
 
     if arguments == ["staged"]:
         patch = await _git(
@@ -84,58 +79,117 @@ async def _verified_ref(root: Path, raw_ref: str) -> str:
     return resolved.strip()
 
 
-async def _untracked_patches(root: Path) -> str:
-    output = await _git(
-        root,
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-        "list untracked files",
+async def collect_worktree_changes(
+    guard: SafetyGuard, path: str = "", *,
+    scope: Literal["all", "staged", "unstaged"] = "all",
+) -> str:
+    """Inspect current changes without invoking a model or modifying Git state."""
+
+    root = guard.ensure_project_root_current()
+    pathspec: list[str] = []
+    if path:
+        try:
+            relative = guard.validate_mutation_path(path).relative_to(root)
+        except (SafetyViolation, ValueError) as exc:
+            raise ValueError("Diff path must be inside the workspace without links.") from exc
+        # A literal pathspec cannot expand a filename containing Git metacharacters.
+        if relative != Path("."):
+            pathspec = [f":(literal){relative.as_posix()}"]
+    if scope != "all":
+        args = ["diff"]
+        if scope == "staged":
+            args.append("--cached")
+        text = await _git(root, [*args, "--no-ext-diff", "--", *pathspec], f"read {scope} changes")
+        guard.ensure_project_root_current()
+        return _bounded(text)
+    sections = []
+    for label, arguments in (
+        ("Worktree status (staged / unstaged)", ["status", "--short", "--untracked-files=all"]),
+        ("Staged changes", ["diff", "--cached", "--no-ext-diff"]),
+        ("Unstaged changes", ["diff", "--no-ext-diff"]),
+    ):
+        guard.ensure_project_root_current()
+        text = await _git(root, [*arguments, "--", *pathspec], label.lower())
+        if text:
+            sections.append(f"{label}:\n{text}")
+    remaining = MAX_REVIEW_CHARS - sum(len(section) + 2 for section in sections)
+    if remaining <= 0:
+        sections.append("[Untracked contents omitted: review budget exhausted; narrow the path.]")
+    else:
+        new_files = await _untracked_patches(guard, pathspec, remaining)
+        if new_files:
+            sections.append("Untracked files:\n" + new_files)
+    guard.ensure_project_root_current()
+    return _bounded("\n\n".join(sections))
+
+
+async def _untracked_patches(
+    guard: SafetyGuard, scope: list[str], budget: int,
+) -> str:
+    root = guard.ensure_project_root_current()
+    # A truncated or lossy NUL-delimited inventory must never become file paths.
+    code, output, stderr = await _run_git(
+        root, ["ls-files", "--others", "--exclude-standard", "-z", "--", *scope],
+        read_only=True,
     )
+    if code == GIT_OUTPUT_LIMIT_EXIT:
+        return "[Untracked inventory truncated; contents omitted. Narrow the path.]"
+    if code != 0:
+        raise ValueError(f"Could not list untracked files: {stderr.strip() or code}")
+    if output and not output.endswith("\x00"):
+        return "[Incomplete untracked inventory; contents omitted.]"
+    return await asyncio.to_thread(_read_untracked_patches, guard, output, budget)
+
+
+def _read_untracked_patches(guard: SafetyGuard, output: str, budget: int) -> str:
     patches: list[str] = []
-    for relative_name in filter(None, output.split("\x00")):
-        path = root / relative_name
-        resolved = path.resolve()
-        try:
-            resolved.relative_to(root)
-        except ValueError:
-            patches.append(f"Untracked path outside workspace skipped: {relative_name}")
-            continue
-        try:
-            if not path.is_file():
-                continue
-            data = read_bounded_bytes(
-                path,
-                MAX_UNTRACKED_FILE_BYTES,
-                label="untracked review file",
-            )
-        except ValueError as exc:
-            if "exceeds" in str(exc):
-                patches.append(
-                    f"Untracked file omitted (larger than 1 MB): {relative_name}"
+    used = 0
+    for index, relative_name in enumerate(filter(None, output.split("\x00"))):
+        if index >= MAX_UNTRACKED_FILES or used >= budget:
+            patches.append("[Additional untracked contents omitted; narrow the path.]")
+            break
+        label = terminal_safe_text(relative_name, single_line=True)
+        relative = Path(relative_name)
+        if relative.is_absolute() or relative.anchor or ".." in relative.parts:
+            patch = f"Untracked path outside workspace skipped: {label}"
+        elif "\ufffd" in relative_name:
+            patch = f"Untracked filename cannot be decoded safely; omitted: {label}"
+        else:
+            try:
+                _, snapshot = snapshot_scoped_file(
+                    guard.project_root / relative,
+                    guard,
+                    max_bytes=MAX_UNTRACKED_FILE_BYTES,
+                    require_single_link=True,
                 )
-            else:
-                patches.append(
-                    f"Untracked file unreadable: {relative_name}: {exc}"
-                )
-            continue
-        except OSError as exc:
-            patches.append(f"Untracked file unreadable: {relative_name}: {exc}")
-            continue
-        if b"\x00" in data:
-            patches.append(
-                f"Untracked binary file: {relative_name} ({len(data)} bytes)"
-            )
-            continue
-        text = data.decode("utf-8", errors="replace")
-        patches.append(
-            "".join(
-                difflib.unified_diff(
-                    [],
-                    text.splitlines(keepends=True),
-                    fromfile="/dev/null",
-                    tofile=f"b/{relative_name}",
-                )
-            )
-        )
+                if not snapshot.exists:
+                    patch = f"Untracked file disappeared: {label}"
+                elif b"\x00" in snapshot.content:
+                    patch = f"Untracked binary file: {label} ({len(snapshot.content)} bytes)"
+                elif not snapshot.content:
+                    patch = f"Untracked empty file: {label}"
+                else:
+                    try:
+                        text = snapshot.content.decode("utf-8")
+                    except UnicodeDecodeError:
+                        patch = f"Untracked non-UTF-8 file omitted: {label}"
+                    else:
+                        patch = "".join(difflib.unified_diff(
+                            [], text.splitlines(keepends=True),
+                            fromfile="/dev/null", tofile=f"b/{label}",
+                        ))
+                        if not text.endswith("\n"):
+                            patch += "\n\\ No newline at end of file"
+            except (SafetyViolation, OSError, ValueError) as exc:
+                if "exceeds" in str(exc):
+                    patch = f"Untracked file omitted (larger than 1 MB): {label}"
+                else:
+                    patch = f"Untracked file unreadable or unsafe; omitted: {label}"
+        if len(patch) + used > budget:
+            patches.append("[Untracked contents truncated; narrow the path.]")
+            break
+        patches.append(patch)
+        used += len(patch) + 1
     return "\n".join(patches)
 
 
@@ -152,8 +206,5 @@ async def _git(root: Path, arguments: list[str], action: str) -> str:
 def _bounded(value: str) -> str:
     if len(value) <= MAX_REVIEW_CHARS:
         return value
-    omitted = len(value) - MAX_REVIEW_CHARS
-    return (
-        value[:MAX_REVIEW_CHARS]
-        + f"\n[review input truncated; {omitted} characters omitted]"
-    )
+    notice = "\n[review input truncated; narrow the scope to inspect omitted changes]"
+    return value[: MAX_REVIEW_CHARS - len(notice)] + notice
