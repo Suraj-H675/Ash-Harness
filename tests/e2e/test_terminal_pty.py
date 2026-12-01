@@ -181,6 +181,438 @@ def test_real_repl_help_returns_to_clean_composer_in_six_row_pty(tmp_path: Path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize(("columns", "rows"), [(80, 24), (120, 35), (32, 8)])
+def test_model_picker_keeps_context_and_composer_in_the_live_pty(
+    tmp_path: Path,
+    columns: int,
+    rows: int,
+) -> None:
+    import fcntl
+    import termios
+
+    result_path = tmp_path / "model-picker-result.json"
+    cancelled_path = tmp_path / "model-picker-cancelled.json"
+    code = r"""
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import ash.cli as cli
+from ash.cli import _interactive_model_picker
+from ash.config import AshConfig
+from ash.ui.output import ReplPrinter
+from ash.ui.prompt import PromptInput
+from ash.ui.terminal import TerminalUI
+from ash.ui.transcript import Transcript
+
+
+async def discover(_config):
+    await asyncio.sleep(0.4)
+    return ["lmstudio/second-added", "lmstudio/second-model"]
+
+
+async def main():
+    config = AshConfig(model="lmstudio/current-model", no_color=True)
+    cli._model_catalog = lambda *_args: [
+        "lmstudio/current-model",
+        "lmstudio/second-model",
+    ]
+    cli._discover_live_model_catalog = discover
+    transcript = Transcript()
+    transcript.append(
+        "assistant",
+        "PRIOR_CONTEXT: ready.",
+    )
+    prompt = PromptInput(
+        history_path=Path("__HISTORY__"),
+        status_provider=lambda: config.model,
+        transcript=transcript,
+        no_color=True,
+        reduced_motion=True,
+    )
+    ui = TerminalUI(no_color=True, transcript=transcript)
+    ui.bind_prompt_surface(prompt.invalidate, prompt.write_terminal, prompt.aclose)
+    try:
+        command = await prompt.read()
+        if command != "/model":
+            raise AssertionError(f"unexpected command {command!r}")
+        loop = SimpleNamespace(
+            _config=config,
+            switch_model=lambda model: setattr(config, "model", model),
+        )
+        await _interactive_model_picker(
+            config,
+            loop,
+            prompt,
+            ReplPrinter(ui.write_output),
+        )
+        Path("__CANCELLED__").write_text(
+            json.dumps({"command": command, "model": config.model}),
+            encoding="utf-8",
+        )
+        second_command = await prompt.read()
+        if second_command != "/model":
+            raise AssertionError(f"unexpected command {second_command!r}")
+        await _interactive_model_picker(
+            config,
+            loop,
+            prompt,
+            ReplPrinter(ui.write_output),
+        )
+        submitted = await prompt.read()
+        Path("__RESULT__").write_text(
+            json.dumps(
+                {
+                    "command": command,
+                    "second_command": second_command,
+                    "model": config.model,
+                    "next": submitted,
+                }
+            ),
+            encoding="utf-8",
+        )
+    finally:
+        await prompt.aclose()
+
+
+asyncio.run(main())
+""".replace("__HISTORY__", str(tmp_path / "history")).replace(
+        "__RESULT__", str(result_path)
+).replace("__CANCELLED__", str(cancelled_path))
+    root = Path(__file__).parents[2]
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(
+        slave_fd,
+        termios.TIOCSWINSZ,
+        struct.pack("HHHH", rows, columns, 0, 0),
+    )
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PYTHONPATH": str(root / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+            "TERM": "xterm-256color",
+            "NO_COLOR": "1",
+        }
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd=root,
+        env=environment,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    screen = pyte.Screen(columns=columns, lines=rows)
+    stream = pyte.Stream(screen)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    raw = bytearray()
+
+    def wait_for(*markers: str, timeout: float = 10) -> str:
+        deadline = time.monotonic() + timeout
+        visible = ""
+        while time.monotonic() < deadline:
+            visible = "\n".join(screen.display)
+            if all(marker in visible for marker in markers):
+                return visible
+            if process.poll() is not None:
+                break
+            if select.select([master_fd], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master_fd, 65_536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                stream.feed(decoder.decode(chunk))
+        pytest.fail(
+            f"model picker did not render {markers}: {visible!r}; "
+            f"exit={process.poll()}"
+        )
+
+    try:
+        before_markers = ["PRIOR_CONTEXT"]
+        if columns >= 80:
+            before_markers.append("lmstudio/current-model")
+        before_markers.append("›")
+        before = wait_for(*before_markers)
+        assert "›" in before, before
+        os.write(master_fd, b"/model\r")
+        picker = wait_for("Switch model", "Filter", "current")
+        alternate_on_before = raw.count(b"\x1b[?1049h")
+        assert "PRIOR_CONTEXT" in picker, picker
+        assert " …" in picker, picker
+        assert "second-model" in picker
+        if columns >= 80:
+            assert "> current-model" in picker
+        os.write(master_fd, b"\x03")
+        deadline = time.monotonic() + 10
+        while not cancelled_path.exists() and time.monotonic() < deadline:
+            if select.select([master_fd], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master_fd, 65_536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                stream.feed(decoder.decode(chunk))
+        assert cancelled_path.exists(), "Ctrl-C did not return from the picker"
+        assert json.loads(cancelled_path.read_text(encoding="utf-8")) == {
+            "command": "/model",
+            "model": "lmstudio/current-model",
+        }
+        returned = wait_for("›")
+        assert "Switch model" not in returned
+        os.write(master_fd, b"/model\r")
+        picker = wait_for("Switch model", "Filter", "current")
+        os.write(master_fd, b"second")
+        final_rows = rows
+        if columns == 32 and rows == 8:
+            fcntl.ioctl(
+                master_fd,
+                termios.TIOCSWINSZ,
+                struct.pack("HHHH", 24, 80, 0, 0),
+            )
+            screen.resize(lines=24, columns=80)
+            final_rows = 24
+        refreshed = wait_for(
+            "second-added",
+            "second-model",
+            "2 live models",
+            "Ctrl-C cancel",
+        )
+        assert "PRIOR_CONTEXT" in refreshed, refreshed
+        selected_rows = [
+            line.strip()
+            for line in refreshed.splitlines()
+            if line.lstrip().startswith(">")
+        ]
+        assert any("second-model" in line for line in selected_rows), refreshed
+        os.write(master_fd, b"\x1b")
+        cleared = wait_for("Switch model", "current-model", "second-added")
+        assert "PRIOR_CONTEXT" in cleared, cleared
+        os.write(master_fd, b"\x1b[A\r")
+        # A terminal write can contain the confirmation before the rest of
+        # the new frame. Wait for the completed input state, not just output.
+        restored = wait_for("Switched to", "second-added", "›")
+        assert screen.display[-2].lstrip().startswith("›"), restored
+        assert restored.count("Switched to") == 1
+        if final_rows >= 24:
+            assert "PRIOR_CONTEXT" in restored
+        assert "Switch model" not in restored
+        assert raw.count(b"\x1b[?1049h") == alternate_on_before
+        os.write(master_fd, b"next\r")
+        deadline = time.monotonic() + 10
+        while not result_path.exists() and time.monotonic() < deadline:
+            if select.select([master_fd], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master_fd, 65_536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                stream.feed(decoder.decode(chunk))
+        assert result_path.exists(), "composer did not accept the next input"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        assert result == {
+            "command": "/model",
+            "second_command": "/model",
+            "model": "lmstudio/second-added",
+            "next": "next",
+        }
+        process.wait(timeout=5)
+        assert process.returncode == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        os.close(master_fd)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize(("columns", "rows"), [(80, 24), (24, 6)])
+def test_effort_and_permission_choices_share_the_compact_live_picker(
+    tmp_path: Path, columns: int, rows: int,
+) -> None:
+    import fcntl
+    import termios
+
+    result_path = tmp_path / "choice-result.json"
+    code = r"""
+import asyncio
+import json
+from pathlib import Path
+
+from ash.ui.inline_surface import PromptChoice
+from ash.ui.prompt import PromptInput
+from ash.ui.transcript import Transcript
+
+
+async def main():
+    transcript = Transcript()
+    transcript.append("assistant", "TASK_CONTEXT: request is ready.")
+    prompt = PromptInput(
+        history_path=Path("__HISTORY__"),
+        transcript=transcript,
+        no_color=True,
+        reduced_motion=True,
+    )
+    try:
+        effort = await prompt.choose(
+            "Reasoning effort",
+            (
+                PromptChoice("low", "Low", "Use less reasoning."),
+                PromptChoice("high", "High", "Use more reasoning."),
+            ),
+            default_value="high",
+        )
+        approval = await prompt.choose(
+            "write_file permission",
+            (
+                PromptChoice("y", "Allow once", "Approve this request."),
+                PromptChoice("s", "Allow scope", "Matching scope only."),
+                PromptChoice("n", "Deny", "Reject this request."),
+                PromptChoice("f", "Deny + feedback", "Reject and guide Ash."),
+                PromptChoice("more", "More options", "Project/session rules."),
+            ),
+            default_value="n",
+            context="Path: sample.txt\nEffect: replace file contents",
+            dismiss_label="deny",
+        )
+        following_input = await prompt.read()
+        Path("__RESULT__").write_text(
+            json.dumps(
+                {
+                    "effort": effort,
+                    "approval": approval,
+                    "next": following_input,
+                }
+            ),
+            encoding="utf-8",
+        )
+    finally:
+        await prompt.aclose()
+
+
+asyncio.run(main())
+""".replace("__HISTORY__", str(tmp_path / "history")).replace(
+        "__RESULT__", str(result_path)
+    )
+    root = Path(__file__).parents[2]
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PYTHONPATH": str(root / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+            "TERM": "xterm-256color",
+            "NO_COLOR": "1",
+        }
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd=root,
+        env=environment,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    screen = pyte.Screen(columns=columns, lines=rows)
+    stream = pyte.Stream(screen)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    raw = bytearray()
+
+    def wait_for(*markers: str, timeout: float = 10) -> str:
+        deadline = time.monotonic() + timeout
+        visible = ""
+        while time.monotonic() < deadline:
+            visible = "\n".join(screen.display)
+            if all(marker in visible for marker in markers):
+                return visible
+            if process.poll() is not None:
+                break
+            if select.select([master_fd], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master_fd, 65_536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                stream.feed(decoder.decode(chunk))
+        pytest.fail(
+            f"choice picker did not render {markers}: {visible!r}; "
+            f"exit={process.poll()}"
+        )
+
+    try:
+        effort = wait_for("Reasoning effort", "> High")
+        assert "Filter" not in effort
+        assert "Esc deny" not in effort
+        if rows >= 24:
+            assert "TASK_CONTEXT" in effort
+            assert "Esc cancel" in effort
+        alternate_on_before = raw.count(b"\x1b[?1049h")
+        os.write(master_fd, b"\x1b[A")
+        wait_for("> Low")
+        os.write(master_fd, b"\r")
+
+        approval = wait_for("write_file permission", "> Deny")
+        assert "Filter" not in approval
+        if rows >= 24:
+            assert "TASK_CONTEXT" in approval
+            assert "sample.txt" in approval
+            assert "Esc deny" in approval
+        assert "> Allow once" not in approval
+        assert "Deny current" not in approval
+        os.write(master_fd, b"\x1b[A")
+        wait_for("> Allow scope")
+        os.write(master_fd, b"\x1b[A")
+        wait_for("> Allow once")
+        os.write(master_fd, b"\r")
+        restored = wait_for("›")
+        assert "write_file permission" not in restored
+        assert raw.count(b"\x1b[?1049h") == alternate_on_before
+        os.write(master_fd, b"continue\r")
+
+        deadline = time.monotonic() + 10
+        while not result_path.exists() and time.monotonic() < deadline:
+            if select.select([master_fd], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master_fd, 65_536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                stream.feed(decoder.decode(chunk))
+        assert result_path.exists(), "composer did not accept the following input"
+        assert json.loads(result_path.read_text(encoding="utf-8")) == {
+            "effort": "low",
+            "approval": "y",
+            "next": "continue",
+        }
+        process.wait(timeout=5)
+        assert process.returncode == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        os.close(master_fd)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 def test_fullscreen_prompt_limits_mouse_modes_and_restores_terminal(
     tmp_path: Path,
 ) -> None:

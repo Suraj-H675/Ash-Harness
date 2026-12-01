@@ -25,6 +25,7 @@ from ash.ui.inline_surface import (
     InlinePromptSurface,
     PromptChoice,
 )
+from ash.ui.picker import FilterPicker, PickerInterrupted
 from ash.ui.safe_text import terminal_safe_text
 from ash.ui.theme import get_theme
 from ash.ui.transcript import Transcript
@@ -594,6 +595,7 @@ class PromptInput:
         *,
         default_value: str | None = None,
         context: str = "",
+        dismiss_label: str = "cancel",
     ) -> str | None:
         if self._surface is not None:
             return await self._surface.choose(
@@ -601,8 +603,17 @@ class PromptInput:
                 options,
                 default_value=default_value,
                 context=context,
+                dismiss_label=dismiss_label,
             )
         raise RuntimeError("choice UI requires an interactive cursor terminal")
+
+    async def pick(
+        self,
+        picker: FilterPicker,
+    ) -> str | None | PickerInterrupted:
+        if self._surface is None:
+            raise RuntimeError("filtered picker requires an interactive cursor terminal")
+        return await self._surface.pick(picker)
 
     @property
     def supports_choice_ui(self) -> bool:

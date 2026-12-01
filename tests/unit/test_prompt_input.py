@@ -316,7 +316,8 @@ async def test_choice_selector_uses_keyboard_without_mouse_capture(
         )
         await asyncio.sleep(0.05)
 
-        pipe.send_text("\r")
+        # Typing into a short approval menu must not silently select Allow.
+        pipe.send_text("allow\r")
 
         assert await pending == "n"
 

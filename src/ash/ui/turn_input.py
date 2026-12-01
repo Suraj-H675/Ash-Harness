@@ -552,6 +552,7 @@ class InteractiveTurnController:
                 primary,
                 default_value="n",
                 context=approval_details,
+                dismiss_label="deny",
             )
             if selected != "more":
                 return selected
@@ -560,6 +561,7 @@ class InteractiveTurnController:
                 tuple(advanced),
                 default_value="back",
                 context=approval_details,
+                dismiss_label="deny",
             )
             if selected == "back":
                 continue

@@ -96,6 +96,26 @@ def test_filter_picker_starts_on_current_value() -> None:
     assert picker._selected_option_value() == "ollama"
 
 
+def test_filter_picker_can_preselect_without_claiming_current_state() -> None:
+    picker = FilterPicker(
+        "Permission",
+        [
+            PickerOption("allow", "Allow once"),
+            PickerOption("deny", "Deny"),
+        ],
+        initial_value="deny",
+        output=DummyOutput(),
+    )
+
+    content = picker._list_control.create_content(80, 1)
+    assert content.cursor_position.y == 1
+    row = _plain(content.get_line(content.cursor_position.y))
+
+    assert picker._selected_option_value() == "deny"
+    assert "> Deny" in row
+    assert "current" not in row
+
+
 def test_filter_picker_refresh_preserves_filter_and_selected_value() -> None:
     picker = FilterPicker(
         "Model",
@@ -141,7 +161,7 @@ def test_filter_picker_uses_ash_identity_and_cell_safe_narrow_rows(monkeypatch) 
     monkeypatch.setattr("ash.ui.picker.get_app_or_none", lambda: picker.application)
 
     title = _plain(picker._title_text())
-    row = _plain(picker._render_list()).rstrip("\n")
+    row = _plain(picker._list_control.create_content(output.get_size().columns, 1).get_line(0))
 
     assert title.startswith("ASH  ·  Model")
     assert cell_len(row) <= 28
@@ -157,7 +177,7 @@ def test_filter_picker_never_overflows_tiny_terminal_rows(monkeypatch, columns) 
     )
     monkeypatch.setattr("ash.ui.picker.get_app_or_none", lambda: picker.application)
 
-    row = _plain(picker._render_list()).rstrip("\n")
+    row = _plain(picker._list_control.create_content(columns, 1).get_line(0))
     assert cell_len(row) <= columns
     assert row.startswith(">")
     if 4 <= columns <= 12:

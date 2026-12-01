@@ -28,6 +28,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import (
     BufferControl,
     ConditionalContainer,
+    DynamicContainer,
     Float,
     FloatContainer,
     FormattedTextControl,
@@ -46,6 +47,7 @@ from prompt_toolkit.renderer import HeightIsUnknownError
 from prompt_toolkit.utils import get_cwidth
 
 from ash.ui.input_signals import PromptInterrupted
+from ash.ui.picker import FilterPicker, PickerInterrupted, PickerOption
 from ash.ui.safe_text import terminal_safe_text
 from ash.ui.theme import Theme, prompt_style, terminal_styles
 from ash.ui.transcript import Transcript
@@ -178,9 +180,8 @@ class InlinePromptSurface:
         self.reduced_motion = reduced_motion or screen_reader_mode
         self._prompt = "> "
         self._read_context = ""
-        self._choice_context = ""
+        self._selection_context = ""
         self._read_future: asyncio.Future[str] | None = None
-        self._choice_future: asyncio.Future[str | None] | None = None
         self._app_task: asyncio.Task | None = None
         self._app_ready: asyncio.Future[None] | None = None
         self._app_loop: asyncio.AbstractEventLoop | None = None
@@ -193,10 +194,9 @@ class InlinePromptSurface:
         self._terminal_wakeup: asyncio.Event | None = None
         self._dock_wakeup: asyncio.Event | None = None
         self._terminal_loop: asyncio.AbstractEventLoop | None = None
-        self._choice_mode = False
-        self._choice_title = ""
-        self._choice_options: tuple[PromptChoice, ...] = ()
-        self._choice_selected = 0
+        self._picker_hides_composer = False
+        self._picker: FilterPicker | None = None
+        self._picker_future: asyncio.Future[str | None | PickerInterrupted] | None = None
         self._thinking_cache_key: tuple[int, int, int] | None = None
         self._thinking_cache: AnyFormattedText = FormattedText([])
         self._dock_view_cache: ActivityDockView | None = None
@@ -246,30 +246,17 @@ class InlinePromptSurface:
                 self.composer_input_window,
             ]
         )
-        self.choice_control = FormattedTextControl(self._choice_text)
-        choice_panel = HSplit(
-            [
-                Window(
-                    FormattedTextControl(self._choice_heading),
-                    height=1,
-                    dont_extend_height=True,
-                    style="class:composer",
-                ),
-                Window(
-                    self.choice_control,
-                    height=Dimension(min=1, max=6),
-                    dont_extend_height=True,
-                    style="class:composer",
-                ),
-                Window(
-                    FormattedTextControl(self._choice_detail_text),
-                    height=2,
-                    wrap_lines=True,
-                    style="class:composer",
-                ),
-            ]
+        picker_active = Condition(lambda: self._picker is not None)
+        picker_container = ConditionalContainer(
+            DynamicContainer(
+                lambda: (
+                    self._picker.embedded_container
+                    if self._picker is not None
+                    else Window(height=0)
+                )
+            ),
+            filter=picker_active,
         )
-        choice_active = Condition(lambda: self._choice_mode)
         context_window = ConditionalContainer(
             Window(
                 FormattedTextControl(self._decision_context_text),
@@ -312,8 +299,11 @@ class InlinePromptSurface:
                 latest_hint,
                 thinking_window,
                 context_window,
-                ConditionalContainer(composer, filter=~choice_active),
-                ConditionalContainer(choice_panel, filter=choice_active),
+                picker_container,
+                ConditionalContainer(
+                    composer,
+                    filter=Condition(lambda: not self._picker_hides_composer),
+                ),
                 self.status_window,
             ]
         )
@@ -414,7 +404,7 @@ class InlinePromptSurface:
         ready = self._app_ready
         if ready is not None and not ready.done():
             ready.set_exception(error)
-        for future in (self._read_future, self._choice_future):
+        for future in (self._read_future, self._picker_future):
             if future is not None and not future.done():
                 future.set_exception(error)
 
@@ -424,7 +414,6 @@ class InlinePromptSurface:
         await self.start()
         self._running = True
         self._input_enabled = True
-        self._choice_mode = False
         self._prompt = terminal_safe_text(prompt, single_line=True)
         self._read_context = terminal_safe_text(context)[:6000]
         self.input_buffer.cancel_completion()
@@ -451,44 +440,73 @@ class InlinePromptSurface:
         *,
         default_value: str | None = None,
         context: str = "",
+        dismiss_label: str = "cancel",
     ) -> str | None:
-        if self._running:
-            raise RuntimeError("inline prompt surface already owns terminal input")
         if not options:
             return None
-        selected = 0
-        if default_value is not None:
-            try:
-                selected = next(
-                    index
-                    for index, option in enumerate(options)
-                    if option.value == default_value
+        if default_value is not None and all(
+            option.value != default_value for option in options
+        ):
+            raise ValueError("default choice is not present in options")
+        picker = FilterPicker(
+            title,
+            tuple(
+                PickerOption(
+                    value=option.value,
+                    label=option.label,
+                    description=option.description,
                 )
-            except StopIteration as exc:
-                raise ValueError("default choice is not present in options") from exc
+                for option in options
+            ),
+            initial_value=default_value,
+            hint="",
+            escape_hint=dismiss_label,
+            filterable=False,
+        )
+        selected = await self.pick(
+            picker,
+            show_composer=False,
+            context=context,
+        )
+        if isinstance(selected, PickerInterrupted):
+            raise PromptInterrupted()
+        return selected
+
+    async def pick(
+        self,
+        picker: FilterPicker,
+        *,
+        show_composer: bool = True,
+        context: str = "",
+    ) -> str | None | PickerInterrupted:
+        if self._running:
+            raise RuntimeError("inline prompt surface already owns terminal input")
+        if not picker.has_options:
+            return None
         await self.start()
         self._running = True
         self._input_enabled = False
-        self._choice_mode = True
-        self._choice_title = terminal_safe_text(title, single_line=True)
-        self._choice_context = terminal_safe_text(context)[:6000]
-        self._choice_options = options
-        self._choice_selected = selected
+        self._picker_hides_composer = not show_composer
+        self._selection_context = terminal_safe_text(context)[:6000]
+        self._picker = picker
+        picker.attach(self.application)
         self.input_buffer.cancel_completion()
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[str | None] = loop.create_future()
-        self._choice_future = future
+        future: asyncio.Future[str | None | PickerInterrupted] = loop.create_future()
+        self._picker_future = future
+        self.application.layout.focus(picker.focus_target)
         self.application.invalidate()
         try:
             return await future
         finally:
-            if self._choice_future is future:
-                self._choice_future = None
-            self._choice_mode = False
-            self._choice_context = ""
-            self._choice_options = ()
-            self._choice_selected = 0
+            if self._picker_future is future:
+                self._picker_future = None
+            picker.detach()
+            self._picker = None
+            self._picker_hides_composer = False
+            self._selection_context = ""
             self._running = False
+            self.application.layout.focus(self.input_buffer)
             self.application.invalidate()
             self._drain_terminal()
 
@@ -524,9 +542,9 @@ class InlinePromptSurface:
         self.transcript_view.close()
 
     def _resolve_pending_input_on_close(self) -> None:
-        choice_future = self._choice_future
-        if choice_future is not None and not choice_future.done():
-            choice_future.set_result(None)
+        picker_future = self._picker_future
+        if picker_future is not None and not picker_future.done():
+            picker_future.set_result(None)
         read_future = self._read_future
         if read_future is not None and not read_future.done():
             read_future.set_exception(EOFError())
@@ -605,10 +623,10 @@ class InlinePromptSurface:
         return FormattedText([("class:composer-label", f" {label}")])
 
     def _has_decision_context(self) -> bool:
-        return bool(self._choice_context or self._read_context)
+        return bool(self._selection_context or self._read_context)
 
     def _decision_context_text(self) -> FormattedText:
-        value = self._choice_context or self._read_context
+        value = self._selection_context or self._read_context
         if not value:
             return FormattedText([])
         lines = value.splitlines()[:8]
@@ -622,10 +640,13 @@ class InlinePromptSurface:
             return 0
         rows = max(1, self.application.output.get_size().rows)
         dock = int(self._dock_visible())
-        choice = 7 if self._choice_mode else 0
-        composer = min(8, self._composer_height())
+        picker = (
+            self._picker.embedded_preferred_height(rows)
+            if self._picker is not None else 0
+        )
+        composer = 0 if self._picker_hides_composer else min(8, self._composer_height())
         reserve = 2  # one transcript row and the status row
-        available = max(1, rows - dock - choice - composer - reserve)
+        available = max(1, rows - dock - picker - composer - reserve)
         text = fragment_list_to_text(self._decision_context_text())
         return min(5, available, max(1, len(text.splitlines())))
 
@@ -793,40 +814,6 @@ class InlinePromptSurface:
             return False
         return True
 
-    def _choice_heading(self) -> FormattedText:
-        return FormattedText(
-            [
-                ("class:approval-prefix", " APPROVAL "),
-                ("class:muted", "  " + self._choice_title),
-            ]
-        )
-
-    def _choice_text(self) -> FormattedText:
-        fragments: list[tuple[str, str]] = []
-        for index, option in enumerate(self._choice_options):
-            selected = index == self._choice_selected
-            style = "class:selected" if selected else ""
-            fragments.append((style, "> " if selected else "  "))
-            fragments.append(
-                (f"{style} class:option".strip(), option.label)
-            )
-            if index + 1 < len(self._choice_options):
-                fragments.append(("", "\n"))
-        return FormattedText(fragments)
-
-    def _choice_detail_text(self) -> FormattedText:
-        if not self._choice_options:
-            return FormattedText([])
-        description = terminal_safe_text(
-            self._choice_options[self._choice_selected].description
-        )
-        return FormattedText(
-            [
-                ("class:meta", " " + description if description else ""),
-                ("class:muted", "\n ↑↓ move Enter; Esc deny"),
-            ]
-        )
-
     def _key_bindings(self) -> KeyBindings:
         bindings = KeyBindings()
         wheel_step = 2
@@ -920,13 +907,6 @@ class InlinePromptSurface:
 
         @bindings.add("enter")
         def submit(event) -> None:
-            if self._choice_mode:
-                choice_future = self._choice_future
-                if choice_future is not None and not choice_future.done():
-                    choice_future.set_result(
-                        self._choice_options[self._choice_selected].value
-                    )
-                return
             read_future = self._read_future
             if not self._input_enabled or read_future is None:
                 return
@@ -968,26 +948,28 @@ class InlinePromptSurface:
 
         @bindings.add("c-c")
         def interrupt(event) -> None:
-            if self._choice_mode:
-                choice_future = self._choice_future
-                if choice_future is not None and not choice_future.done():
-                    choice_future.set_exception(PromptInterrupted())
+            if self._picker is not None:
+                picker_future = self._picker_future
+                if picker_future is not None and not picker_future.done():
+                    picker_future.set_result(self._picker.interrupt())
                     self.application.invalidate()
                 return
-            future = self._read_future
-            if future is not None and not future.done():
-                future.set_exception(PromptInterrupted())
+            read_future = self._read_future
+            if read_future is not None and not read_future.done():
+                read_future.set_exception(PromptInterrupted())
                 self.input_buffer.set_document(Document("", 0), bypass_readonly=True)
                 self._input_enabled = False
                 self.application.invalidate()
 
         @bindings.add("c-d")
         def eof(event) -> None:
-            if self._choice_mode:
-                choice_future = self._choice_future
-                if choice_future is not None and not choice_future.done():
-                    choice_future.set_result(None)
-            elif self._input_enabled and not self.input_buffer.text:
+            if self._picker is not None:
+                if self._picker_hides_composer:
+                    future = self._picker_future
+                    if future is not None and not future.done():
+                        future.set_result(None)
+                return
+            if self._input_enabled and not self.input_buffer.text:
                 read_future = self._read_future
                 if read_future is not None and not read_future.done():
                     read_future.set_exception(EOFError())
@@ -997,31 +979,37 @@ class InlinePromptSurface:
                 if self._input_enabled:
                     event.current_buffer.delete()
 
-        choice_active = Condition(lambda: self._choice_mode)
+        picker_active = Condition(lambda: self._picker is not None)
 
-        @bindings.add("up", filter=choice_active, eager=True)
-        def choice_up(event) -> None:
+        @bindings.add("up", filter=picker_active, eager=True)
+        @bindings.add("c-p", filter=picker_active, eager=True)
+        def picker_up(event) -> None:
             del event
-            if self._choice_options:
-                self._choice_selected = (
-                    self._choice_selected - 1
-                ) % len(self._choice_options)
-                self.application.invalidate()
+            if self._picker is not None:
+                self._picker.move(-1)
 
-        @bindings.add("down", filter=choice_active, eager=True)
-        def choice_down(event) -> None:
+        @bindings.add("down", filter=picker_active, eager=True)
+        @bindings.add("c-n", filter=picker_active, eager=True)
+        def picker_down(event) -> None:
             del event
-            if self._choice_options:
-                self._choice_selected = (
-                    self._choice_selected + 1
-                ) % len(self._choice_options)
-                self.application.invalidate()
+            if self._picker is not None:
+                self._picker.move(1)
 
-        @bindings.add("escape", filter=choice_active, eager=True)
-        def choice_deny(event) -> None:
+        @bindings.add("enter", filter=picker_active, eager=True)
+        def picker_accept(event) -> None:
             del event
-            future = self._choice_future
-            if future is not None and not future.done():
+            future = self._picker_future
+            if self._picker is not None and future is not None and not future.done():
+                future.set_result(self._picker.accept())
+
+        @bindings.add("escape", filter=picker_active, eager=True)
+        def picker_escape(event) -> None:
+            del event
+            future = self._picker_future
+            if self._picker is None or future is None or future.done():
+                return
+            if not self._picker.clear_filter():
                 future.set_result(None)
+            self.application.invalidate()
 
         return bindings

@@ -1194,6 +1194,46 @@ def test_model_catalog_rendering_and_shared_input_picker() -> None:
     )
 
 
+def test_model_picker_reports_current_route_refresh_without_a_false_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from ash.cli import _interactive_model_picker
+    from ash.config import AshConfig
+
+    config = AshConfig(model="lmstudio/current")
+    monkeypatch.setattr(
+        "ash.cli._model_catalog",
+        lambda *_args: [config.model, "lmstudio/other"],
+    )
+
+    class Prompt:
+        async def read(self, _prompt: str) -> str:
+            return "1"
+
+    selected: list[str] = []
+
+    def switch_model(model: str) -> None:
+        selected.append(model)
+
+    output: list[str] = []
+    asyncio.run(
+        _interactive_model_picker(
+            config,
+            SimpleNamespace(switch_model=switch_model),
+            Prompt(),
+            output.append,
+        )
+    )
+
+    assert output[-1] == "Model route refreshed: lmstudio/current."
+    assert all("Switched to" not in line for line in output)
+    assert selected == ["lmstudio/current"]
+    assert config.model == "lmstudio/current"
+
+
 def test_model_picker_ctrl_c_does_not_switch_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

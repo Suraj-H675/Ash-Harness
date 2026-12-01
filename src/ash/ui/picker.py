@@ -8,10 +8,22 @@ from typing import Any
 
 from prompt_toolkit.application import Application, get_app_or_none
 from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.data_structures import Point
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import FormattedText, StyleAndTextTuples
 from prompt_toolkit.input.base import Input
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import BufferControl, FormattedTextControl, HSplit, Layout, VSplit, Window
+from prompt_toolkit.layout import (
+    BufferControl,
+    ConditionalContainer,
+    FormattedTextControl,
+    HSplit,
+    Layout,
+    VSplit,
+    Window,
+)
+from prompt_toolkit.layout.controls import UIContent, UIControl
+from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.base import Output
 from rich.cells import cell_len, set_cell_size
 from ash.ui.safe_text import terminal_safe_text
@@ -34,8 +46,32 @@ class PickerInterrupted:
     """Distinguish Ctrl-C from picker actions that return no selection."""
 
 
+class _PickerListControl(UIControl):
+    """Keep the actual selection visible using the renderer's scroll geometry."""
+
+    def __init__(self, picker: FilterPicker) -> None:
+        self.picker = picker
+
+    def is_focusable(self) -> bool:
+        return not self.picker.filterable
+
+    def preferred_height(
+        self, width: int, max_available_height: int, wrap_lines: bool,
+        get_line_prefix: Any,
+    ) -> int:
+        return min(max_available_height, max(1, len(self.picker._filtered)))
+
+    def create_content(self, width: int, height: int) -> UIContent:
+        return UIContent(
+            get_line=lambda index: self.picker._render_row(index, width),
+            line_count=max(1, len(self.picker._filtered)),
+            cursor_position=Point(x=0, y=self.picker._selected),
+            show_cursor=False,
+        )
+
+
 class FilterPicker:
-    """Full-screen incremental picker with one predictable keyboard grammar."""
+    """Filtered picker for standalone and persistent terminal surfaces."""
 
     def __init__(
         self,
@@ -43,8 +79,11 @@ class FilterPicker:
         options: Sequence[PickerOption],
         *,
         current_value: str | None = None,
+        initial_value: str | None = None,
         filter_label: str = "Filter",
         hint: str = "type to filter",
+        escape_hint: str = "clear/back",
+        filterable: bool = True,
         theme: str = "dark",
         no_color: bool = False,
         input: Input | None = None,
@@ -52,8 +91,14 @@ class FilterPicker:
     ) -> None:
         self.title = terminal_safe_text(title, single_line=True)
         self._hint = terminal_safe_text(hint, single_line=True)
+        self.filter_label = terminal_safe_text(filter_label, single_line=True)
+        self.escape_hint = terminal_safe_text(escape_hint, single_line=True)
+        self.filterable = filterable
         self._options = tuple(options)
         self._current_value = current_value
+        self._initial_value = (
+            initial_value if initial_value is not None else current_value
+        )
         self._filtered = list(self._options)
         self._selected = self._initial_selection(self._filtered)
         self.filter_buffer = Buffer(multiline=False)
@@ -68,32 +113,62 @@ class FilterPicker:
             [
                 Window(
                     FormattedTextControl(
-                        FormattedText([("class:label", f"{filter_label} ")])
+                        FormattedText([("class:label", f"{self.filter_label} ")])
                     ),
-                    width=max(4, len(filter_label) + 1),
+                    width=max(4, len(self.filter_label) + 1),
                     height=1,
                 ),
                 Window(BufferControl(buffer=self.filter_buffer), height=1),
             ]
         )
-        self._list_control = FormattedTextControl(self._render_list)
+        filter_container = ConditionalContainer(
+            filter_row, filter=Condition(lambda: self.filterable)
+        )
+        self._list_control = _PickerListControl(self)
         self._detail_control = FormattedTextControl(self._render_detail)
+        self._footer_control = FormattedTextControl(self._render_footer)
+        self._embedded_list_window = Window(
+            self._list_control,
+            height=Dimension(min=1, max=4 if filterable else 5),
+            wrap_lines=False,
+            always_hide_cursor=True,
+        )
         root = HSplit(
             [
                 title_row,
-                filter_row,
+                filter_container,
                 Window(height=1, char="─", style="class:separator"),
-                Window(self._list_control, wrap_lines=False),
+                Window(self._list_control, wrap_lines=False, always_hide_cursor=True),
                 Window(self._detail_control, height=2, wrap_lines=True, style="class:detail"),
                 Window(
-                    FormattedTextControl(self._render_footer),
+                    self._footer_control,
                     height=1,
                     style="class:footer",
                 ),
             ]
         )
-        self.application: Application[str | None | PickerInterrupted] = Application(
-            layout=Layout(root, focused_element=self.filter_buffer),
+        self.embedded_container = HSplit(
+            [
+                title_row,
+                filter_container,
+                self._embedded_list_window,
+                ConditionalContainer(
+                    Window(
+                        self._detail_control,
+                        height=1,
+                        wrap_lines=False,
+                        style="class:detail",
+                    ),
+                    filter=Condition(self._show_embedded_details),
+                ),
+                ConditionalContainer(
+                    Window(self._footer_control, height=1, style="class:footer"),
+                    filter=Condition(self._show_embedded_details),
+                ),
+            ]
+        )
+        self.application: Application[Any] = Application(
+            layout=Layout(root, focused_element=self.focus_target),
             key_bindings=self._key_bindings(),
             full_screen=True,
             erase_when_done=False,
@@ -104,12 +179,52 @@ class FilterPicker:
             input=input,
             output=output,
         )
+        self._standalone_application = self.application
+        self._embedded = False
 
     def run(self) -> str | None | PickerInterrupted:
         return self.application.run()
 
     async def run_async(self) -> str | None | PickerInterrupted:
         return await self.application.run_async()
+
+    @property
+    def focus_target(self) -> Buffer | UIControl:
+        return self.filter_buffer if self.filterable else self._list_control
+
+    @property
+    def has_options(self) -> bool:
+        return bool(self._options)
+
+    def attach(self, application: Application[Any]) -> None:
+        """Use a persistent host application while this picker is active."""
+
+        self.application = application
+        self._embedded = True
+
+    def detach(self) -> None:
+        """Restore the standalone application after an embedded selection."""
+
+        self.application = self._standalone_application
+        self._embedded = False
+
+    def move(self, offset: int) -> None:
+        if not self._filtered:
+            return
+        self._selected = (self._selected + offset) % len(self._filtered)
+        self.application.invalidate()
+
+    def accept(self) -> str | None:
+        return self._selected_option_value()
+
+    def clear_filter(self) -> bool:
+        if not self.filterable or not self.filter_buffer.text:
+            return False
+        self.filter_buffer.text = ""
+        return True
+
+    def interrupt(self) -> PickerInterrupted:
+        return PickerInterrupted()
 
     def set_options(self, options: Sequence[PickerOption]) -> None:
         """Replace rows while preserving the active filter and selection when possible."""
@@ -123,11 +238,10 @@ class FilterPicker:
         self.application.invalidate()
 
     def _title_text(self) -> FormattedText:
-        fragments: list[tuple[str, str]] = [
-            ("class:title", "ASH"),
-            ("class:muted", "  ·  "),
-            ("class:title", self.title),
-        ]
+        fragments: list[tuple[str, str]] = []
+        if not self._embedded:
+            fragments.extend([("class:title", "ASH"), ("class:muted", "  ·  ")])
+        fragments.append(("class:title", self.title))
         if self._hint:
             fragments.extend([("", "  "), ("class:muted", self._hint)])
         return FormattedText(fragments)
@@ -138,9 +252,9 @@ class FilterPicker:
         ).casefold()
 
     def _initial_selection(self, options: Sequence[PickerOption]) -> int:
-        if self._current_value is not None:
+        if self._initial_value is not None:
             for index, option in enumerate(options):
-                if option.value == self._current_value:
+                if option.value == self._initial_value:
                     return index
         return 0
 
@@ -169,51 +283,44 @@ class FilterPicker:
             return None
         return self._filtered[min(self._selected, len(self._filtered) - 1)].value
 
-    def _page(self) -> tuple[int, int]:
-        app = get_app_or_none()
-        rows = app.output.get_size().rows if app is self.application else 24
-        page_size = max(1, rows - 8)
-        start = min(
-            max(0, self._selected - page_size + 1),
-            max(0, len(self._filtered) - page_size),
-        )
-        return start, start + page_size
-
-    def _render_list(self) -> FormattedText:
+    def _render_row(self, index: int, columns: int) -> StyleAndTextTuples:
         if not self._filtered:
-            return FormattedText([("class:empty", " No matches")])
-        app = get_app_or_none()
-        columns = app.output.get_size().columns if app is self.application else 80
-        fragments: list[tuple[str, str]] = []
-        start, end = self._page()
-        for index, option in enumerate(self._filtered[start:end], start=start):
-            selected = index == self._selected
-            style = "class:selected" if selected else ""
-            marker = ("> " if selected else "  ")[:columns]
-            current = option.value == self._current_value
-            state = option.state or ("current" if current else "")
-            label = terminal_safe_text(option.label, single_line=True)
-            state = terminal_safe_text(state, single_line=True)
-            row_budget = max(0, columns - cell_len(marker))
-            suffix = ""
-            if state and row_budget >= 12:
-                state_budget = min(
-                    cell_len(state),
-                    max(3, row_budget // 3),
-                    max(1, row_budget - 4),
-                )
-                suffix = "  " + _fit_cell_text(state, state_budget)
-            label_budget = max(0, row_budget - cell_len(suffix))
-            label = _fit_cell_text(label, label_budget)
-            fragments.append((style, marker))
-            fragments.append(
-                (f"{style} class:option".strip(), label)
+            return [("class:empty", " No matches")]
+        option = self._filtered[index]
+        selected = index == self._selected
+        style = "class:selected" if selected else ""
+        marker = ("> " if selected else "  ")[:columns]
+        current = option.value == self._current_value
+        state = terminal_safe_text(
+            option.state or ("current" if current else ""), single_line=True
+        )
+        label = terminal_safe_text(option.label, single_line=True)
+        row_budget = max(0, columns - cell_len(marker))
+        suffix = ""
+        if state and row_budget >= 12:
+            state_budget = min(
+                cell_len(state),
+                max(3, row_budget // 3),
+                max(1, row_budget - 4),
             )
-            if suffix:
-                suffix_style = "class:current" if current and not selected else style
-                fragments.append((suffix_style, suffix))
-            fragments.append((style, "\n"))
-        return FormattedText(fragments)
+            suffix = "  " + _fit_cell_text(state, state_budget)
+        label = _fit_cell_text(label, max(0, row_budget - cell_len(suffix)))
+        fragments: StyleAndTextTuples = [
+            (style, marker),
+            (f"{style} class:option".strip(), label),
+        ]
+        if suffix:
+            fragments.append(
+                ("class:current" if current and not selected else style, suffix)
+            )
+        return fragments
+
+    def embedded_preferred_height(self, rows: int) -> int:
+        """Reserve room for context without assuming the list's rendered height."""
+        overhead = 1 + int(self.filterable)
+        if rows < 12:
+            return overhead + 1
+        return overhead + min(4 if self.filterable else 5, max(1, len(self._filtered))) + 2
 
     def _render_detail(self) -> FormattedText:
         if not self._filtered:
@@ -237,21 +344,33 @@ class FilterPicker:
         if columns < cell_len("Esc"):
             return FormattedText([])
         hints = (
-            "↑/↓ move  Enter select  Esc clear/back  Ctrl-C cancel",
-            "↑/↓ move  Enter select  Esc clear  Ctrl-C cancel",
-            "Enter select  Esc clear  Ctrl-C cancel",
-            "Enter  Esc clear",
-            "Enter  Esc",
-            "Esc",
+            (
+                "↑/↓ move  Enter select  Esc clear/back  Ctrl-C cancel",
+                "↑/↓ move  Enter select  Esc clear  Ctrl-C cancel",
+                "Enter select  Esc clear  Ctrl-C cancel",
+                "Enter  Esc clear",
+                "Enter  Esc",
+                "Esc",
+            )
+            if self.escape_hint == "clear/back"
+            else (
+                f"↑/↓ move Enter select Esc {self.escape_hint} Ctrl-C cancel",
+                f"↑/↓ Enter select Esc {self.escape_hint} Ctrl-C cancel",
+                f"Enter select Esc {self.escape_hint} Ctrl-C",
+                f"Enter Esc {self.escape_hint}",
+                "Esc",
+            )
         )
         hint = next((item for item in hints if cell_len(item) <= columns), hints[-1])
         return FormattedText([("", _fit_cell_text(hint, columns))])
 
-    def _move(self, offset: int) -> None:
-        if not self._filtered:
-            return
-        self._selected = (self._selected + offset) % len(self._filtered)
-        self.application.invalidate()
+    def _show_embedded_details(self) -> bool:
+        app = get_app_or_none()
+        return (
+            self._embedded
+            and app is self.application
+            and app.output.get_size().rows >= 12
+        )
 
     def _key_bindings(self) -> KeyBindings:
         bindings = KeyBindings()
@@ -259,27 +378,26 @@ class FilterPicker:
         @bindings.add("up", eager=True)
         @bindings.add("c-p", eager=True)
         def previous(_: Any) -> None:
-            self._move(-1)
+            self.move(-1)
 
         @bindings.add("down", eager=True)
         @bindings.add("c-n", eager=True)
         def next_(_: Any) -> None:
-            self._move(1)
+            self.move(1)
 
         @bindings.add("enter", eager=True)
         def accept(event: Any) -> None:
-            event.app.exit(result=self._selected_option_value())
+            event.app.exit(result=self.accept())
 
         @bindings.add("escape", eager=True)
         def escape(event: Any) -> None:
-            if self.filter_buffer.text:
-                self.filter_buffer.text = ""
+            if self.clear_filter():
                 return
             event.app.exit(result=None)
 
         @bindings.add("c-c", eager=True)
         def cancel(event: Any) -> None:
-            event.app.exit(result=PickerInterrupted())
+            event.app.exit(result=self.interrupt())
         return bindings
 
 

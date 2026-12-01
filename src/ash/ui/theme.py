@@ -152,6 +152,7 @@ def terminal_styles(theme: Theme) -> dict[str, str]:
         else "bold #005faf bg:#eaeaea"
     )
     return {
+        **overlay_styles(theme),
         "user-prefix": theme.user_prefix,
         "user-band": user_band,
         "assistant-prefix": theme.assistant_prefix,

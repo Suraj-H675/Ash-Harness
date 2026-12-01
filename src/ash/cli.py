@@ -904,8 +904,10 @@ async def _interactive_model_picker(
         catalog.insert(0, config.model)
     catalog = list(dict.fromkeys(catalog))
 
-    use_overlay = bool(getattr(prompt_input, "supports_full_screen_ui", False))
-    if use_overlay:
+    use_prompt_surface = bool(
+        getattr(prompt_input, "supports_full_screen_ui", False)
+    )
+    if use_prompt_surface:
         from ash.ui.picker import FilterPicker, PickerInterrupted, PickerOption
 
         def picker_options(models: list[str]) -> list[PickerOption]:
@@ -953,9 +955,9 @@ async def _interactive_model_picker(
 
         refresh_task = asyncio.create_task(refresh_picker())
         try:
-            suspend_for_overlay = getattr(prompt_input, "suspend_for_overlay", None)
-            if callable(suspend_for_overlay):
-                model_str = await suspend_for_overlay(picker.run_async)
+            pick = getattr(prompt_input, "pick", None)
+            if callable(pick):
+                model_str = await pick(picker)
             else:
                 model_str = await picker.run_async()
         finally:
@@ -989,15 +991,20 @@ async def _interactive_model_picker(
             write_output("Invalid selection.", file=sys.stderr)
             return
 
+    was_current = model_str == config.model
     try:
         loop.switch_model(model_str)
         _sync_repl_model_config(config, loop)
-        write_output(
-            "Switched to "
-            + terminal_safe_text(model_str, single_line=True)
-            + " for this session only. "
-            "Run 'ash setup model' to save a default model."
-        )
+        safe_model = terminal_safe_text(model_str, single_line=True)
+        if was_current:
+            write_output(f"Model route refreshed: {safe_model}.")
+        else:
+            write_output(
+                "Switched to "
+                + safe_model
+                + " for this session only. "
+                "Run 'ash setup model' to save a default model."
+            )
     except Exception as exc:
         from ash.exceptions import classify_exception, format_error
 

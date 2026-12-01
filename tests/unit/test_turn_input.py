@@ -54,8 +54,10 @@ class SelectorApprovalPrompt(RoutedPrompt):
         self.choice_calls: list[tuple[str, tuple[str, ...]]] = []
         self.choice_defaults: list[str | None] = []
 
-    async def choose(self, title, options, *, default_value=None, context=""):
-        del context
+    async def choose(
+        self, title, options, *, default_value=None, context="", dismiss_label="cancel",
+    ):
+        del context, dismiss_label
         self.choice_calls.append((title, tuple(option.label for option in options)))
         self.choice_defaults.append(default_value)
         return await self.selections.get()
@@ -279,8 +281,9 @@ async def test_selector_ctrl_c_recovers_turn_without_dispatch(tmp_path: Path) ->
             *,
             default_value=None,
             context="",
+            dismiss_label="cancel",
         ):
-            del title, options, default_value, context
+            del title, options, default_value, context, dismiss_label
             raise PromptInterrupted
 
     prompt = InterruptedSelectorPrompt()
