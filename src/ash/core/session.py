@@ -4336,8 +4336,9 @@ class SessionStore:
         project_path: str | None = None,
         limit: int = 20,
         query: str = "",
+        prefer_work: bool = False,
     ) -> list[SessionSummary]:
-        """List recent sessions, optionally filtered by project and title."""
+        """List recent sessions, optionally preferring retained work over idle opens."""
 
         if not 1 <= limit <= MAX_SESSION_LIST_LIMIT:
             raise ValueError(
@@ -4356,6 +4357,32 @@ class SessionStore:
             params.extend((pattern, pattern, pattern))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
+        # A session can have durable work even before its first message (for
+        # example, a turn intent interrupted before saving the user prompt).
+        # Only deprioritize empty shells; never remove them from the inventory.
+        order = "updated_at DESC"
+        if prefer_work:
+            order = """
+                CASE WHEN COUNT(m.message_id) > 0
+                    OR COALESCE(s.title, '') <> ''
+                    OR COALESCE(s.context_summary, '') <> ''
+                    OR COALESCE(s.permission_mode, '') <> ''
+                    OR s.parent_session_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM sessions child
+                               WHERE child.parent_session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM turn_journal t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM tool_calls t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM audit_logs t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM runtime_events t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM file_checkpoints t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM goals t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM sprints t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM mcp_tasks t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM mcp_task_handles t WHERE t.session_id = s.session_id)
+                    OR EXISTS (SELECT 1 FROM coworker_session_bindings t
+                               WHERE t.session_id = s.session_id)
+                THEN 1 ELSE 0 END DESC, updated_at DESC
+            """
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"""
@@ -4369,7 +4396,7 @@ class SessionStore:
                 LEFT JOIN messages m ON m.session_id = s.session_id
                 {where}
                 GROUP BY s.session_id
-                ORDER BY updated_at DESC
+                ORDER BY {order}
                 LIMIT ?
                 """,
                 params,
@@ -4564,6 +4591,13 @@ class SessionStore:
         """Return the most recently updated session in one project."""
 
         sessions = self.list_sessions(project_path=project_path, limit=1)
+        return sessions[0] if sessions else None
+
+    def latest_continuation_session(self, project_path: str) -> SessionSummary | None:
+        """Prefer the latest retained work, falling back to an empty session."""
+        sessions = self.list_sessions(
+            project_path=project_path, limit=1, prefer_work=True
+        )
         return sessions[0] if sessions else None
 
     def session_exists(self, session_id: str) -> bool:

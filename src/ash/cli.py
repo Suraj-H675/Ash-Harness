@@ -1814,7 +1814,7 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                             f"  Notifications: {config.notification_method}",
                             f"  Sandbox: {config.sandbox_backend}",
                             f"  Memory: {config.memory_backend}",
-                            "Run `ash config` outside the REPL for the complete "
+                            "Run `ash config explain` outside the REPL for the complete "
                             "source-aware configuration.",
                         )
                     ),

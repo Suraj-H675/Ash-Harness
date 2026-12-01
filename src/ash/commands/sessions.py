@@ -98,7 +98,7 @@ async def select_startup_session(
 
     session_id = legacy_session_id
     if continue_session:
-        latest = store.latest_session(project_path)
+        latest = store.latest_continuation_session(project_path)
         if latest is None:
             raise ValueError("no session found to continue in this project")
         session_id = latest.session_id

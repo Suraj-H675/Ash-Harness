@@ -1675,6 +1675,99 @@ asyncio.run(main())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+def test_idle_open_does_not_displace_continuation(tmp_path: Path) -> None:
+    import fcntl
+    import termios
+    from datetime import datetime, timezone
+
+    from ash.core.session import Message, SessionStore
+
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    database = tmp_path / "db"
+    for directory in (workspace, home, database):
+        directory.mkdir()
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "TMPDIR": str(tmp_path),
+        "PYTHONPATH": str(Path(__file__).parents[2] / "src"),
+        "ASH_DB_DIRECTORY": str(database),
+        "ASH_MODEL": "lmstudio/local-model",
+        "TERM": "xterm-256color",
+        "NO_COLOR": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    cli = [sys.executable, "-m", "ash"]
+    denied = subprocess.run(
+        [*cli, "trust", "remove", str(workspace)],
+        cwd=workspace, env=env, capture_output=True, timeout=30,
+    )
+    assert denied.returncode == 0, denied.stderr
+    store = SessionStore(database / "sessions.db")
+    original = store.create_session(str(workspace), model="lmstudio/local-model")
+    for role, content in (("user", "Fix parser"), ("assistant", "Retained answer")):
+        store.save_message(
+            original.session_id,
+            Message(role=role, content=content, timestamp=datetime.now(timezone.utc)),
+        )
+
+    def open_and_exit(args: list[str], expected: str | None = None) -> None:
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        process = subprocess.Popen(
+            [*cli, *args], cwd=workspace, env=env, stdin=slave, stdout=slave,
+            stderr=slave, close_fds=True,
+        )
+        os.close(slave)
+        screen = pyte.Screen(columns=80, lines=24)
+        stream = pyte.Stream(screen)
+        decoder = codecs.getincrementaldecoder("utf-8")()
+
+        def pump() -> None:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 65_536)
+                except OSError:
+                    return
+                if chunk:
+                    stream.feed(decoder.decode(chunk))
+
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and process.poll() is None:
+                pump()
+                visible = "\n".join(screen.display)
+                if "›" in visible and (expected is None or expected in visible):
+                    break
+            else:
+                pytest.fail(f"Expected continuation {expected!r}: {screen.display!r}")
+            os.write(master, b"/exit\r")
+            deadline = time.monotonic() + 10
+            while process.poll() is None and time.monotonic() < deadline:
+                pump()
+            assert process.wait(timeout=2) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            os.close(master)
+
+    open_and_exit([])
+    summaries = store.list_sessions(project_path=str(workspace))
+    assert len(summaries) == 2
+    idle = next(item for item in summaries if item.session_id != original.session_id)
+    assert idle.message_count == 0
+    assert summaries[0].session_id == idle.session_id
+    open_and_exit(["--continue"], expected="Retained answer")
+    assert len(store.list_sessions(project_path=str(workspace))) == 2
+    assert len(store.load_session(original.session_id).messages) == 2
+    assert not store.load_session(idle.session_id).messages
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 @pytest.mark.parametrize("use_picker", [False, True])
 def test_resume_and_clear_replace_the_active_conversation_view(
     tmp_path: Path, use_picker: bool

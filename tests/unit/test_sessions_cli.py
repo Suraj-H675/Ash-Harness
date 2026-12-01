@@ -553,6 +553,56 @@ def test_sessions_cli_rejects_tree_only_session_option(tmp_path: Path, capsys) -
     assert "requires 'sessions tree' or 'sessions recovery'" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("work", ["message", "named", "goal", "turn_intent", "permission", "fork"])
+def test_continue_prefers_retained_work_over_newer_empty_session(
+    tmp_path: Path, work: str
+) -> None:
+    store = SessionStore(tmp_path / "sessions.db")
+    project = str(tmp_path / "project")
+    retained = store.create_session(project)
+    if work == "message":
+        store.save_message(
+            retained.session_id,
+            Message(role="user", content="Retained work", timestamp=datetime.now(timezone.utc)),
+        )
+    elif work == "named":
+        store.rename_session(retained.session_id, "Named empty session")
+    elif work == "goal":
+        store.create_goal(retained.session_id, "Finish task", max_continuations=3)
+    elif work == "turn_intent":
+        store.start_turn(retained.session_id, "interrupted-turn", "Work")
+    elif work == "permission":
+        store.update_session_permission_mode(retained.session_id, "plan")
+    elif work == "fork":
+        retained = store.fork_session(
+            retained.session_id, expected_project_path=project, message_count=0
+        )
+    empty = store.create_session(project)
+    foreign = store.create_session(str(tmp_path / "foreign"))
+    store.rename_session(foreign.session_id, "Foreign work")
+
+    selected = asyncio.run(select_startup_session(
+        store, project_path=project, continue_session=True
+    ))
+    assert selected.session_id == retained.session_id
+    assert store.latest_session(project).session_id == empty.session_id
+    assert store.resolve_session(empty.session_id, project).session_id == empty.session_id
+    assert {s.session_id for s in store.list_sessions(project_path=project)} >= {
+        empty.session_id, retained.session_id
+    }
+
+
+def test_continue_empty_only_project_preserves_existing_selection_behavior(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions.db")
+    project = str(tmp_path)
+    store.create_session(project)
+    latest = store.create_session(project)
+    selected = asyncio.run(select_startup_session(
+        store, project_path=project, continue_session=True
+    ))
+    assert selected.session_id == latest.session_id
+
+
 def test_startup_continue_selects_latest_project_session(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "sessions.db")
     first = store.create_session(str(tmp_path))
