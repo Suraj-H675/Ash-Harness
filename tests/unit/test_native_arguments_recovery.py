@@ -339,3 +339,93 @@ async def test_credential_pool_inside_failover_does_not_multiply_bad_requests(
         await loop._stream_one_completion([])
     assert responses.calls == 2
     assert not any(e["type"].startswith("tool.") for e in ui.events)
+
+
+@pytest.mark.asyncio
+async def test_schema_invalid_edit_reaches_next_responses_request_without_argument_echo(
+    tmp_path,
+) -> None:
+    import json
+    from ash.tools.filesystem import ReplaceFileContentTool
+
+    original = "PRIVATE_SOURCE_CANARY = 1\n"
+    source = tmp_path / "example.py"
+    source.write_text(original)
+
+    def edit_call(call_id, arguments):
+        return event(
+            "response.output_item.done",
+            item=SimpleNamespace(
+                type="function_call",
+                name="replace_file_content",
+                call_id=call_id,
+                arguments=json.dumps(arguments),
+            ),
+        )
+
+    class CaptureResponses(Responses):
+        def __init__(self, scripts):
+            super().__init__(scripts)
+            self.requests = []
+
+        async def create(self, **kwargs):
+            self.requests.append(kwargs)
+            return await super().create(**kwargs)
+
+    args = {"file_path": "example.py", "target_content": original}
+    responses = CaptureResponses([
+        [edit_call("incomplete", args), completed()],
+        [edit_call("corrected", {**args, "replacement_content": "VALUE = 2\n"}),
+         completed()],
+        [event("response.output_text.delta", delta="finished"), completed()],
+    ])
+    provider = OpenAIChatGPTProvider(
+        "gpt-test",
+        auth_session=Credentials(),  # type: ignore[arg-type]
+        client_factory=lambda _access: SimpleNamespace(responses=responses),
+    )
+    provider._ash_declared_capabilities = ProviderCapabilities(native_tools=True)
+    guard = SafetyGuard(project_root=tmp_path)
+    tool = ReplaceFileContentTool(guard)
+    store = SessionStore(tmp_path / "schema-feedback.db")
+    ui = EventUI()
+    approvals = []
+
+    async def approve(name, arguments):
+        approvals.append(name)
+        return True
+
+    loop = AshLoop(
+        store, provider, guard, ui, tmp_path,
+        tools={tool.name: tool},
+        on_tool_approval=approve,
+        safety_tier="auto_approve",
+        config=AshConfig(
+            model="openai/gpt-test",
+            workspace_root=tmp_path,
+            db_directory=tmp_path / "db",
+            memory_backend="off",
+        ),
+    )
+    try:
+        session = await loop.start_session()
+        assert await loop.run_turn("Replace the existing assignment") == "finished"
+        assert responses.calls == 3
+        output = next(
+            item for item in responses.requests[1]["input"]
+            if item.get("type") == "function_call_output"
+            and item.get("call_id") == "incomplete"
+        )["output"]
+        assert "replacement_content: required field missing" in output
+        assert "Tool not dispatched" in output
+        assert "PRIVATE_SOURCE_CANARY" not in output
+        assert approvals == [tool.name]
+        assert source.read_text() == "VALUE = 2\n"
+        records = store.load_session(session.session_id).tool_calls
+        assert len(records) == 2
+        assert not records[0].approved and not records[0].dispatched
+        assert not records[0].executed and records[1].success
+        assert not any(e["type"] == "provider.retrying" for e in ui.events)
+        assert store.verify_audit_log(session.session_id) == []
+    finally:
+        await loop.aclose()

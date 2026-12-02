@@ -11551,6 +11551,113 @@ async def test_invalid_known_tool_arguments_are_rejected_before_approval(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_missing_edit_argument_feedback_is_actionable_and_does_not_echo_source(tmp_path):
+    from ash.tools.filesystem import ReplaceFileContentTool
+
+    original = "PRIVATE_SOURCE_CANARY = 1\n"
+    source = tmp_path / "example.py"
+    source.write_text(original)
+    guard = SafetyGuard(tmp_path)
+    store = SessionStore(tmp_path / "edit-validation-feedback.db")
+    ui = EventUI()
+    approvals = []
+
+    async def approve(name, arguments):
+        approvals.append(name)
+        return True
+
+    tool = ReplaceFileContentTool(guard)
+    loop = AshLoop(
+        store, MockProvider(), guard, ui, tmp_path,
+        tools={tool.name: tool}, on_tool_approval=approve,
+        safety_tier="auto_approve",
+    )
+    try:
+        session = await loop.start_session()
+        args = {"file_path": "example.py", "target_content": original}
+        result = (await loop._execute_tool_calls(
+            [{"call_id": "missing-replacement", "name": tool.name, "arguments": args}],
+            session, persist_tool_messages=True,
+        ))[0]
+        error = result["error"]
+        assert "replacement_content: required field missing" in error
+        assert "not dispatched" in error
+        assert "PRIVATE_SOURCE_CANARY" not in error
+        assert "input_value" not in error
+        assert len(error) < 500
+        assert not approvals and source.read_text() == original
+        saved = store.load_session(session.session_id)
+        record = saved.tool_calls[-1]
+        assert not record.approved and not record.dispatched and not record.executed
+        assert record.error == error
+        result_message = next(message for message in saved.messages if message.role == "tool")
+        assert error in result_message.content
+        assert "PRIVATE_SOURCE_CANARY" not in result_message.content
+        assert ui.events[-1]["type"] == "tool.error"
+        assert ui.events[-1]["error"] == error
+        assert store.verify_audit_log(session.session_id) == []
+        assert store.list_audit_logs(session.session_id)[-1].result == "FAILURE"
+
+        repaired = (await loop._execute_tool_calls(
+            [{"call_id": "complete-edit", "name": tool.name,
+              "arguments": {**args, "replacement_content": "VALUE = 2\n"}}],
+            session, persist_tool_messages=True,
+        ))[0]
+        assert repaired["success"] is True
+        assert approvals == [tool.name]
+        assert source.read_text() == "VALUE = 2\n"
+        assert store.verify_audit_log(session.session_id) == []
+    finally:
+        await loop.aclose()
+
+
+def test_file_edit_validation_diagnostics_bound_nested_fields_and_preserve_custom_errors(
+    tmp_path,
+):
+    from pydantic import BaseModel, ValidationError, field_validator
+    from ash.tools.filesystem import ReplaceFileEditsTool
+
+    class Schema(BaseModel):
+        label: str
+
+        @field_validator("label")
+        @classmethod
+        def reject_label(cls, value: str) -> str:
+            raise ValueError("custom label constraint")
+
+    class SchemaTool(BaseTool):
+        name = "schema_test"
+        args_schema = Schema
+
+        async def run(self, **kwargs):
+            raise AssertionError("must not dispatch")
+
+    tool = SchemaTool(SafetyGuard(tmp_path))
+    with pytest.raises(ValidationError) as failure:
+        tool.validate_args(label="PRIVATE_LABEL")
+    assert loop_module._file_edit_argument_validation_error(failure.value, tool) is None
+    assert "custom label constraint" in str(failure.value)
+
+    edits = ReplaceFileEditsTool(SafetyGuard(tmp_path))
+    with pytest.raises(ValidationError) as failure:
+        edits.validate_args(
+            file_path="example.py",
+            edits=[
+                {"start_line": 1, "end_line": 1, "target_content": f"PRIVATE_OLD_{i}"}
+                for i in range(12)
+            ],
+        )
+    message = loop_module._file_edit_argument_validation_error(failure.value, edits)
+    assert message is not None
+    assert "edits[0].replacement_content: required field missing" in message
+    assert "edits[7].replacement_content: required field missing" in message
+    assert "edits[8]" not in message
+    assert "4 more validation issues" in message
+    assert "PRIVATE_" not in message
+    assert len(message) < 1200
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["unknown", "invalid_args"])
 @pytest.mark.parametrize("persist_messages", [False, True])
 async def test_pre_dispatch_tool_refusal_keeps_audit_event_and_terminal_order(
@@ -12070,6 +12177,8 @@ async def test_circuit_breaker_turn_can_resume_from_persisted_failure(tmp_path) 
         session = await loop.start_session()
         response = await loop.run_turn("Read the missing test file")
         assert "Circuit breaker tripped" in response
+        assert "read_file failed 1 consecutive time" in response
+        assert "Inspect the recorded tool failures before continuing" in response
         saved = store.load_session(session.session_id)
         assert len(saved.tool_calls) == 1
         assert saved.tool_calls[0].error == "Unknown tool: read_file"

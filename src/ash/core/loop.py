@@ -46,7 +46,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape as xml_escape, quoteattr
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ash.context.assembly import ContextAssemblyRequest, assemble_context
 from ash.context.history import (
@@ -942,6 +942,89 @@ def _validate_direct_tool_call(
 def _bounded_durable_tool_error(value: Any, *, fallback: str) -> str:
     text = redact_text(str(value).strip() or fallback)
     return _truncate_utf8_bytes(text, MAX_DURABLE_TOOL_ERROR_BYTES)
+
+
+def _file_edit_argument_validation_error(
+    exc: ValidationError, tool: BaseTool
+) -> str | None:
+    """Summarize exact built-in file-edit schemas without rejected values."""
+
+    from ash.tools.filesystem import (
+        ReplacementEdit,
+        ReplaceFileContentArgs,
+        ReplaceFileContentTool,
+        ReplaceFileEditsArgs,
+        ReplaceFileEditsTool,
+        WholeEditArgs,
+        WholeEditTool,
+        WriteFileArgs,
+        WriteFileTool,
+    )
+
+    # Other tools may have important custom validator explanations. Do not
+    # change their error contract or treat a replacement tool as a built-in.
+    schemas: dict[type[BaseTool], type[BaseModel]] = {
+        ReplaceFileContentTool: ReplaceFileContentArgs,
+        ReplaceFileEditsTool: ReplaceFileEditsArgs,
+        WholeEditTool: WholeEditArgs,
+        WriteFileTool: WriteFileArgs,
+    }
+    schema = schemas.get(type(tool))
+    if schema is None:
+        return None
+    fields = schema.model_fields
+    is_multi_edit = schema is ReplaceFileEditsArgs
+    if tool.args_schema is not schema:
+        return None
+    issues = exc.errors(include_input=False, include_context=False, include_url=False)
+    descriptions = {
+        "missing": "required field missing",
+        "string_type": "expected a string",
+        "int_type": "expected an integer",
+        "int_parsing": "expected an integer",
+        "bool_type": "expected a boolean",
+        "bool_parsing": "expected a boolean",
+        "list_type": "expected a list",
+        "model_type": "expected an edit object",
+        "string_too_long": "string exceeds schema length limit",
+        "greater_than_equal": "value below schema minimum",
+        "too_short": "collection below schema minimum size",
+        "too_long": "collection exceeds schema size limit",
+    }
+    details = []
+    for issue in issues[:8]:
+        path = issue["loc"]
+        first = path[0] if path else None
+        field = (
+            first
+            if isinstance(first, str) and first in fields
+            else "argument"
+        )
+        # Only the known nested edit schema is eligible for a detailed
+        # location. Never interpolate arbitrary input keys or values.
+        if (
+            is_multi_edit
+            and field == "edits"
+            and len(path) > 1
+            and isinstance(index := path[1], int)
+            and 0 <= index < 50
+        ):
+            field += f"[{index}]"
+            if (
+                len(path) > 2
+                and isinstance(member := path[2], str)
+                and member in ReplacementEdit.model_fields
+            ):
+                field += f".{member}"
+        description = descriptions.get(issue["type"], "invalid value; check schema")
+        details.append(f"{field}: {description}")
+    if len(issues) > 8:
+        details.append(f"{len(issues) - 8} more validation issues")
+    return (
+        "Invalid tool arguments: "
+        + ("; ".join(details) if details else "check the tool schema")
+        + ". Tool not dispatched. Correct the arguments using the tool schema."
+    )
 
 
 def _json_digest_and_size(value: Any) -> tuple[str, int]:
@@ -5096,12 +5179,26 @@ class AshLoop:
                     navigation_output_budgets=navigation_output_budgets,
                     command_result_preview_context=command_result_preview_context,
                 )
-            except CircuitBreakerError:
+            except CircuitBreakerError as exc:
                 _log.warning("circuit breaker tripped — halting turn")
                 self._last_turn_stop_reason = "circuit_breaker"
+                failed_tool = (
+                    exc.tool_name
+                    if isinstance(exc.tool_name, str)
+                    and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", exc.tool_name)
+                    else "tool"
+                )
+                count = exc.failure_count
+                detail = (
+                    f"{failed_tool} failed {count} consecutive "
+                    f"{'time' if count == 1 else 'times'}"
+                    if type(count) is int and 0 < count <= 1_000_000
+                    else "consecutive tool failures"
+                )
                 final_text = (
                     f"{assistant_text}\n\n"
-                    "[Circuit breaker tripped — see prior tool errors. Halting turn.]"
+                    f"[Circuit breaker tripped: {detail}. Halting turn. "
+                    "Inspect the recorded tool failures before continuing.]"
                 ).strip()
                 break
             self._last_turn_non_goal_tool_calls += sum(
@@ -8325,9 +8422,14 @@ class AshLoop:
                 if tool.args_schema is not None:
                     tool.validate_args(**deepcopy(arguments))
             except (TypeError, ValueError) as exc:
+                error = (
+                    _file_edit_argument_validation_error(exc, tool)
+                    if isinstance(exc, ValidationError)
+                    else None
+                )
                 await reject_invalid_call(
                     error=_bounded_durable_tool_error(
-                        f"Invalid tool arguments: {exc}",
+                        error or f"Invalid tool arguments: {exc}",
                         fallback="Invalid tool arguments",
                     ),
                     safe_rejection_kind="invalid_arguments",
