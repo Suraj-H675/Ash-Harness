@@ -65,7 +65,11 @@ from ash.core.goals import (
 from ash.core.recovery import CircuitBreaker, CircuitBreakerError
 from ash.core.events import EventContext, envelope_event
 from ash.core.session import (
+    INTERACTIVE_CONTEXT_TASK_LINK,
+    INTERACTIVE_CONTEXT_TASK_MARKER,
+    INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
     INCOMPLETE_TURN_STOP_REASONS,
+    MAX_CONTEXT_RESTART_TASK_BYTES,
     AuditAction,
     AuditResult,
     CoworkerWorkerSessionBinding,
@@ -4151,6 +4155,7 @@ class AshLoop:
         user_input: str,
         *,
         user_metadata: dict[str, Any] | None = None,
+        direct_interactive_input: bool = False,
     ) -> str:
         """Run one turn while preventing unsafe concurrent session mutation."""
 
@@ -4244,6 +4249,7 @@ class AshLoop:
             response = await self._run_turn(
                 user_input,
                 user_metadata=user_metadata,
+                direct_interactive_input=direct_interactive_input,
                 emit_terminal_event=not goal_chain,
             )
             if goal_chain:
@@ -4448,6 +4454,7 @@ class AshLoop:
         user_input: str,
         *,
         user_metadata: dict[str, Any] | None = None,
+        direct_interactive_input: bool = False,
         emit_terminal_event: bool = True,
     ) -> str:
         """Run a single user turn to completion and return the final text."""
@@ -4455,6 +4462,7 @@ class AshLoop:
         if self.current_session is None:
             raise RuntimeError("turn started without an active session")
         session = self.current_session
+        original_user_input = user_input
         turn_token_budget = int(getattr(self._config, "max_turn_total_tokens", 0))
         if self._continuation_accounting is not None:
             turn_token_budget = self._continuation_accounting.limit_for_turn(
@@ -4624,8 +4632,24 @@ class AshLoop:
         )
         self._active_turn_user_message = user_message
         persisted_metadata = dict(user_message.metadata)
+        # Only the verified interactive submission path and the atomic fork
+        # may establish durable task/restart provenance, not caller metadata.
+        persisted_metadata.pop(INTERACTIVE_CONTEXT_TASK_MARKER, None)
+        persisted_metadata.pop(INTERACTIVE_CONTEXT_TASK_LINK, None)
         persisted_metadata.pop("image_blocks", None)
         persisted_metadata.pop("content_blocks", None)
+        if (
+            direct_interactive_input
+            and not user_metadata
+            and user_input == original_user_input
+            and user_input.strip()
+            and len(user_input.encode("utf-8")) <= MAX_CONTEXT_RESTART_TASK_BYTES
+            and "[REDACTED]" not in user_input
+            and redact_text(user_input) == user_input
+        ):
+            persisted_metadata[INTERACTIVE_CONTEXT_TASK_MARKER] = {
+                "version": INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+            }
         self.session_store.save_message(
             session.session_id,
             user_message.model_copy(

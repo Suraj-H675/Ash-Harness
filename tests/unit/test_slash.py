@@ -55,6 +55,9 @@ def test_restart_context_empty_handoff_and_other_command_syntax() -> None:
     command, arguments = parse_slash_command("/restart-context  ")
     assert command.name == "restart-context"
     assert arguments == []
+    command, arguments = parse_slash_command("/restart-context")
+    assert command.name == "restart-context"
+    assert arguments == []
     with pytest.raises(ValueError, match="Invalid command syntax"):
         parse_slash_command("/rename unmatched '")
 
@@ -74,7 +77,7 @@ def test_help_lists_core_session_commands() -> None:
     assert "/sessions [search QUERY|prune DAYS]" in rendered
     assert "/rewind [message-count [--files]]" in rendered
     assert "/resume [session]" in rendered
-    assert "/restart-context <handoff-for-next-turn>" in rendered
+    assert "/restart-context [<handoff-for-next-turn>]" in rendered
     assert "/compact-native" in rendered
     assert "/status" in rendered
     assert "/usage" in rendered

@@ -36,6 +36,8 @@ from ash.config import AshConfig
 from ash.context.history import ContextBudgetExceededError, RequestTokenBudget
 from ash.context.turn import TurnContext
 from ash.core.session import (
+    INTERACTIVE_CONTEXT_TASK_MARKER,
+    INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
     Message,
     SessionForkConflictError,
     SessionStore,
@@ -5364,7 +5366,10 @@ async def test_oversized_current_request_fails_before_provider_dispatch(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_opaque_context_rejection_reports_preserved_replay_state(tmp_path) -> None:
+@pytest.mark.parametrize("direct_input", [True, False])
+async def test_opaque_context_rejection_reports_preserved_replay_state(
+    tmp_path, direct_input
+) -> None:
     class NeverCalledProvider(ProviderABC):
         model_name = "context-budget-opaque"
 
@@ -5412,7 +5417,15 @@ async def test_opaque_context_rejection_reports_preserved_replay_state(tmp_path)
     session.messages.append(opaque_message)
 
     with pytest.raises(ContextBudgetExceededError):
-        await loop.run_turn("protected current request " + "word " * 500)
+        await loop.run_turn(
+            "protected current request " + "word " * 500,
+            direct_interactive_input=direct_input,
+            user_metadata=None if direct_input else {
+                INTERACTIVE_CONTEXT_TASK_MARKER: {
+                    "version": INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+                },
+            },
+        )
 
     rejection = next(
         event for event in ui.events if event["type"] == "context.request.rejected"
@@ -5428,6 +5441,19 @@ async def test_opaque_context_rejection_reports_preserved_replay_state(tmp_path)
         rejection["required_input_tokens"] + rejection["native_tool_schema_tokens"]
     )
     assert rejection["message_estimate_tokens"] == rejection["required_input_tokens"]
+    failed_user = next(
+        message for message in store.load_session(session.session_id).messages
+        if message.role == "user"
+    )
+    if direct_input:
+        assert failed_user.metadata[INTERACTIVE_CONTEXT_TASK_MARKER] == {
+            "version": INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+        }
+    else:
+        assert INTERACTIVE_CONTEXT_TASK_MARKER not in failed_user.metadata
+        assert store.interactive_context_restart_task(
+            session.session_id, expected_project_path=tmp_path
+        ) is None
     persisted = next(
         row.event for row in store.list_runtime_events(session.session_id)
         if row.event["type"] == "context.request.rejected"

@@ -65,6 +65,7 @@ class InteractiveTurnController:
         user_input: str,
         *,
         user_metadata: dict[str, Any] | None = None,
+        direct_interactive_input: bool = False,
     ) -> str | None:
         """Return the final response, or ``None`` when the user cancels."""
 
@@ -98,9 +99,10 @@ class InteractiveTurnController:
                 interrupt_wait = asyncio.create_task(interrupt_event.wait())
             except (OSError, RuntimeError, ValueError):
                 pass
-        turn = asyncio.create_task(
-            self.loop.run_turn(user_input, user_metadata=user_metadata)
-        )
+        run_turn_options: dict[str, Any] = {"user_metadata": user_metadata}
+        if direct_interactive_input:
+            run_turn_options["direct_interactive_input"] = True
+        turn = asyncio.create_task(self.loop.run_turn(user_input, **run_turn_options))
         try:
             while not turn.done():
                 if self._pending_approval_inputs:

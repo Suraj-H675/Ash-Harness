@@ -71,8 +71,11 @@ COMMANDS: tuple[SlashCommand, ...] = (
     ),
     SlashCommand(
         "restart-context",
-        "Start a fresh reasoning window from an explicit handoff; never replay tools",
-        "/restart-context <handoff-for-next-turn>",
+        (
+            "Review and carry forward an eligible interrupted objective, "
+            "or enter a literal handoff"
+        ),
+        "/restart-context [<handoff-for-next-turn>]",
     ),
     SlashCommand("tree", "Show the current session branch tree", "/tree"),
     SlashCommand(

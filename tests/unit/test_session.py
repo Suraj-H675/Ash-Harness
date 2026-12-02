@@ -2300,6 +2300,319 @@ def test_context_restart_accepts_only_reconciled_interrupted_turn(
     assert store.interrupted_recovery_reports(source.session_id)[0]["status"] == "interrupted"
 
 
+def _save_context_stop_for_interactive_task(
+    store: SessionStore,
+    session_id: str,
+    turn_id: str,
+    objective: str,
+    *,
+    metadata: dict[str, object] | None = None,
+    reason: str = "opaque_context",
+) -> None:
+    from ash.core.session import (
+        INTERACTIVE_CONTEXT_TASK_MARKER,
+        INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+    )
+
+    store.start_turn(session_id, turn_id, objective)
+    store.save_message(
+        session_id,
+        Message(
+            role="user",
+            content=objective,
+            timestamp=datetime.now(timezone.utc),
+            metadata=(
+                metadata
+                if metadata is not None
+                else {
+                    INTERACTIVE_CONTEXT_TASK_MARKER: {
+                        "version": INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+                    }
+                }
+            ),
+        ),
+        turn_id=turn_id,
+    )
+    store.interrupt_turn(turn_id)
+    store.save_runtime_events([{
+        "type": "turn.error",
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "stop_reason": reason,
+    }])
+
+
+def test_interactive_context_restart_carries_exact_task_with_atomic_provenance(
+    tmp_path: Path,
+) -> None:
+    from ash.core.checkpoints import recover_interrupted_turns
+    from ash.safety.guard import SafetyGuard
+
+    store = SessionStore(tmp_path / "interactive-context-task.db")
+    source = store.create_session(
+        str(tmp_path), model="openai/gpt-6-luna", permission_mode="plan"
+    )
+    objective = "  Fix the parser and run the focused tests. \n"
+    _save_context_stop_for_interactive_task(
+        store, source.session_id, "turn-context-stop", objective
+    )
+    parent_before = store.load_session(source.session_id)
+    candidate = store.interactive_context_restart_task(
+        source.session_id, expected_project_path=tmp_path
+    )
+
+    assert candidate is not None
+    assert candidate.objective == objective
+    assert candidate.stop_reason == "opaque_context"
+    assert candidate.source_session_id == source.session_id
+    assert candidate.source_turn_id == "turn-context-stop"
+
+    recovery = recover_interrupted_turns(
+        store,
+        SafetyGuard(project_root=tmp_path),
+        source.session_id,
+        include_quiescent_interrupted=True,
+    )
+    assert recovery.interrupted_turns == 1
+    child = store.restart_context_from_task(
+        source.session_id,
+        expected_project_path=tmp_path,
+        selection=candidate,
+    )
+
+    assert child.parent_session_id == source.session_id
+    assert child.model == source.model
+    assert child.permission_mode == "plan"
+    assert child.tool_calls == []
+    assert child.messages[0].content.endswith(objective)
+    assert store.load_session(source.session_id).messages == parent_before.messages
+    assert store.find_interactive_context_restart_children(candidate) == (
+        child.session_id,
+    )
+    with pytest.raises(SessionForkConflictError, match="already exists"):
+        store.restart_context_from_task(
+            source.session_id,
+            expected_project_path=tmp_path,
+            selection=candidate,
+        )
+    assert store.started_turns(child.session_id) == []
+    with store._connect() as conn:
+        metadata = conn.execute(
+            "SELECT metadata_json FROM messages WHERE session_id = ?",
+            (child.session_id,),
+        ).fetchone()["metadata_json"]
+    assert "source_turn_id" in metadata
+    assert "source_message_id" in metadata
+    assert "source_objective_sha256" not in metadata
+    assert objective not in metadata
+
+
+def test_interactive_context_restart_refuses_stale_task_selection_atomically(
+    tmp_path: Path,
+) -> None:
+    from ash.core.checkpoints import recover_interrupted_turns
+    from ash.safety.guard import SafetyGuard
+
+    store = SessionStore(tmp_path / "interactive-context-task-stale.db")
+    source = store.create_session(str(tmp_path), permission_mode="plan")
+    _save_context_stop_for_interactive_task(
+        store, source.session_id, "turn-stale", "Repair the reported failure."
+    )
+    candidate = store.interactive_context_restart_task(
+        source.session_id, expected_project_path=tmp_path
+    )
+    assert candidate is not None
+    recover_interrupted_turns(
+        store,
+        SafetyGuard(project_root=tmp_path),
+        source.session_id,
+        include_quiescent_interrupted=True,
+    )
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE messages SET content = ? WHERE message_id = ?",
+            ("Changed after preview", candidate.source_message_id),
+        )
+
+    with pytest.raises(
+        SessionForkConflictError,
+        match="changed after task review|changed after task",
+    ):
+        store.restart_context_from_task(
+            source.session_id,
+            expected_project_path=tmp_path,
+            selection=candidate,
+        )
+    assert len(store.session_tree(source.session_id)) == 1
+
+
+def test_interactive_context_restart_keeps_unknown_external_outcome_blocked(
+    tmp_path: Path,
+) -> None:
+    from ash.core.session import (
+        INTERACTIVE_CONTEXT_TASK_MARKER,
+        INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+    )
+
+    store = SessionStore(tmp_path / "interactive-context-task-unknown.db")
+    source = store.create_session(str(tmp_path), permission_mode="plan")
+    turn_id = "turn-unknown-external"
+    objective = "Repair the issue and inspect external action state."
+    store.start_turn(source.session_id, turn_id, objective)
+    store.save_message(
+        source.session_id,
+        Message(
+            role="user",
+            content=objective,
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                INTERACTIVE_CONTEXT_TASK_MARKER: {
+                    "version": INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+                }
+            },
+        ),
+        turn_id=turn_id,
+    )
+    store.save_tool_call(
+        source.session_id,
+        ToolCallRecord(
+            call_id="unknown-external-call",
+            tool_name="run_command",
+            arguments={"command_line": "perform external action"},
+            approved=True,
+            dispatched=True,
+            executed=False,
+            result=None,
+            error=None,
+            success=None,
+            timestamp=datetime.now(timezone.utc),
+        ),
+        turn_id=turn_id,
+    )
+    store.interrupt_turn(turn_id)
+    store.save_runtime_events([{
+        "type": "turn.error",
+        "session_id": source.session_id,
+        "turn_id": turn_id,
+        "stop_reason": "opaque_context",
+    }])
+    candidate = store.interactive_context_restart_task(
+        source.session_id, expected_project_path=tmp_path
+    )
+    assert candidate is not None
+
+    with pytest.raises(SessionForkConflictError, match="quiescent"):
+        store.restart_context_from_task(
+            source.session_id,
+            expected_project_path=tmp_path,
+            selection=candidate,
+        )
+    assert len(store.session_tree(source.session_id)) == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "metadata", "reason"),
+    [
+        ("Fix the issue", None, "error"),
+        ("Fix the issue", {}, "opaque_context"),
+        (
+            "Fix the issue",
+            {
+                "interactive_context_restart_task": {"version": 1},
+                "images": [{"path": "diagram.png"}],
+            },
+            "opaque_context",
+        ),
+        ("Fix token=sk-abcdefghijklmnopqrstuvwxyz", None, "opaque_context"),
+        ("[REDACTED]", None, "opaque_context"),
+    ],
+)
+def test_interactive_context_restart_requires_exact_unredacted_direct_task(
+    tmp_path: Path,
+    content: str,
+    metadata: dict[str, object] | None,
+    reason: str,
+) -> None:
+    store = SessionStore(tmp_path / f"interactive-context-task-{reason}.db")
+    source = store.create_session(str(tmp_path))
+    _save_context_stop_for_interactive_task(
+        store,
+        source.session_id,
+        "turn-ineligible",
+        content,
+        metadata=metadata,
+        reason=reason,
+    )
+
+    assert store.interactive_context_restart_task(
+        source.session_id, expected_project_path=tmp_path
+    ) is None
+
+
+def test_interactive_context_restart_rejects_truncated_and_completed_objectives(
+    tmp_path: Path,
+) -> None:
+    from ash.core.session import (
+        INTERACTIVE_CONTEXT_TASK_MARKER,
+        INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+    )
+
+    store = SessionStore(tmp_path / "interactive-context-task-incomplete.db")
+    interrupted = store.create_session(str(tmp_path))
+    oversized = "Fix this safely. " * 600
+    _save_context_stop_for_interactive_task(
+        store, interrupted.session_id, "turn-oversized", oversized
+    )
+    assert store.interactive_context_restart_task(
+        interrupted.session_id, expected_project_path=tmp_path
+    ) is None
+
+    completed = store.create_session(str(tmp_path))
+    store.start_turn(completed.session_id, "turn-completed", "Done already")
+    store.save_message(
+        completed.session_id,
+        Message(
+            role="user",
+            content="Done already",
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                INTERACTIVE_CONTEXT_TASK_MARKER: {
+                    "version": INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+                }
+            },
+        ),
+        turn_id="turn-completed",
+    )
+    store.complete_turn("turn-completed")
+    assert store.interactive_context_restart_task(
+        completed.session_id, expected_project_path=tmp_path
+    ) is None
+
+
+def test_interactive_context_restart_refuses_ambiguous_task_messages(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path / "interactive-context-task-ambiguous.db")
+    source = store.create_session(str(tmp_path))
+    _save_context_stop_for_interactive_task(
+        store, source.session_id, "turn-ambiguous-task", "Repair the parser."
+    )
+    store.save_message(
+        source.session_id,
+        Message(
+            role="user",
+            content="Also update its docs.",
+            timestamp=datetime.now(timezone.utc),
+            metadata={},
+        ),
+        turn_id="turn-ambiguous-task",
+    )
+
+    assert store.interactive_context_restart_task(
+        source.session_id, expected_project_path=tmp_path
+    ) is None
+
+
 def test_automatic_context_restart_accepts_successful_tool_discovery(
     tmp_path: Path,
 ) -> None:

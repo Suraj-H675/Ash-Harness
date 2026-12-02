@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING
 from ash.context.history import ContextBudgetExceededError
 from ash.core.checkpoints import recover_interrupted_turns
 from ash.core.session import (
-    SessionForkConflictError, SessionUsage, validate_context_restart_handoff,
+    MAX_CONTEXT_RESTART_TASK_BYTES,
+    SessionForkConflictError,
+    SessionUsage,
+    validate_context_restart_handoff,
 )
 from ash.exceptions import AshError, ErrorCategory
 
@@ -25,7 +28,7 @@ if TYPE_CHECKING:
 
 
 MAX_CONTEXT_CONTINUATIONS = 2
-MAX_HANDOFF_TASK_BYTES = 8_192
+MAX_HANDOFF_TASK_BYTES = MAX_CONTEXT_RESTART_TASK_BYTES
 _CONTINUATION_INSTRUCTION = (
     "Resume the original coding objective from the context-restart handoff. "
     "This is a fresh reasoning window, not a continuation of the earlier "

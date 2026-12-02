@@ -2170,8 +2170,12 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                 )
                 continue
             if command.name == "restart-context":
-                if loop.current_session is None or not arguments:
-                    print(f"Usage: {command.usage}", file=sys.stderr, flush=True)
+                if loop.current_session is None:
+                    print(
+                        "No active source session is available.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     continue
                 try:
                     # Recovery and handoff must share the parent session
@@ -2183,24 +2187,147 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                         parent_id
                     )
                     try:
-                        await loop._recover_current_session_before_turn()
                         from ash.core.checkpoints import recover_interrupted_turns
+                        from ash.core.session import (
+                            INTERACTIVE_CONTEXT_TASK_STOP_REASONS,
+                            SessionForkConflictError,
+                        )
 
-                        # Ordinary startup intentionally skips idle
-                        # interrupted turns. Explicit restart requires a
-                        # durable recovery receipt even when no tool is
-                        # pending; this is never an automatic continuation.
+                        selection = None
+                        if not arguments:
+                            selection = (
+                                loop.session_store.interactive_context_restart_task(
+                                    parent_id,
+                                    expected_project_path=loop.project_root,
+                                )
+                            )
+                            if selection is None:
+                                latest_stop = (
+                                    loop.session_store.latest_incomplete_turn_reason(
+                                        parent_id
+                                    )
+                                )
+                                if latest_stop is None:
+                                    restart_status = "No incomplete turn is recorded."
+                                elif (
+                                    latest_stop
+                                    not in INTERACTIVE_CONTEXT_TASK_STOP_REASONS
+                                ):
+                                    restart_status = (
+                                        "The latest durable stop is "
+                                        f"{latest_stop!r}, which is not eligible."
+                                    )
+                                elif latest_stop == "provider_replay_binding":
+                                    restart_status = (
+                                        "A provider replay-binding failure is "
+                                        "recorded, but its exact original user "
+                                        "objective is not eligible for reuse."
+                                    )
+                                else:
+                                    restart_status = (
+                                        "A protected context stop is recorded, but "
+                                        "its exact original user objective is not "
+                                        "eligible for reuse."
+                                    )
+                                print(
+                                    f"{restart_status} The original objective may be missing, "
+                                    "transformed, attached, redacted, truncated, "
+                                    "ambiguous, or recorded by an older Ash version. "
+                                    "Use /restart-context <literal handoff> to write "
+                                    "a new handoff explicitly."
+                                )
+                                continue
+                            session_store = loop.session_store
+                            existing_children = (
+                                session_store.find_interactive_context_restart_children(
+                                    selection
+                                )
+                            )
+                            if existing_children:
+                                if len(existing_children) == 1:
+                                    print(
+                                        "A fresh window for this objective was already "
+                                        "created. Resume it explicitly with "
+                                        f"/resume {existing_children[0]}."
+                                    )
+                                else:
+                                    print(
+                                        "Multiple fresh windows for this objective "
+                                        "already exist. Inspect /tree and resume the "
+                                        "intended child explicitly."
+                                    )
+                                continue
+                            print(
+                                "Previous turn stopped before completion "
+                                f"(durable reason: {selection.stop_reason})."
+                            )
+                            print(
+                                "Prior user objective (exact stored text; no prior "
+                                "assistant or tool content is included):"
+                            )
+                            print(
+                                "\n".join(
+                                    "Task | " + terminal_safe_text(line, single_line=True)
+                                    for line in selection.objective.split("\n")
+                                ),
+                                flush=True,
+                            )
+                            print("End of prior user objective.")
+                            print(
+                                "Outstanding verification: inspect the current "
+                                "workspace and /recovery; decide which objective "
+                                "checks remain, then run needed checks through normal "
+                                "approval before reporting completion."
+                            )
+                            try:
+                                confirmation = await prompt_input.read(
+                                    "Type CARRY to reconcile the parent and create "
+                                    "a fresh window; anything else cancels: "
+                                )
+                            except EOFError:
+                                print()
+                                return 0
+                            except (KeyboardInterrupt, PromptInterrupted):
+                                print(
+                                    "\nContext restart cancelled; no child was created."
+                                )
+                                continue
+                            if confirmation.strip().casefold() != "carry":
+                                print(
+                                    "Context restart cancelled; no child was created."
+                                )
+                                continue
+                            if loop.session_store.interactive_context_restart_task(
+                                parent_id, expected_project_path=loop.project_root
+                            ) != selection:
+                                raise SessionForkConflictError(
+                                    "the source task changed after review"
+                                )
+                        # Preview and cancellation are read-only. Only an
+                        # explicitly authorized restart may reconcile prior work.
+                        loop._verify_project_root_identity()
+                        await loop._recover_current_session_before_turn()
                         recover_interrupted_turns(
                             loop.session_store,
                             loop.safety_guard,
                             parent_id,
                             include_quiescent_interrupted=True,
                         )
-                        restart = loop.session_store.restart_context_session(
-                            parent_id,
-                            expected_project_path=loop.project_root,
-                            user_handoff=" ".join(arguments),
-                        )
+                        if selection is not None:
+                            # Recovery may append terminal records for an
+                            # interrupted action. Never silently accept a changed
+                            # transcript; require a new review if it differs.
+                            restart = loop.session_store.restart_context_from_task(
+                                parent_id,
+                                expected_project_path=loop.project_root,
+                                selection=selection,
+                            )
+                        else:
+                            restart = loop.session_store.restart_context_session(
+                                parent_id,
+                                expected_project_path=loop.project_root,
+                                user_handoff=" ".join(arguments),
+                            )
                     finally:
                         lease.close()
                     session = await loop.start_session(restart.session_id)
@@ -2210,10 +2337,11 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     continue
                 loop.ui.load_session_transcript(session)
                 transition_feedback(
-                    "Started a new reasoning window. The original session "
-                    "and its tool/audit history remain unchanged. "
+                    "Started a new reasoning window. The original session is "
+                    "retained for review, including any reconciliation records. "
                     "No previous tool actions or approvals will replay. "
-                    "Review the handoff, then send your next task."
+                    "No model turn has started. Review the workspace and "
+                    "recovery state, then send the next task when ready."
                 )
                 continue
             if command.name == "tree":
@@ -3445,8 +3573,18 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                 )
                 user_input = prepared.prompt
                 user_metadata = prepared.message_metadata()
+                direct_interactive_input = (
+                    parsed_command is None
+                    and not custom_expansion
+                    and prepared.prompt == submitted_input
+                    and user_metadata is None
+                )
+            else:
+                direct_interactive_input = False
             response = await turn_controller.run(
-                user_input, user_metadata=user_metadata
+                user_input,
+                user_metadata=user_metadata,
+                direct_interactive_input=direct_interactive_input,
             )
             if response is None:
                 continue

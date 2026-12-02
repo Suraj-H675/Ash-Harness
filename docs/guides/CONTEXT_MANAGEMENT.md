@@ -467,11 +467,36 @@ use an explicit new-window handoff. Do not treat the streamed text as proof the
 whole coding task finished.
 
 Inspect the workspace and any recovery warnings before opening a new reasoning
-window. In the interactive terminal, use `/restart-context <explicit handoff>`.
-Enter the handoff as literal text: quotes, backslashes, and internal whitespace
-are retained, rather than interpreted as shell argument syntax. There is no
-need to wrap the whole handoff in quotes. The stored handoff still passes the
-normal size, control-character, and secret-redaction checks.
+window. In the interactive terminal, use `/restart-context` to review the
+durable stop reason and an eligible exact, direct user objective from the
+interrupted turn. Ash labels each line of that bounded prior user text and
+marks the end of the objective, separating it from Ash's recovery reminder
+and confirmation. Terminal control characters are displayed visibly; the
+stored objective is not changed. Inspect the workspace and recovery report,
+decide which objective checks
+remain, and run needed checks through normal approval. Reviewing the
+objective does not reconcile or modify the parent. Type `CARRY` to authorize
+existing recovery checks and creation of the fresh window. Reconciliation
+may update the parent's recovery records or restore interrupted edits under
+the existing recovery safeguards. If the reviewed transcript changes, Ash
+requires another review before creating the child. A successful restart
+creates a child session but does not start a model turn; enter the next task
+when ready. The parent retains its historical records, the child inherits
+its permission mode, and old calls or approvals are never imported or replayed.
+
+Ash offers this review only when the latest turn stopped for a protected
+context or provider replay-binding reason and the original task was recorded
+as unchanged, direct interactive text without attachments or redaction. If the
+objective is missing, transformed, attached, redacted, truncated, ambiguous,
+or from an older session without the provenance marker, Ash asks for a literal
+handoff instead of guessing. Non-context failures, completed turns, and turns
+without one exact eligible task do not qualify. Cancellation and EOF create no
+child. The command keeps the prior literal form compatible:
+`/restart-context <explicit handoff>`. Enter that handoff as literal text:
+quotes, backslashes, and internal whitespace are retained, rather than
+interpreted as shell argument syntax. There is no need to wrap the whole
+handoff in quotes. The stored handoff still passes the normal size,
+control-character, and secret-redaction checks.
 From the source workspace, the equivalent one-shot workflow is:
 
 ```bash

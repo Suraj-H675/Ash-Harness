@@ -16,10 +16,11 @@ from ash.providers.replay_state import (
 
 _RESTART_GUIDANCE = (
     "Opaque provider history has no verified credential binding, so its "
-    "credential cannot be verified. This turn cannot complete safely. Use "
-    "/restart-context <handoff-for-next-turn> in the "
-    "interactive terminal or ash sessions restart-context --session SESSION "
-    "--handoff TEXT from a shell, then resume the child session after checking "
+    "credential cannot be verified. This turn cannot complete safely. In the "
+    "interactive terminal, use /restart-context to review and explicitly "
+    "carry forward an eligible exact prior objective, or enter a literal "
+    "handoff. The equivalent one-shot command is ash sessions restart-context "
+    "--session SESSION --handoff TEXT. Resume the child session after checking "
     "the parent's recovery state. Earlier actions and approvals are not copied."
 )
 

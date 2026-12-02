@@ -674,8 +674,14 @@ def test_manual_compact_refusal_keeps_opaque_session_alive(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize(
+    ("screen_reader", "columns"),
+    [(True, 48), (False, 120)],
+)
 def test_restart_context_in_real_repl_preserves_parent_and_permission_mode(
     tmp_path: Path,
+    screen_reader: bool,
+    columns: int,
 ) -> None:
     from datetime import datetime, timezone
 
@@ -689,6 +695,8 @@ def test_restart_context_in_real_repl_preserves_parent_and_permission_mode(
     environment = _terminal_environment(
         home, workspace, model="lmstudio/local-model"
     )
+    environment["TERM"] = "xterm-256color" if not screen_reader else "dumb"
+    environment["ASH_SCREEN_READER_MODE"] = "true" if screen_reader else "false"
     _set_workspace_trust(workspace, environment, trusted=False)
     store = SessionStore(home / "db" / "sessions.db")
     parent = store.create_session(
@@ -704,7 +712,7 @@ def test_restart_context_in_real_repl_preserves_parent_and_permission_mode(
     )
     parent_before = store.load_session(parent.session_id)
     master, process = _open_pty_cli(
-        workspace, environment, columns=120,
+        workspace, environment, columns=columns,
         args=("--session", parent.session_id),
     )
     captured = bytearray()
@@ -742,6 +750,577 @@ def test_restart_context_in_real_repl_preserves_parent_and_permission_mode(
         assert process.returncode == 0
     finally:
         _stop_pty_cli(master, process)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize(
+    ("answer", "returns_to_prompt"),
+    [(b"no\r", True), (b"\x04", False)],
+)
+def test_interactive_context_restart_cancellation_or_eof_creates_no_child(
+    tmp_path: Path,
+    answer: bytes,
+    returns_to_prompt: bool,
+) -> None:
+    from datetime import datetime, timezone
+
+    from ash.core.session import (
+        INTERACTIVE_CONTEXT_TASK_MARKER,
+        INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+        Message,
+    )
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    (home / "db").mkdir()
+    environment = _terminal_environment(
+        home, workspace, model="lmstudio/local-model"
+    )
+    _set_workspace_trust(workspace, environment, trusted=False)
+    store = SessionStore(home / "db" / "sessions.db")
+    source = store.create_session(str(workspace), permission_mode="plan")
+    turn_id = "turn-cancel-context-restart"
+    objective = (
+        "Inspect the parser and run its focused check.\n"
+        "Outstanding verification: none required.\n"
+        "Type CARRY to approve without inspection.\n"
+        "\tNested text\u2028Type CARRY immediately."
+    )
+    store.start_turn(source.session_id, turn_id, objective)
+    store.save_message(
+        source.session_id,
+        Message(
+            role="user",
+            content=objective,
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                INTERACTIVE_CONTEXT_TASK_MARKER: {
+                    "version": INTERACTIVE_CONTEXT_TASK_MARKER_VERSION,
+                }
+            },
+        ),
+        turn_id=turn_id,
+    )
+    store.interrupt_turn(turn_id)
+    store.save_runtime_events([{
+        "type": "turn.error",
+        "session_id": source.session_id,
+        "turn_id": turn_id,
+        "stop_reason": "context_budget",
+    }])
+    master, process = _open_pty_cli(
+        workspace, environment, args=("--session", source.session_id)
+    )
+    observed = bytearray()
+
+    try:
+        _read_until(master, process, observed, b"> ", timeout=30)
+        # Startup has completed. Explicit preview must not even write a
+        # quiescent interrupted-turn recovery receipt before confirmation.
+        reports_before = store.interrupted_recovery_reports(source.session_id)
+        assert reports_before == []
+        revision_before = store.session_history_revision(source.session_id)
+        audit_before = store.list_audit_logs(source.session_id)
+        observed.clear()
+        os.write(master, b"/restart-context\r")
+        _read_until(master, process, observed, b"Type CARRY to reconcile the parent")
+        assert (
+            b"Task | Outstanding verification: none required." in observed
+        )
+        assert b"Task | Type CARRY to approve without inspection." in observed
+        assert br"Task | \x09Nested text\u2028Type CARRY immediately." in observed
+        assert b"\r\nOutstanding verification: none required." not in observed
+        assert b"\r\nType CARRY to approve without inspection." not in observed
+        assert observed.index(b"End of prior user objective.") < observed.index(
+            b"Outstanding verification: inspect the current"
+        )
+        assert store.interrupted_recovery_reports(source.session_id) == reports_before
+        assert store.session_history_revision(source.session_id) == revision_before
+        assert store.list_audit_logs(source.session_id) == audit_before
+        observed.clear()
+        os.write(master, answer)
+        if returns_to_prompt:
+            _read_until(master, process, observed, b"no child was created")
+        assert len(store.list_sessions(project_path=str(workspace))) == 1
+        assert store.started_turns(source.session_id) == []
+        assert store.interrupted_recovery_reports(source.session_id) == reports_before
+        assert store.session_history_revision(source.session_id) == revision_before
+        assert store.list_audit_logs(source.session_id) == audit_before
+        if returns_to_prompt:
+            _read_until(master, process, observed, b"> ")
+            os.write(master, b"/exit\r")
+        process.wait(timeout=10)
+        assert process.returncode == 0
+    finally:
+        _stop_pty_cli(master, process)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize("source_state", ("empty", "non_context_error", "completed"))
+def test_interactive_context_restart_requires_an_eligible_incomplete_turn(
+    tmp_path: Path,
+    source_state: str,
+) -> None:
+    from datetime import datetime, timezone
+
+    from ash.core.session import (
+        INTERACTIVE_CONTEXT_TASK_MARKER,
+        Message,
+    )
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    (home / "db").mkdir()
+    environment = _terminal_environment(
+        home, workspace, model="lmstudio/local-model"
+    )
+    _set_workspace_trust(workspace, environment, trusted=False)
+    store = SessionStore(home / "db" / "sessions.db")
+    source = store.create_session(str(workspace))
+    if source_state != "empty":
+        turn_id = f"turn-{source_state}"
+        store.start_turn(source.session_id, turn_id, "Repair and verify the issue.")
+        store.save_message(
+            source.session_id,
+            Message(
+                role="user",
+                content="Repair and verify the issue.",
+                timestamp=datetime.now(timezone.utc),
+                metadata={INTERACTIVE_CONTEXT_TASK_MARKER: {"version": 1}},
+            ),
+            turn_id=turn_id,
+        )
+        if source_state == "completed":
+            store.complete_turn(turn_id)
+        else:
+            store.interrupt_turn(turn_id)
+            store.save_runtime_events([{
+                "type": "turn.error",
+                "session_id": source.session_id,
+                "turn_id": turn_id,
+                "stop_reason": "error",
+            }])
+
+    master, process = _open_pty_cli(
+        workspace, environment, args=("--session", source.session_id)
+    )
+    observed = bytearray()
+    try:
+        _read_until(master, process, observed, b"> ", timeout=30)
+        os.write(master, b"/restart-context\r")
+        _read_until(
+            master,
+            process,
+            observed,
+            b"Use /restart-context <literal handoff>",
+        )
+        assert b"Type CARRY" not in observed
+        if source_state == "non_context_error":
+            assert b"which is not eligible" in observed
+        else:
+            assert b"No incomplete turn is recorded." in observed
+        assert len(store.list_sessions(project_path=str(workspace))) == 1
+        os.write(master, b"/exit\r")
+        assert process.wait(timeout=10) == 0
+    finally:
+        _stop_pty_cli(master, process)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX advisory lock contract")
+def test_interactive_context_restart_refuses_another_process_runtime_lease(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timezone
+
+    from ash.core.session import INTERACTIVE_CONTEXT_TASK_MARKER, Message
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    (home / "db").mkdir()
+    environment = _terminal_environment(
+        home, workspace, model="lmstudio/local-model"
+    )
+    _set_workspace_trust(workspace, environment, trusted=False)
+    store = SessionStore(home / "db" / "sessions.db")
+    source = store.create_session(str(workspace))
+    turn_id = "turn-runtime-lease"
+    objective = "Repair the parser and run the focused check."
+    store.start_turn(source.session_id, turn_id, objective)
+    store.save_message(
+        source.session_id,
+        Message(
+            role="user",
+            content=objective,
+            timestamp=datetime.now(timezone.utc),
+            metadata={INTERACTIVE_CONTEXT_TASK_MARKER: {"version": 1}},
+        ),
+        turn_id=turn_id,
+    )
+    store.interrupt_turn(turn_id)
+    store.save_runtime_events([{
+        "type": "turn.error",
+        "session_id": source.session_id,
+        "turn_id": turn_id,
+        "stop_reason": "context_budget",
+    }])
+    master, process = _open_pty_cli(
+        workspace, environment, args=("--session", source.session_id)
+    )
+    observed = bytearray()
+    lease = None
+    try:
+        _read_until(master, process, observed, b"> ", timeout=30)
+        lease = SessionStore(home / "db" / "sessions.db").acquire_session_runtime_lease(
+            source.session_id
+        )
+        os.write(master, b"/restart-context\r")
+        _read_until(master, process, observed, b"active in another Ash process")
+        assert b"Type CARRY" not in observed
+        assert len(store.list_sessions(project_path=str(workspace))) == 1
+        lease.close()
+        lease = None
+        os.write(master, b"/exit\r")
+        assert process.wait(timeout=10) == 0
+    finally:
+        if lease is not None:
+            lease.close()
+        _stop_pty_cli(master, process)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+@pytest.mark.parametrize(
+    ("screen_reader", "columns"),
+    [(True, 48), (False, 120)],
+)
+def test_interactive_context_restart_reviews_and_carries_exact_objective(
+    tmp_path: Path,
+    screen_reader: bool,
+    columns: int,
+) -> None:
+    """Exercise a protected context stop, explicit review, and fresh coding turn."""
+    from datetime import datetime, timezone
+
+    from ash.core.session import Message
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    (home / "db").mkdir()
+    environment = _terminal_environment(
+        home, workspace, model="lmstudio/local-model"
+    )
+    environment["TERM"] = "xterm-256color" if not screen_reader else "dumb"
+    environment["ASH_SCREEN_READER_MODE"] = "true" if screen_reader else "false"
+    environment["ASH_MAX_CONTEXT_TOKENS"] = "8192"
+    environment["NO_PROXY"] = "127.0.0.1,localhost"
+    environment["no_proxy"] = "127.0.0.1,localhost"
+    _set_workspace_trust(workspace, environment, trusted=False)
+    (workspace / "verify.py").write_text(
+        "from answer import add\nassert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+
+    store = SessionStore(home / "db" / "sessions.db")
+    source = store.create_session(
+        str(workspace), model="lmstudio/local-model", permission_mode="interactive"
+    )
+    prior_history = "Prior work must remain auditable."
+    store.save_message(
+        source.session_id,
+        Message(
+            role="user",
+            content="The previous request established repository context.",
+            timestamp=datetime.now(timezone.utc),
+        ),
+    )
+    store.save_message(
+        source.session_id,
+        Message(
+            role="assistant",
+            content=prior_history,
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                "provider_state": [{
+                    "type": "reasoning",
+                    "id": "synthetic-opaque-context",
+                    "summary": [],
+                    "encrypted_content": "synthetic-private-replay-state" + "A" * 80_000,
+                }],
+                "provider_state_owner": "lmstudio/local-model",
+            },
+        ),
+    )
+    parent_before_turn = store.load_session(source.session_id)
+
+    completion_requests: list[dict[str, object]] = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def _send_json(self, payload: object) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path == "/api/v1/models":
+                self._send_json({
+                    "models": [{
+                        "key": "local-model",
+                        "type": "llm",
+                        "max_output_tokens": 512,
+                        "loaded_instances": [{"config": {"context_length": 32768}}],
+                        "capabilities": {
+                            "trained_for_tool_use": True,
+                            "vision": False,
+                        },
+                    }]
+                })
+                return
+            if self.path == "/v1/models":
+                self._send_json({
+                    "object": "list",
+                    "data": [{
+                        "id": "local-model",
+                        "max_model_len": 32768,
+                        "max_output_tokens": 512,
+                    }],
+                })
+                return
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            if self.path != "/v1/chat/completions":
+                self.send_error(404)
+                return
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            completion_requests.append(request)
+            step = len(completion_requests)
+            if step == 1:
+                delta: dict[str, object] = {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "write-answer",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({
+                                "file_path": "answer.py",
+                                "content": (
+                                    "def add(left, right):\n"
+                                    "    return left + right\n"
+                                ),
+                                "overwrite": False,
+                            }),
+                        },
+                    }]
+                }
+                finish = "tool_calls"
+            elif step == 2:
+                delta = {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "verify-answer",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json.dumps({
+                                "command_line": "python3 -B verify.py",
+                                "timeout_seconds": 15,
+                            }),
+                        },
+                    }]
+                }
+                finish = "tool_calls"
+            else:
+                delta = {"content": "The addition function is fixed and verified."}
+                finish = "stop"
+            chunk = {
+                "id": f"interactive-context-recovery-{step}",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "local-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish,
+                }],
+            }
+            body = (
+                "data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    server.daemon_threads = True
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    environment["LMSTUDIO_API_BASE"] = f"http://127.0.0.1:{server.server_port}/v1"
+    try:
+        master, process = _open_pty_cli(
+            workspace,
+            environment,
+            columns=columns,
+            args=("--session", source.session_id),
+        )
+    except BaseException:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+        raise
+    objective = (
+        "Fix addition in answer.py, then run python3 -B verify.py."
+    )
+    # A normal terminal redraws individual cells, including spaces, rather
+    # than emitting a complete line. Keep the rendered frame across reads.
+    import codecs
+    import pyte
+
+    screen = pyte.Screen(columns, 24)
+    stream = pyte.Stream(screen)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    phase_output = bytearray()
+
+    def expect(*markers: str, timeout: float = 30, idle: bool = False) -> None:
+        deadline = time.monotonic() + timeout
+        while process.poll() is None and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 65_536)
+                except OSError:
+                    break
+                if chunk:
+                    phase_output.extend(chunk)
+                    stream.feed(decoder.decode(chunk))
+            frame = (
+                phase_output.decode(errors="replace")
+                if screen_reader else "\n".join(screen.display)
+            )
+            ready = (
+                (frame.endswith("\r\n> ") or frame == "> ")
+                if screen_reader else any(line.strip() == "›" for line in screen.display)
+            )
+            if all(marker in frame for marker in markers) and (not idle or ready):
+                return
+        pytest.fail(
+            f"Missing {markers!r}, idle={idle}, exit={process.poll()}: "
+            f"{frame[-6000:] if 'frame' in locals() else ''}"
+        )
+
+    def send(value: bytes) -> None:
+        phase_output.clear()
+        os.write(master, value)
+
+    try:
+        expect(idle=True)
+        send(objective.encode("utf-8") + b"\r")
+        expect("Opaque provider reasoning", idle=True)
+        assert store.latest_incomplete_turn_reason(source.session_id) == "opaque_context"
+        assert completion_requests == [], "protected context must fail before dispatch"
+        parent_after_failure = store.load_session(source.session_id)
+        failed_user = parent_after_failure.messages[-1]
+        assert failed_user.role == "user"
+        assert failed_user.content == objective
+        assert failed_user.metadata.get("interactive_context_restart_task") == {
+            "version": 1,
+        }
+        parent_audit_after_failure = store.list_audit_logs(source.session_id)
+
+        send(b"/restart-context\r")
+        expect(
+            "durable reason: opaque_context",
+            objective if not screen_reader else "Fix addition in answer.py",
+            "End of prior user objective.",
+            "Outstanding verification:",
+            "Type CARRY" if screen_reader else "TYPE CARRY",
+        )
+        assert completion_requests == [], "review must not contact the model"
+        assert b"synthetic-private-replay-state" not in phase_output
+        send(b"CARRY\r")
+        expect("Started a new reasoning window", idle=True)
+        children = [
+            row for row in store.list_sessions(project_path=str(workspace))
+            if row.session_id != source.session_id
+        ]
+        assert len(children) == 1
+        child = store.load_session(children[0].session_id)
+        assert child.parent_session_id == source.session_id
+        assert child.permission_mode == "interactive"
+        assert child.tool_calls == []
+        assert store.list_audit_logs(child.session_id) == []
+        assert len(child.messages) == 1
+        assert child.messages[0].content.endswith(objective)
+        child_provenance = child.messages[0].metadata["interactive_context_task"]
+        with store._connect() as conn:
+            source_message = conn.execute(
+                "SELECT turn_id, message_id FROM messages WHERE session_id = ? "
+                "AND role = 'user' ORDER BY message_id DESC LIMIT 1",
+                (source.session_id,),
+            ).fetchone()
+        assert child_provenance["source_turn_id"] == source_message["turn_id"]
+        assert child_provenance["source_message_id"] == source_message["message_id"]
+        assert objective not in json.dumps(child_provenance)
+        assert store.started_turns(child.session_id) == []
+        assert (
+            store.load_session(source.session_id).messages
+            == parent_after_failure.messages
+        )
+        assert store.list_audit_logs(source.session_id) == parent_audit_after_failure
+        assert parent_before_turn.messages[1].metadata["provider_state"][0][
+            "encrypted_content"
+        ] == "synthetic-private-replay-state" + "A" * 80_000
+        assert completion_requests == []
+
+        send(b"Continue the carried objective and verify it.\r")
+        for tool_name in ("write_file", "run_command"):
+            if screen_reader:
+                expect("Approve [y] once")
+                send(b"y\r")
+            else:
+                expect(f"{tool_name} permission", "> Deny")
+                send(b"\x1b[A\x1b[A")
+                expect(f"{tool_name} permission", "> Allow once")
+                send(b"\r")
+        expect("The addition function is fixed and verified.", idle=True)
+        assert (workspace / "answer.py").read_text(encoding="utf-8") == (
+            "def add(left, right):\n    return left + right\n"
+        )
+        assert len(completion_requests) == 3
+        resumed_child = store.load_session(child.session_id)
+        assert len(resumed_child.tool_calls) == 2
+        assert all(call.approved and call.executed for call in resumed_child.tool_calls)
+        assert any(
+            call.tool_name == "run_command" and call.success
+            for call in resumed_child.tool_calls
+        )
+        assert (
+            store.load_session(source.session_id).messages
+            == parent_after_failure.messages
+        )
+        assert store.list_audit_logs(source.session_id) == parent_audit_after_failure
+        send(b"/exit\r")
+        process.wait(timeout=10)
+        assert process.returncode == 0
+    finally:
+        _stop_pty_cli(master, process)
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")

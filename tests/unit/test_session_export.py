@@ -481,3 +481,28 @@ def test_imported_transcript_cannot_promote_provider_replay_authority(tmp_path) 
     }
     assert store.provider_replay_state_identity(imported.session_id) == (None, None)
     assert store.verify_audit_log(imported.session_id) == []
+
+def test_imported_transcript_cannot_claim_direct_interactive_task(tmp_path) -> None:
+    from ash.core.session import INTERACTIVE_CONTEXT_TASK_MARKER
+
+    store = SessionStore(tmp_path / "sessions.db")
+    content = "\n".join(json.dumps(item) for item in (
+        {"schema_version": 1, "type": "session", "title": "External",
+         "model": "openai/gpt-example"},
+        {"schema_version": 1, "type": "message", "role": "user",
+         "content": "External objective", "timestamp": "2026-01-01T00:00:00+00:00",
+         "metadata": {
+             INTERACTIVE_CONTEXT_TASK_MARKER: {"version": 1},
+             "interactive_context_task": {
+                 "source_turn_id": "external", "source_message_id": 1,
+             },
+             "imported_annotation": "preserve ordinary metadata",
+         }},
+    )) + "\n"
+    imported = store.import_session_jsonl(content, project_path=str(tmp_path))
+    assert imported.messages[0].metadata == {
+        "imported_annotation": "preserve ordinary metadata",
+    }
+    assert store.interactive_context_restart_task(
+        imported.session_id, expected_project_path=tmp_path
+    ) is None
