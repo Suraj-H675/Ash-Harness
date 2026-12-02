@@ -226,7 +226,7 @@ def test_context_diagnostics_join_exact_request_and_keep_rejection_separate() ->
     assert "cumulative turn budget 7,900/9,000" in rendered
     assert "prompt cache subsets: 400 read, 90 written" in rendered
     assert (
-        "configured limits: combined=100,000; response=20,000; input=80,000"
+        "local context limits: combined=100,000; response reserve=20,000; input=80,000"
         in rendered
     )
     assert (
@@ -237,7 +237,7 @@ def test_context_diagnostics_join_exact_request_and_keep_rejection_separate() ->
         "unattributed tool arguments/non-string results: 0/0"
         in rendered
     )
-    assert "Ash requested completion limit for this call: 1,200 tokens" in rendered
+    assert "Local completion allowance for this call: 1,200 tokens" in rendered
     assert "secret/profile/token" not in rendered
 
 
@@ -346,7 +346,7 @@ async def test_context_command_reads_current_session_events_after_session_switch
                 is_done=True,
                 stop_reason="stop",
                 prompt_tokens=11,
-                completion_tokens=1,
+                completion_tokens=7151,
                 cache_read_tokens=2,
                 cache_write_tokens=1,
                 usage_source="provider",
@@ -397,6 +397,7 @@ async def test_context_command_reads_current_session_events_after_session_switch
     store = SessionStore(tmp_path / "db" / "sessions.db")
     config = AshConfig(
         model="custom/context-cli",
+        max_completion_tokens=4000,
         workspace_root=project,
         db_directory=tmp_path / "db",
         memory_backend="off",
@@ -436,10 +437,13 @@ async def test_context_command_reads_current_session_events_after_session_switch
     assert "Last dispatched request attempt: completed; usage=provider" in first_view
     assert "Last persisted turn cumulative usage (provider)" in first_view
     assert "prompt cache subsets: 2 read, 1 written" in first_view
+    assert "Provider-reported completion exceeded the local allowance by 3,151 tokens." in first_view
+    assert "Local completion allowance for this call: 4,000 tokens" in first_view
     assert first_context_id in first_view
     assert "Last recorded request assembly: unavailable" in second_view
     assert "Last dispatched request attempt: unavailable" in second_view
     assert first_context_id not in second_view
+    assert "exceeded the local allowance" not in second_view
 
 
 @pytest.mark.asyncio
@@ -697,3 +701,74 @@ def test_context_provenance_escapes_provider_visible_tool_names() -> None:
     assert "provider_visible_tool_names=good,evil\\x1b[2J\\x0afake" in rendered
     assert "\x1b" not in rendered
     assert "\nfake" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("usage_source", "completion", "allowance", "expected"),
+    [
+        ("provider", 7151, 4000, "Provider-reported completion exceeded the local allowance by 3,151 tokens."),
+        ("provider", 4000, 4000, None),
+        ("provider", 3999, 4000, None),
+        ("estimated", 7151, 4000, "Estimated completion exceeded the local allowance by 3,151 tokens."),
+        ("unavailable", None, 4000, None),
+        ("unavailable", 7151, 4000, None),
+        ("provider", None, 4000, None),
+        ("provider", 7151, None, None),
+    ],
+)
+def test_context_diagnostics_distinguish_local_allowance_from_observed_usage(
+    usage_source, completion, allowance, expected
+):
+    context_id = "11111111-1111-4111-8111-111111111111"
+    operation_id = "22222222-2222-4222-8222-222222222222"
+    records = [
+        StoredRuntimeEvent(
+            sequence=1,
+            event={
+                "session_id": "budget",
+                "type": "context.usage",
+                "context_id": context_id,
+                "assembly_purpose": "request",
+                "current": 20_000,
+                "maximum": 61_536,
+                "combined_limit": 65_536,
+                "response_limit": 4_000,
+                "input_limit": 61_536,
+            },
+        ),
+        StoredRuntimeEvent(
+            sequence=2,
+            event={
+                "session_id": "budget",
+                "type": "model.request.started",
+                "context_id": context_id,
+                "operation_id": operation_id,
+                "requested_completion_limit": allowance,
+            },
+        ),
+        StoredRuntimeEvent(
+            sequence=3,
+            event={
+                "session_id": "budget",
+                "type": "model.request.completed",
+                "context_id": context_id,
+                "operation_id": operation_id,
+                "usage_source": usage_source,
+                "prompt_tokens": 17_327,
+                "completion_tokens": completion,
+            },
+        ),
+    ]
+    diagnostics = summarize_context_diagnostics(records, session_id="budget")
+    rendered = _render_context_diagnostics(diagnostics)
+    assert "local context limits: combined=65,536; response reserve=4,000; input=61,536" in rendered
+    assert "Ash requested completion limit" not in rendered
+    if allowance is not None:
+        assert "Local completion allowance for this call: 4,000 tokens" in rendered
+        assert "not a guaranteed provider-side cap" in rendered
+    else:
+        assert "Local completion allowance for this call:" not in rendered
+    if expected is not None:
+        assert expected in rendered
+    else:
+        assert "exceeded the local allowance" not in rendered

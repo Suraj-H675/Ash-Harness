@@ -537,7 +537,11 @@ class AshConfig(BaseSettings):
     max_completion_tokens: int = Field(
         4000,
         gt=0,
-        description="Maximum tokens generated in response completion.",
+        description=(
+            "Local response reserve and requested completion ceiling when "
+            "supported by the provider. The ChatGPT-plan adapter does not "
+            "send a per-request completion ceiling."
+        ),
     )
     max_turn_total_tokens: int = Field(
         0,

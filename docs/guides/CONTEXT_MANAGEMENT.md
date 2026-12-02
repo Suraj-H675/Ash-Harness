@@ -7,7 +7,13 @@ combined `context_window`, input-only `max_input_tokens`, and response-only
 limit and treats missing metadata as unknown; configured values remain local
 Ash ceilings. The input limit covers chat messages and provider-facing tool
 schemas. `/context` reports the effective input, response reserve, and combined
-allowance for the last request.
+allowance for the last request. The per-call completion allowance is local
+budgeting evidence, not a guaranteed provider-side cap. In particular, the
+ChatGPT-plan adapter does not send a per-request completion ceiling. When
+matched request usage is available, `/context` reports completion usage above
+that local allowance and distinguishes provider-reported usage from estimates.
+An overrun does not itself establish a provider protocol error, a billing cap,
+or the amount of input headroom for the next request.
 
 Each turn allows 10 model request cycles by default. Set `max_turn_iterations`
 in `~/.ash/ash.toml` or `ASH_MAX_TURN_ITERATIONS` to choose a value from 1 to

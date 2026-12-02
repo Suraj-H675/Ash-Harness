@@ -477,8 +477,8 @@ def _render_context_assembly_details(assembly: dict[str, Any]) -> list[str]:
     if all(type(value) is int for value in limit_values):
         combined_limit, response_limit, input_limit = limit_values
         lines.append(
-            f"  configured limits: combined={combined_limit:,}; "
-            f"response={response_limit:,}; input={input_limit:,} tokens"
+            f"  local context limits: combined={combined_limit:,}; "
+            f"response reserve={response_limit:,}; input={input_limit:,} tokens"
         )
     component_fields = (
         "message_estimate_tokens",
@@ -597,9 +597,9 @@ def _render_context_diagnostics(diagnostics: dict[str, Any]) -> str:
         requested_completion_limit = request.get("requested_completion_limit")
         if type(requested_completion_limit) is int:
             lines.append(
-                "  Ash requested completion limit for this call: "
-                f"{requested_completion_limit:,} tokens; enforcement depends on the "
-                "provider; not next-request input headroom"
+                "  Local completion allowance for this call: "
+                f"{requested_completion_limit:,} tokens; not a guaranteed "
+                "provider-side cap or next-request input headroom"
             )
         if usage_source in {"provider", "estimated"}:
             prompt = request.get("prompt_tokens")
@@ -608,6 +608,16 @@ def _render_context_diagnostics(diagnostics: dict[str, Any]) -> str:
                 lines.append(
                     f"  input={prompt:,}; completion={completion:,} tokens"
                 )
+                if (
+                    type(requested_completion_limit) is int
+                    and requested_completion_limit > 0
+                    and completion > requested_completion_limit
+                ):
+                    label = "Provider-reported" if usage_source == "provider" else "Estimated"
+                    lines.append(
+                        f"  {label} completion exceeded the local allowance by "
+                        f"{completion - requested_completion_limit:,} tokens."
+                    )
                 read = request.get("cache_read_tokens")
                 written = request.get("cache_write_tokens")
                 if type(read) is int and type(written) is int:
