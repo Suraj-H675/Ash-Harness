@@ -87,7 +87,11 @@ def _install_frontend(
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def run(self, user_input: str, *, user_metadata=None) -> str:
+        async def run(
+            self, user_input: str, *, user_metadata=None,
+            direct_interactive_input: bool = False,
+        ) -> str:
+            del direct_interactive_input
             if turn_inputs is not None:
                 turn_inputs.append(user_input)
             if turn_metadata is not None:

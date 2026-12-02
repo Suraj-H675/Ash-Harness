@@ -29,6 +29,7 @@ def _install_fake_repl_frontend(
     commands,
     *,
     turn_inputs: list[str] | None = None,
+    direct_inputs: list[bool] | None = None,
 ):
     class FakeTerminalUI:
         transcript = None
@@ -74,10 +75,15 @@ def _install_fake_repl_frontend(
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def run(self, user_input: str, *, user_metadata=None) -> str:
+        async def run(
+            self, user_input: str, *, user_metadata=None,
+            direct_interactive_input: bool = False,
+        ) -> str:
             del user_metadata
             if turn_inputs is not None:
                 turn_inputs.append(user_input)
+            if direct_inputs is not None:
+                direct_inputs.append(direct_interactive_input)
             return "ok"
 
     class FakePrinter:
@@ -106,10 +112,12 @@ async def test_repl_preserves_normal_prompt_indentation(
     submitted = "    preserve this indentation    "
     commands = iter((submitted, "exit"))
     turns: list[str] = []
+    direct_inputs: list[bool] = []
     FakeTerminalUI = _install_fake_repl_frontend(
         monkeypatch,
         commands,
         turn_inputs=turns,
+        direct_inputs=direct_inputs,
     )
     monkeypatch.setattr("ash.safety.trust.is_workspace_trusted", lambda root: False)
 
@@ -162,6 +170,7 @@ async def test_repl_preserves_normal_prompt_indentation(
 
     assert await _repl(loop, config, SimpleNamespace()) == 0
     assert turns == [submitted]
+    assert direct_inputs == [True]
 
 
 @pytest.mark.asyncio
