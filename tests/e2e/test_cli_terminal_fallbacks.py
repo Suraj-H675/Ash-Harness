@@ -5,6 +5,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import sqlite3
 import struct
@@ -1023,9 +1024,16 @@ def test_interactive_context_restart_reviews_and_carries_exact_objective(
     environment["no_proxy"] = "127.0.0.1,localhost"
     _set_workspace_trust(workspace, environment, trusted=False)
     (workspace / "verify.py").write_text(
-        "from answer import add\nassert add(2, 3) == 5\n",
+        "from answer import add\n"
+        "assert add(2, 3) == 5\n"
+        "print('ASH-RECOVERY-VERIFIED')\n",
         encoding="utf-8",
     )
+    # Match the native sandbox test's interpreter selection: macOS system
+    # python3 may be a developer-tools launcher, whereas Linux bubblewrap
+    # exposes system binaries rather than the host's virtual environment.
+    verification_python = sys.executable if sys.platform == "darwin" else "python3"
+    verification_command = f"{shlex.quote(verification_python)} -B verify.py"
 
     store = SessionStore(home / "db" / "sessions.db")
     source = store.create_session(
@@ -1136,7 +1144,7 @@ def test_interactive_context_restart_reviews_and_carries_exact_objective(
                         "function": {
                             "name": "run_command",
                             "arguments": json.dumps({
-                                "command_line": "python3 -B verify.py",
+                                "command_line": verification_command,
                                 "timeout_seconds": 15,
                             }),
                         },
@@ -1184,7 +1192,7 @@ def test_interactive_context_restart_reviews_and_carries_exact_objective(
         worker.join(timeout=2)
         raise
     objective = (
-        "Fix addition in answer.py, then run python3 -B verify.py."
+        "Fix addition in answer.py, then execute verify.py."
     )
     # A normal terminal redraws individual cells, including spaces, rather
     # than emitting a complete line. Keep the rendered frame across reads.
@@ -1304,10 +1312,17 @@ def test_interactive_context_restart_reviews_and_carries_exact_objective(
         resumed_child = store.load_session(child.session_id)
         assert len(resumed_child.tool_calls) == 2
         assert all(call.approved and call.executed for call in resumed_child.tool_calls)
-        assert any(
-            call.tool_name == "run_command" and call.success
-            for call in resumed_child.tool_calls
+        verification = [
+            call for call in resumed_child.tool_calls
+            if call.tool_name == "run_command"
+        ]
+        assert len(verification) == 1, resumed_child.tool_calls
+        check = verification[0]
+        assert check.arguments["command_line"] == verification_command
+        assert check.success is True and check.exit_code == 0, (
+            check.exit_code, check.error, check.result,
         )
+        assert "ASH-RECOVERY-VERIFIED" in (check.result or ""), check
         assert (
             store.load_session(source.session_id).messages
             == parent_after_failure.messages
