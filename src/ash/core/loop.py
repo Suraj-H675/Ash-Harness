@@ -9461,6 +9461,7 @@ class AshLoop:
         prior_read_arguments: dict[str, dict[str, Any]] = {}
         best_reference: str | None = None
         best_reference_cost: tuple[int, int] | None = None
+        covered_current_lines: dict[int, str] = {}
         for message in session.messages[active_turn_index + 1 :]:
             if message.role == "assistant":
                 calls = message.metadata.get("tool_calls")
@@ -9587,6 +9588,31 @@ class AshLoop:
                 )
                 previous_rows = visible_output.split("\n")
                 visible_last = prior_range.last_line
+                if (
+                    not prior_truncated
+                    and prior_range.last_line == requested_end
+                    and prior_range.first_line == prior_args.start_line
+                ):
+                    overlap_start = max(
+                        current_range.first_line,
+                        prior_range.first_line,
+                    )
+                    overlap_end = min(
+                        current_range.last_line,
+                        prior_range.last_line,
+                    )
+                    for source_line in range(overlap_start, overlap_end + 1):
+                        current_row = current_rows[
+                            source_line - current_range.first_line + 1
+                        ]
+                        previous_row = previous_rows[
+                            source_line - prior_range.first_line + 1
+                        ]
+                        if current_row != previous_row:
+                            continue
+                        previous_anchor = covered_current_lines.get(source_line)
+                        if previous_anchor is None or len(call_id) < len(previous_anchor):
+                            covered_current_lines[source_line] = call_id
                 if cursor is None:
                     if visible_last != requested_end:
                         continue
@@ -9641,6 +9667,58 @@ class AshLoop:
             if best_reference_cost is None or reference_cost < best_reference_cost:
                 best_reference = reference
                 best_reference_cost = reference_cost
+
+        if current_range is not None and current_rows and covered_current_lines:
+            covered_lines = range(
+                current_range.first_line,
+                current_range.last_line + 1,
+            )
+            if all(line in covered_current_lines for line in covered_lines):
+                anchors: list[tuple[int, int, str]] = []
+                span_start = current_range.first_line
+                span_anchor = covered_current_lines[span_start]
+                span_end = span_start
+                for source_line in range(span_start + 1, current_range.last_line + 1):
+                    call_id = covered_current_lines[source_line]
+                    if call_id == span_anchor:
+                        span_end = source_line
+                        continue
+                    anchors.append((span_start, span_end, span_anchor))
+                    span_start = source_line
+                    span_end = source_line
+                    span_anchor = call_id
+                anchors.append((span_start, span_end, span_anchor))
+                if len({call_id for _, _, call_id in anchors}) > 1:
+                    anchor_lines = "\n".join(
+                        f"- lines {start}-{end} from prior read_file call "
+                        f"{json.dumps(call_id)}"
+                        for start, end, call_id in anchors
+                    )
+                    reference = (
+                        current_rows[0]
+                        + "\nAt the time of this fresh scoped read, these lines "
+                        "exactly matched the previously visible complete lines "
+                        "from earlier read_file results. Together, the listed "
+                        "prior outputs cover every line in this fresh range:\n"
+                        + anchor_lines
+                        + freshness_note
+                    )
+                    if (
+                        len(reference.encode("utf-8"))
+                        < len(result.output.encode("utf-8"))
+                        and count_output_tokens(reference)
+                        < count_output_tokens(result.output)
+                    ):
+                        reference_cost = (
+                            len(reference.encode("utf-8")),
+                            count_output_tokens(reference),
+                        )
+                        if (
+                            best_reference_cost is None
+                            or reference_cost < best_reference_cost
+                        ):
+                            best_reference = reference
+                            best_reference_cost = reference_cost
         return best_reference
 
     def _remember_repo_file(self, path: Path) -> None:

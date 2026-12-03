@@ -8528,6 +8528,171 @@ async def test_covered_source_range_reuse_requires_current_bytes_and_complete_ev
 
 
 @pytest.mark.asyncio
+async def test_spanning_read_references_union_of_exact_current_turn_ranges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xml.etree import ElementTree
+
+    from ash.providers.openai_responses import prepare_openai_responses_input
+    from ash.tools import filesystem as filesystem_module
+
+    lines = [
+        f"def unit_{index:03d}(): return {index}  # "
+        + "synthetic_source_evidence_" * 6
+        for index in range(1, 201)
+    ]
+    original = "\n".join(lines) + "\n"
+    source = tmp_path / "source.py"
+    source.write_text(original, encoding="utf-8")
+    guard = SafetyGuard(tmp_path)
+    reader = ReadFileTool(guard)
+    store = SessionStore(tmp_path / "multi-range-read.db")
+    loop = AshLoop(
+        store,
+        MockProvider(),
+        guard,
+        EventUI(),
+        tmp_path,
+        tools={"read_file": reader},
+        config=AshConfig(max_context_tokens=32768, max_completion_tokens=4000),
+        safety_tier="auto_approve",
+    )
+    session = store.create_session(str(tmp_path), model="multi-range-read-test")
+    active_user = Message(
+        role="user", content="inspect source", timestamp=datetime.now(timezone.utc)
+    )
+    session.messages.append(active_user)
+    loop.current_session = session
+    loop._turn_running = True
+    loop._active_turn_user_message = active_user
+    loop.turn_context = TurnContext(
+        session_id=session.session_id,
+        turn_id="multi-range-read",
+    )
+    scoped_reads = 0
+    original_read = filesystem_module.read_scoped_bytes
+
+    def counted_read(path, safety_guard, **kwargs):
+        nonlocal scoped_reads
+        scoped_reads += 1
+        return original_read(path, safety_guard, **kwargs)
+
+    monkeypatch.setattr(filesystem_module, "read_scoped_bytes", counted_read)
+
+    async def read(call_id: str, start_line: int, end_line: int):
+        arguments = {
+            "file_path": "source.py",
+            "start_line": start_line,
+            "end_line": end_line,
+            "max_chars": 65536,
+        }
+        call = {
+            "call_id": call_id,
+            "name": "read_file",
+            "arguments": arguments,
+        }
+        metadata = {"tool_calls": [call]}
+        if call_id == "page-a":
+            metadata["provider_state"] = [
+                {
+                    "type": "reasoning",
+                    "id": "rs_synthetic",
+                    "summary": [],
+                    "encrypted_content": "Ab0_",
+                }
+            ]
+        session.messages.append(
+            Message(
+                role="assistant",
+                content="",
+                timestamp=datetime.now(timezone.utc),
+                metadata=metadata,
+            )
+        )
+        results = await loop._execute_tool_calls(
+            [call], session, persist_tool_messages=True
+        )
+        assert len(results) == 1
+        assert results[0]["success"] is True
+        assert results[0]["truncated"] is False
+        return results[0]["output"]
+
+    try:
+        page_a = await read("page-a", 1, 100)
+        page_b = await read("page-b", 101, 200)
+        spanning = await read("spanning-read", 1, 200)
+
+        # Each returned line must remain available from its exact prior call.
+        provider_messages = loop._build_messages(session)
+        _, projected = prepare_openai_responses_input(provider_messages)
+        projected_reasoning = next(
+            item for item in projected if item.get("type") == "reasoning"
+        )
+        assert projected_reasoning == {
+            "type": "reasoning",
+            "id": "rs_synthetic",
+            "summary": [],
+            "encrypted_content": "Ab0_",
+        }
+        calls: dict[str, list[dict[str, Any]]] = {}
+        for item in projected:
+            if item.get("type") in {"function_call", "function_call_output"}:
+                calls.setdefault(item["call_id"], []).append(item)
+        for call_id in ("page-a", "page-b", "spanning-read"):
+            assert {item["type"] for item in calls[call_id]} == {
+                "function_call",
+                "function_call_output",
+            }
+        outputs = {
+            call_id: next(
+                item["output"]
+                for item in call_items
+                if item["type"] == "function_call_output"
+            )
+            for call_id, call_items in calls.items()
+        }
+        projected_page_text = outputs["page-a"] + outputs["page-b"]
+        assert all(line in projected_page_text for line in lines)
+        projected_span_bytes = len(outputs["spanning-read"].encode("utf-8"))
+        source_pages_bytes = len(page_a.encode("utf-8")) + len(page_b.encode("utf-8"))
+        assert projected_span_bytes * 10 < source_pages_bytes, (
+            f"fresh spanning output retained {projected_span_bytes} bytes after "
+            f"two source pages totaling {source_pages_bytes} bytes across "
+            f"{scoped_reads} fresh reads"
+        )
+        projected_span_payload = json.loads(
+            ElementTree.fromstring(outputs["spanning-read"]).text or "{}"
+        )
+        projected_span_output = projected_span_payload["output"]
+        assert 'prior read_file call "page-a"' in projected_span_output
+        assert 'prior read_file call "page-b"' in projected_span_output
+        assert "lines 1-100" in projected_span_output
+        assert "lines 101-200" in projected_span_output
+        assert hashlib.sha256(original.encode()).hexdigest() in spanning
+        assert len(spanning.encode("utf-8")) < len(page_a.encode("utf-8")) + len(
+            page_b.encode("utf-8")
+        )
+        assert scoped_reads == 3
+
+        # A changed source line must not be covered by an old page anchor.
+        loop._config.max_context_tokens = 65536
+        updated_lines = list(lines)
+        updated_lines[49] += "  # changed after the earlier reads"
+        updated = "\n".join(updated_lines) + "\n"
+        source.write_text(updated, encoding="utf-8")
+        changed = await read("changed-spanning-read", 1, 200)
+        assert all(
+            f"{line_number}: {line}" in changed
+            for line_number, line in enumerate(updated_lines, 1)
+        )
+        assert hashlib.sha256(updated.encode()).hexdigest() in changed
+        assert scoped_reads == 4
+    finally:
+        loop._turn_running = False
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
 async def test_covered_range_reference_is_admitted_before_read_result_fitting(
     tmp_path: Path,
 ) -> None:
