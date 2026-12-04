@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -10,14 +11,20 @@ from pydantic import BaseModel, Field
 
 from ash.cli import _render_context_provenance
 from ash.config import AshConfig
-from ash.context.history import ContextBudgetAllocator, ContextFragmentKind
+from ash.context.history import (
+    ContextBudgetAllocator,
+    ContextBudgetExceededError,
+    ContextFragmentKind,
+    HistoryTokenEstimate,
+)
 from ash.core.loop import AshLoop, LARGE_CONTEXT_CODING_GUIDANCE, _default_system_prompt
-from ash.core.session import SessionStore
+from ash.core.session import Message, SessionStore
 from ash.providers.base import ProviderABC, StreamChunk
 from ash.providers.capabilities import ProviderCapabilities
 from ash.safety.guard import SafetyGuard
 from ash.tools.base import BaseTool, ToolResult
 from ash.tools.automation import ListAutomationsTool, ManageAutomationTool
+from ash.tools.filesystem import ReplaceFileEditsTool
 from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES, SearchToolsTool
 from ash.ui.headless import HeadlessUI
 
@@ -346,16 +353,20 @@ class ScriptedDiscoveryProvider(ProviderABC):
         self,
         query: str,
         expected_tool: str | None,
-        context_window: int,
+        context_window: int | None,
+        *,
+        native_tools: bool = True,
     ) -> None:
         self.query = query
         self.expected_tool = expected_tool
-        self._ash_declared_capabilities = ProviderCapabilities(
-            native_tools=True,
-            context_window=context_window,
-            max_input_tokens=context_window - 1_024,
-            max_output_tokens=1_024,
-        )
+        capabilities: dict[str, Any] = {"native_tools": native_tools}
+        if context_window is not None:
+            capabilities.update(
+                context_window=context_window,
+                max_input_tokens=context_window - 1_024,
+                max_output_tokens=1_024,
+            )
+        self._ash_declared_capabilities = ProviderCapabilities(**capabilities)
         self.calls = 0
         self.tool_names: list[set[str]] = []
         self.tool_schemas: list[dict[str, dict[str, Any]]] = []
@@ -394,11 +405,22 @@ class ScriptedDiscoveryProvider(ProviderABC):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "configured_window, provider_window, promoted",
-    [(4_096, 4_096, False), (65_536, 4_096, False), (65_536, 65_536, True)],
+    "configured_window, provider_window, native_tools, promoted",
+    [
+        (4_096, 4_096, True, False),
+        (16_384, 8_192, True, False),
+        (65_536, 4_096, True, False),
+        (65_536, None, True, False),
+        (65_536, 65_536, True, True),
+        (65_536, 65_536, False, True),
+    ],
 )
 async def test_large_context_coding_tools_fit_effective_provider_window(
-    tmp_path, configured_window: int, provider_window: int, promoted: bool,
+    tmp_path,
+    configured_window: int,
+    provider_window: int | None,
+    native_tools: bool,
+    promoted: bool,
 ) -> None:
     guard = SafetyGuard(tmp_path)
     from ash.tools.filesystem import ReadFileTool
@@ -414,6 +436,7 @@ async def test_large_context_coding_tools_fit_effective_provider_window(
         )
     for name in ("git_diff", "apply_patch"):
         catalog[name] = DummyTool(guard, name, f"Review or edit with {name}")
+    catalog["replace_file_edits"] = ReplaceFileEditsTool(guard)
     for index in range(32):
         name = f"optional_tool_{index}"
         catalog[name] = DummyTool(guard, name, "Optional integration")
@@ -424,28 +447,218 @@ async def test_large_context_coding_tools_fit_effective_provider_window(
         max_completion_tokens=1_024, memory_backend="off",
         tool_search_threshold=12,
     )
+    provider = ScriptedDiscoveryProvider(
+        "git diff", None, provider_window, native_tools=native_tools
+    )
     loop = AshLoop(
         SessionStore(tmp_path / "coding-budget.db"),
-        ScriptedDiscoveryProvider("git diff", None, provider_window),
+        provider,
         guard, HeadlessUI(output_format="text", stream=io.StringIO()),
         tmp_path, tools=catalog, config=config,
     )
     names = set(loop._provider_tools())
     expected = {*ESSENTIAL_TOOL_NAMES, "search_tools"}
-    if promoted:
+    budget = loop._resolve_request_token_budget()
+    assert budget is not None
+    if budget.input_limit >= 24_576:
         expected.add("git_diff")
+    if promoted:
+        expected.add("replace_file_edits")
     assert names == expected
+    assert search.activated_names == set()
+    schema = loop._tool_schema_payload(loop._provider_tools())
+    schema_names = {
+        item["function"]["name"] if native_tools else item["name"]
+        for item in schema
+    }
+    assert schema_names == expected
     session = await loop.start_session()
     messages = loop._build_messages(session)
-    assert ("Prefer focused symbol searches" in messages[0]["content"]) is promoted
-    if promoted:
+    large_prompt = budget.input_limit >= 24_576
+    assert ("Prefer focused symbol searches" in messages[0]["content"]) is large_prompt
+    if large_prompt:
         assert "git_diff" in messages[0]["content"]
         assert LARGE_CONTEXT_CODING_GUIDANCE in messages[0]["content"]
         assert "replace_file_edits" in messages[0]["content"]
         assert "apply_patch" in messages[0]["content"]
         assert "expected_sha256" in messages[0]["content"]
-    assert loop._last_context_tokens <= loop._resolve_request_token_budget().input_limit
+    assert loop._last_context_tokens <= budget.input_limit
+    if promoted:
+        provider._ash_declared_capabilities = ProviderCapabilities(
+            native_tools=native_tools,
+            context_window=4_096,
+            max_input_tokens=3_072,
+            max_output_tokens=1_024,
+        )
+        assert "replace_file_edits" not in loop._provider_tools()
+        provider._ash_declared_capabilities = ProviderCapabilities(
+            native_tools=native_tools,
+            context_window=65_536,
+            max_input_tokens=64_512,
+            max_output_tokens=1_024,
+        )
+        found = await search.run(query="replace_file_edits", limit=1)
+        assert found.success
+        assert "replace_file_edits" in search.activated_names
+        assert "replace_file_edits" in loop._provider_tools()
+        provider._ash_declared_capabilities = ProviderCapabilities(
+            native_tools=native_tools,
+            context_window=4_096,
+            max_input_tokens=3_072,
+            max_output_tokens=1_024,
+        )
+        assert "replace_file_edits" in loop._provider_tools()
     await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_contextual_edit_promotion_rejects_a_custom_name_collision(tmp_path) -> None:
+    guard = SafetyGuard(tmp_path)
+    catalog: dict[str, BaseTool] = {}
+    search = SearchToolsTool(guard, lambda: catalog, threshold=1)
+    catalog[search.name] = search
+    for name in ESSENTIAL_TOOL_NAMES:
+        catalog[name] = DummyTool(guard, name, f"Essential {name} tool")
+    catalog["replace_file_edits"] = DummyTool(
+        guard, "replace_file_edits", "Custom editor with a colliding public name."
+    )
+    for index in range(4):
+        name = f"optional_tool_{index}"
+        catalog[name] = DummyTool(guard, name, "Optional integration")
+
+    loop = AshLoop(
+        SessionStore(tmp_path / "custom-edit.db"),
+        ScriptedDiscoveryProvider("", None, 65_536),
+        guard,
+        HeadlessUI(output_format="text", stream=io.StringIO()),
+        tmp_path,
+        tools=catalog,
+        config=AshConfig(
+            model="local/intent-discovery",
+            workspace_root=tmp_path,
+            db_directory=tmp_path / "db",
+            max_context_tokens=65_536,
+            max_completion_tokens=1_024,
+            memory_backend="off",
+            tool_search_threshold=1,
+        ),
+    )
+    try:
+        assert "replace_file_edits" not in loop._provider_tools()
+    finally:
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_contextual_edit_fallback_can_drop_an_unpromised_schema(tmp_path) -> None:
+    guard = SafetyGuard(tmp_path)
+    catalog: dict[str, BaseTool] = {}
+    search = SearchToolsTool(guard, lambda: catalog, threshold=1)
+    catalog[search.name] = search
+    for name in ESSENTIAL_TOOL_NAMES:
+        catalog[name] = DummyTool(guard, name, f"Essential {name} tool")
+    catalog["replace_file_edits"] = ReplaceFileEditsTool(guard)
+    catalog["optional_database"] = DummyTool(
+        guard, "optional_database", "Query an optional database."
+    )
+    config = AshConfig(
+        model="local/intent-discovery",
+        workspace_root=tmp_path,
+        db_directory=tmp_path / "db",
+        max_context_tokens=65_536,
+        max_completion_tokens=1_024,
+        memory_backend="off",
+        tool_search_threshold=1,
+    )
+    loop = AshLoop(
+        SessionStore(tmp_path / "edit-fallback.db"),
+        ScriptedDiscoveryProvider("edit file", None, 65_536),
+        guard,
+        HeadlessUI(output_format="text", stream=io.StringIO()),
+        tmp_path,
+        tools=catalog,
+        config=config,
+    )
+    try:
+        session = await loop.start_session()
+        session.messages.append(
+            Message(
+                role="assistant",
+                content="",
+                timestamp=datetime.now(UTC),
+                metadata={
+                    "tool_calls": [
+                        {"name": "search_tools"},
+                        {"name": "replace_file_edits"},
+                    ]
+                },
+            )
+        )
+        visible = loop._provider_tools()
+        assert "replace_file_edits" in visible
+        schema = loop._tool_schema_payload(visible)
+        original_schema_tokens = loop._estimate_tool_schema_tokens(schema)
+        budget = loop._resolve_request_token_budget()
+        assert budget is not None
+        error = ContextBudgetExceededError(
+            budget.input_limit - original_schema_tokens + 1,
+            budget.input_limit - original_schema_tokens,
+            protected_current_turn=True,
+            provider_replay_state_preserved=True,
+            token_estimate=HistoryTokenEstimate(1, 0, 0),
+        )
+        error.rejection_accounting = {
+            "native_tool_schema_tokens": original_schema_tokens,
+            "total_input_limit": budget.input_limit,
+        }
+
+        reduced = loop._deferred_catalog_fallback(session, error, visible, schema)
+
+        assert reduced is not None
+        reduced_tools, reduced_schema = reduced
+        assert "replace_file_edits" not in reduced_tools
+        assert {
+            item["function"]["name"] for item in reduced_schema
+        } == set(reduced_tools)
+        assert {"search_tools", "replace_file_content", "run_command"} <= set(
+            reduced_tools
+        )
+        assert search.activated_names == set()
+    finally:
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_small_context_full_catalog_mode_remains_explicit(tmp_path) -> None:
+    guard = SafetyGuard(tmp_path)
+    catalog: dict[str, BaseTool] = {}
+    search = SearchToolsTool(guard, lambda: catalog, threshold=0)
+    catalog[search.name] = search
+    for name in ESSENTIAL_TOOL_NAMES:
+        catalog[name] = DummyTool(guard, name, f"Essential {name} tool")
+    catalog["replace_file_edits"] = ReplaceFileEditsTool(guard)
+    config = AshConfig(
+        model="local/intent-discovery",
+        workspace_root=tmp_path,
+        db_directory=tmp_path / "db",
+        max_context_tokens=4_096,
+        max_completion_tokens=1_024,
+        memory_backend="off",
+        tool_search_threshold=0,
+    )
+    loop = AshLoop(
+        SessionStore(tmp_path / "full-catalog.db"),
+        ScriptedDiscoveryProvider("", None, 4_096),
+        guard,
+        HeadlessUI(output_format="text", stream=io.StringIO()),
+        tmp_path,
+        tools=catalog,
+        config=config,
+    )
+    try:
+        assert set(loop._provider_tools()) == set(catalog)
+    finally:
+        await loop.aclose()
 
 
 @pytest.mark.asyncio

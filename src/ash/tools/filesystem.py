@@ -184,6 +184,7 @@ def _python_syntax_advisory(
         "severity": "error",
     }]
     result.diagnostic_summary = {"python_syntax_errors": 1}
+    result.token_count = count_output_tokens(result.output)
     return result
 
 
@@ -309,8 +310,8 @@ class ReplaceFileContentArgs(BaseModel):
     expected_sha256: str | None = Field(
         None,
         description=(
-            "Optional lowercase SHA-256 digest from the last read_file result. "
-            "If supplied, the edit is refused when the file changed since that read."
+            "Optional lowercase SHA-256 digest from read_file or a successful "
+            "write/edit receipt. If supplied, refuse when current bytes differ."
         ),
     )
 
@@ -355,8 +356,8 @@ class ReplaceFileEditsArgs(BaseModel):
     expected_sha256: str | None = Field(
         None,
         description=(
-            "Optional lowercase SHA-256 digest from the last read_file result. "
-            "If supplied, all edits are refused when the file changed since that read."
+            "Optional lowercase SHA-256 digest from read_file or a successful "
+            "write/edit receipt. If supplied, refuse when current bytes differ."
         ),
     )
 
@@ -372,8 +373,9 @@ class WholeEditArgs(BaseModel):
     expected_sha256: str | None = Field(
         None,
         description=(
-            "Optional exact 64-character hexadecimal SHA-256 from read_file. "
-            "Refuse if the existing file is missing or no longer matches."
+            "Optional lowercase SHA-256 digest from read_file or a successful "
+            "write/edit receipt. Refuse if the existing file is missing or its "
+            "current bytes differ."
         ),
     )
 
@@ -927,7 +929,8 @@ class WriteFileTool(BaseTool):
     name = "write_file"
     description = (
         "Create a workspace text file. Replacing an existing file requires "
-        "overwrite=true; use replace_file_content for smaller edits."
+        "overwrite=true; use replace_file_content for smaller edits. Successful "
+        "writes report the committed-byte SHA-256 for a guarded follow-up edit."
     )
     args_schema = WriteFileArgs
 
@@ -972,9 +975,9 @@ class WriteFileTool(BaseTool):
         except (OSError, ScopedIOError) as exc:
             return ToolResult(success=False, output="", error=f"Error: {exc}")
         return _python_syntax_advisory(
-            ToolResult(
-                success=True,
-                output=f"Wrote {len(args.content)} characters to {resolved_path}.",
+            _committed_write_result(
+                f"Wrote {len(args.content)} characters to {resolved_path}.",
+                payload,
             ),
             resolved_path=resolved_path,
             root=self.safety_guard.project_root,
@@ -989,7 +992,9 @@ class ReplaceFileContentTool(BaseTool):
         "lines (replacement_content). Prefer omitting both line bounds when OLD "
         "lines form a unique full-line block, especially after earlier edits; "
         "use both bounds only for a verified exact range. Bounded edits never "
-        "relocate automatically. Ambiguous matches and stale hashes are rejected."
+        "relocate automatically. Ambiguous matches and stale hashes are rejected. "
+        "Successful edits report the committed-byte SHA-256 for a guarded "
+        "follow-up edit."
     )
     args_schema = ReplaceFileContentArgs
 
@@ -1142,9 +1147,10 @@ class ReplaceFileContentTool(BaseTool):
             return None
 
         try:
+            payload = _encode_text_bytes(new_text, encoding)
             atomic_write_scoped_bytes(
                 resolved_path,
-                _encode_text_bytes(new_text, encoding),
+                payload,
                 self.safety_guard,
                 overwrite=True,
                 expected_sha256=actual_sha256,
@@ -1160,11 +1166,9 @@ class ReplaceFileContentTool(BaseTool):
         except (OSError, ScopedIOError) as exc:
             return ToolResult(success=False, output="", error=f"Error: {exc}")
         return _python_syntax_advisory(
-            ToolResult(
-                success=True,
-                output=(
-                    f"Replaced lines {start_index + 1}-{end_index} in {resolved_path}."
-                ),
+            _committed_write_result(
+                f"Replaced lines {start_index + 1}-{end_index} in {resolved_path}.",
+                payload,
             ),
             resolved_path=resolved_path,
             root=self.safety_guard.project_root,
@@ -1176,7 +1180,8 @@ class ReplaceFileEditsTool(BaseTool):
     name = "replace_file_edits"
     description = (
         "Apply multiple exact replacements to one workspace file atomically after "
-        "validating every bounded line range."
+        "validating every bounded line range. Successful edits report the "
+        "committed-byte SHA-256 for a guarded follow-up edit."
     )
     args_schema = ReplaceFileEditsArgs
 
@@ -1270,9 +1275,10 @@ class ReplaceFileEditsTool(BaseTool):
             new_lines[start_index:end_index] = replacement_lines
         new_text = "".join(new_lines)
         try:
+            payload = _encode_text_bytes(new_text, encoding)
             atomic_write_scoped_bytes(
                 resolved_path,
-                _encode_text_bytes(new_text, encoding),
+                payload,
                 self.safety_guard,
                 overwrite=True,
                 expected_sha256=actual_sha256,
@@ -1288,9 +1294,9 @@ class ReplaceFileEditsTool(BaseTool):
         except (OSError, ScopedIOError) as exc:
             return ToolResult(success=False, output="", error=f"Error: {exc}")
         return _python_syntax_advisory(
-            ToolResult(
-                success=True,
-                output=f"Applied {len(args.edits)} edits to {resolved_path}.",
+            _committed_write_result(
+                f"Applied {len(args.edits)} edits to {resolved_path}.",
+                payload,
             ),
             resolved_path=resolved_path,
             root=self.safety_guard.project_root,
@@ -1303,7 +1309,8 @@ class WholeEditTool(BaseTool):
     description = (
         "Replace the complete content of a file with new content. "
         "Use when the change is too large or complex for replace_file_content. "
-        "The entire file content is replaced."
+        "The entire file content is replaced. Successful edits report the "
+        "committed-byte SHA-256 for a guarded follow-up edit."
     )
     args_schema = WholeEditArgs
 
@@ -1347,9 +1354,9 @@ class WholeEditTool(BaseTool):
         except (OSError, ScopedIOError) as exc:
             return ToolResult(success=False, output="", error=f"Error: {exc}")
         return _python_syntax_advisory(
-            ToolResult(
-                success=True,
-                output=f"Whole-edit applied to {resolved_path} ({len(args.content)} chars).",
+            _committed_write_result(
+                f"Whole-edit applied to {resolved_path} ({len(args.content)} chars).",
+                payload,
             ),
             resolved_path=resolved_path,
             root=self.safety_guard.project_root,
@@ -1627,6 +1634,17 @@ def _format_read_metadata(
 
 def _sha256_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def _committed_write_result(output: str, payload: bytes) -> ToolResult:
+    """Report the byte payload only after its guarded atomic write completed."""
+
+    result = ToolResult(
+        success=True,
+        output=f"Committed bytes SHA-256: {_sha256_bytes(payload)}.\n{output}",
+    )
+    result.token_count = count_output_tokens(result.output)
+    return result
 
 
 def _validate_expected_sha256(

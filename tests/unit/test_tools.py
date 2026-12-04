@@ -2696,6 +2696,153 @@ async def test_replace_file_content_accepts_matching_expected_sha256(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit_tool", ["write", "replace", "batch", "whole"])
+async def test_atomic_file_writes_report_exact_committed_byte_sha256(
+    project_root: Path,
+    guard: SafetyGuard,
+    edit_tool: str,
+) -> None:
+    target = project_root / "receipt.txt"
+    original = codecs.BOM_UTF16_LE + "one\r\ntwo\rthree\n".encode("utf-16-le")
+    if edit_tool != "write":
+        target.write_bytes(original)
+
+    if edit_tool == "write":
+        result = await WriteFileTool(guard).run(
+            file_path=target.name, content="one\r\ntwo\rthree\n"
+        )
+        expected = "one\r\ntwo\rthree\n".encode("utf-8")
+    elif edit_tool == "replace":
+        result = await ReplaceFileContentTool(guard).run(
+            file_path=target.name,
+            start_line=1,
+            end_line=1,
+            target_content="one",
+            replacement_content="ONE",
+            expected_sha256=hashlib.sha256(original).hexdigest(),
+        )
+        expected = codecs.BOM_UTF16_LE + "ONE\r\ntwo\rthree\n".encode("utf-16-le")
+    elif edit_tool == "batch":
+        result = await ReplaceFileEditsTool(guard).run(
+            file_path=target.name,
+            edits=[
+                {
+                    "start_line": 1,
+                    "end_line": 1,
+                    "target_content": "one",
+                    "replacement_content": "ONE",
+                },
+                {
+                    "start_line": 3,
+                    "end_line": 3,
+                    "target_content": "three",
+                    "replacement_content": "THREE",
+                },
+            ],
+            expected_sha256=hashlib.sha256(original).hexdigest(),
+        )
+        expected = codecs.BOM_UTF16_LE + "ONE\r\ntwo\rTHREE\n".encode("utf-16-le")
+    else:
+        result = await WholeEditTool(guard).run(
+            file_path=target.name,
+            content="ONE\r\ntwo\rTHREE\n",
+            expected_sha256=hashlib.sha256(original).hexdigest(),
+        )
+        expected = codecs.BOM_UTF16_LE + "ONE\r\ntwo\rTHREE\n".encode("utf-16-le")
+
+    actual = target.read_bytes()
+    digest = hashlib.sha256(actual).hexdigest()
+    assert result.success is True
+    assert actual == expected
+    assert f"Committed bytes SHA-256: {digest}." in result.output
+    assert result.token_count == count_output_tokens(result.output)
+
+
+@pytest.mark.asyncio
+async def test_committed_digest_chains_edits_and_rejects_later_external_change(
+    project_root: Path,
+    guard: SafetyGuard,
+) -> None:
+    target = project_root / "receipt.txt"
+    target.write_bytes(b"alpha = 1\r\nbeta = 2\r\ngamma = 3\r\n")
+    reader = ReadFileTool(guard)
+    initial_read = await reader.run(file_path=target.name)
+    initial_digest = re.search(r"sha256=([a-f0-9]{64})", initial_read.output)
+    assert initial_read.success and initial_digest is not None
+
+    first = await ReplaceFileContentTool(guard).run(
+        file_path=target.name,
+        start_line=1,
+        end_line=1,
+        target_content="alpha = 1",
+        replacement_content="alpha = 10",
+        expected_sha256=initial_digest.group(1),
+    )
+    first_receipt = re.search(
+        r"Committed bytes SHA-256: ([a-f0-9]{64})\.", first.output
+    )
+    assert first.success and first_receipt is not None
+
+    second = await ReplaceFileContentTool(guard).run(
+        file_path=target.name,
+        start_line=3,
+        end_line=3,
+        target_content="gamma = 3",
+        replacement_content="gamma = 30",
+        expected_sha256=first_receipt.group(1),
+    )
+    second_receipt = re.search(
+        r"Committed bytes SHA-256: ([a-f0-9]{64})\.", second.output
+    )
+    assert second.success and second_receipt is not None
+    assert target.read_bytes() == b"alpha = 10\r\nbeta = 2\r\ngamma = 30\r\n"
+
+    external = target.read_bytes().replace(b"beta = 2", b"beta = 20")
+    target.write_bytes(external)
+    stale = await ReplaceFileContentTool(guard).run(
+        file_path=target.name,
+        start_line=2,
+        end_line=2,
+        target_content="beta = 20",
+        replacement_content="beta = 200",
+        expected_sha256=second_receipt.group(1),
+    )
+    assert not stale.success
+    assert "File changed since it was read" in (stale.error or "")
+    assert target.read_bytes() == external
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_atomic_write_does_not_report_a_digest(
+    project_root: Path,
+    guard: SafetyGuard,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ash.safety.scoped_io import ScopedEffectUncertain
+
+    target = project_root / "uncertain.txt"
+    target.write_text("before\n", encoding="utf-8")
+
+    def uncertain_write(*args: object, **kwargs: object) -> None:
+        raise ScopedEffectUncertain("publication durability is unknown")
+
+    monkeypatch.setattr(
+        "ash.tools.filesystem.atomic_write_scoped_bytes", uncertain_write
+    )
+    result = await ReplaceFileContentTool(guard).run(
+        file_path=target.name,
+        start_line=1,
+        end_line=1,
+        target_content="before",
+        replacement_content="after",
+        expected_sha256=hashlib.sha256(b"before\n").hexdigest(),
+    )
+    assert result.success is False
+    assert result.outcome is ToolExecutionOutcome.UNKNOWN
+    assert result.output == ""
+    assert "SHA-256" not in (result.error or "")
+
+@pytest.mark.asyncio
 async def test_replace_file_content_finds_unique_full_line_without_bounds(
     project_root: Path, guard: SafetyGuard
 ) -> None:

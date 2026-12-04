@@ -844,13 +844,12 @@ def _provider_capabilities(provider: Any) -> ProviderCapabilities:
     )
 
 
-def _checked_tool_schema_size(
-    encoded_bytes: int,
-    item: dict[str, Any],
-    *,
-    has_previous: bool,
-) -> int:
-    item_bytes = len(
+class _ProviderToolSchemaTooLarge(ValueError):
+    pass
+
+
+def _provider_tool_schema_item_size(item: dict[str, Any]) -> int:
+    return len(
         json.dumps(
             item,
             ensure_ascii=False,
@@ -859,9 +858,18 @@ def _checked_tool_schema_size(
             default=str,
         ).encode("utf-8")
     )
+
+
+def _checked_tool_schema_size(
+    encoded_bytes: int,
+    item: dict[str, Any],
+    *,
+    has_previous: bool,
+) -> int:
+    item_bytes = _provider_tool_schema_item_size(item)
     total = encoded_bytes + item_bytes + (1 if has_previous else 0)
     if total > MAX_PROVIDER_TOOL_SCHEMA_BYTES:
-        raise ValueError(
+        raise _ProviderToolSchemaTooLarge(
             "provider tool schema catalog exceeds "
             f"{MAX_PROVIDER_TOOL_SCHEMA_BYTES} UTF-8 bytes"
         )
@@ -1334,10 +1342,13 @@ LARGE_CONTEXT_CODING_GUIDANCE = (
     "completion. Review edits with the available workspace_diff (Ash-edited "
     "files, no Git required) or git_diff (Git worktree) tool rather than an "
     "unapproved shell command. For several non-overlapping changes to one "
-    "file, discover replace_file_edits via search_tools and apply one atomic "
-    "edit. Multiple replace_file_content calls using one expected_sha256 "
-    "become stale after the first successful write; do not omit the hash to "
-    "avoid that guard. For coordinated changes across files, discover "
+    "file, use replace_file_edits when its schema is declared; otherwise "
+    "discover it with search_tools when useful and apply one atomic edit. "
+    "Successful write_file, replace_file_content, replace_file_edits, "
+    "and whole_edit results include the committed-byte SHA-256; use it as "
+    "expected_sha256 for a guarded follow-up edit. If a write result has no "
+    "receipt, read the file and use read_file's digest. For coordinated "
+    "changes across files, discover "
     "apply_patch. Do not bypass policy or claim unrun tests."
 )
 
@@ -1363,6 +1374,10 @@ Example tool call:
 Escape `&`, `<`, and `>` in argument text as `&amp;`, `&lt;`, and `&gt;` so
 tool calls remain well-formed XML. Ash decodes XML character references once
 after `</arg>`; decoded text remains argument data and is not parsed as XML.
+For `replace_file_edits`, put the `edits` value in that argument as a JSON
+array, with each edit represented by an object matching the declared schema.
+XML-escape the JSON text the same way as other argument text. Do not send the
+array as a quoted JSON string or as separate numbered arguments.
 
 Any text response you provide must be enclosed in `<response>` tags.
 """
@@ -1518,6 +1533,119 @@ def _normalize_native_tool_call(
         else CanonicalToolCall.model_validate(call)
     )
     return canonical.to_wire()
+
+
+def _canonical_tool_arguments_size(arguments: dict[str, Any]) -> int | None:
+    try:
+        encoded = json.dumps(
+            arguments,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+    return len(encoded)
+
+
+def _xml_edit_json_values_are_safe(value: Any) -> bool:
+    """Reject unsafe JSON leaves and nesting too deep for durable handling."""
+    maximum_depth = 32
+    pending = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        if depth > maximum_depth:
+            return False
+        if isinstance(item, float) and not math.isfinite(item):
+            return False
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return False
+        elif isinstance(item, dict):
+            pending.extend((key, depth + 1) for key in item)
+            pending.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, list):
+            pending.extend((child, depth + 1) for child in item)
+    return True
+
+
+def _normalize_xml_replace_file_edits_arguments(
+    tool_calls: list[dict[str, Any]],
+    provider_tools: dict[str, BaseTool] | None,
+) -> list[dict[str, Any]]:
+    """Decode the XML wire form for the exact captured atomic editor only."""
+    if provider_tools is None:
+        return tool_calls
+
+    from ash.json_utils import strict_json_loads
+    from ash.tools.filesystem import ReplaceFileEditsArgs, ReplaceFileEditsTool
+
+    editor = provider_tools.get("replace_file_edits")
+    if (
+        type(editor) is not ReplaceFileEditsTool
+        or editor.name != "replace_file_edits"
+        or editor.args_schema is not ReplaceFileEditsArgs
+    ):
+        return tool_calls
+
+    normalized_calls: list[dict[str, Any]] = []
+    for call in tool_calls:
+        normalized_call = dict(call)
+        arguments = call.get("arguments")
+        raw_edits = arguments.get("edits") if isinstance(arguments, dict) else None
+        if (
+            call.get("name") != editor.name
+            or not isinstance(arguments, dict)
+            or not isinstance(raw_edits, str)
+        ):
+            normalized_calls.append(normalized_call)
+            continue
+
+        normalized_arguments = dict(arguments)
+        try:
+            raw_size = len(raw_edits.encode("utf-8"))
+        except UnicodeEncodeError:
+            raw_size = MAX_TOOL_CALL_ARGUMENT_BYTES + 1
+        if raw_size > MAX_TOOL_CALL_ARGUMENT_BYTES:
+            # Keep an invalid, bounded shape so the normal schema refusal and
+            # audit path handles this call without retaining an oversized value.
+            normalized_arguments["edits"] = None
+            normalized_call["arguments"] = normalized_arguments
+            normalized_calls.append(normalized_call)
+            continue
+
+        try:
+            decoded_edits = strict_json_loads(raw_edits)
+        except (ValueError, OverflowError, RecursionError):
+            decoded_edits = None
+
+        if isinstance(decoded_edits, list) and _xml_edit_json_values_are_safe(
+            decoded_edits
+        ):
+            candidate_arguments = dict(normalized_arguments)
+            candidate_arguments["edits"] = decoded_edits
+            candidate_size = _canonical_tool_arguments_size(candidate_arguments)
+            if (
+                candidate_size is not None
+                and candidate_size <= MAX_TOOL_CALL_ARGUMENT_BYTES
+            ):
+                normalized_arguments = candidate_arguments
+            else:
+                normalized_arguments["edits"] = None
+        elif (
+            (raw_arguments_size := _canonical_tool_arguments_size(normalized_arguments))
+            is None
+            or raw_arguments_size > MAX_TOOL_CALL_ARGUMENT_BYTES
+        ):
+            # CanonicalToolCall uses the same serialized byte ceiling. Replace
+            # only the oversized field with a bounded invalid value so the
+            # ordinary tool-schema rejection can record a no-dispatch result.
+            normalized_arguments["edits"] = None
+
+        normalized_call["arguments"] = normalized_arguments
+        normalized_calls.append(normalized_call)
+    return normalized_calls
 
 
 def _audit_action_for_tool(tool_name: str) -> AuditAction:
@@ -1795,6 +1923,7 @@ class AshLoop:
         ):
             raise ValueError("runtime workspace does not match coworker worker binding")
         self.tools: dict[str, BaseTool] = dict(tools or {})
+        self._deferred_catalog_omitted_turn_id: str | None = None
         self._started_tool_ids: set[int] = set()
         self._closed_tool_ids: set[int] = set()
         search_tool = self.tools.get("search_tools")
@@ -1885,6 +2014,7 @@ class AshLoop:
         self.enable_memory_recall = enable_memory_recall
         self.hooks = hooks
         self.turn_context = turn_context
+        self._last_provider_tool_calls: tuple[str, set[str]] | None = None
         self.memory_nudge_interval = memory_nudge_interval
         self._turns_since_nudge = 0
         self.tools_registry = tools_registry
@@ -4492,6 +4622,7 @@ class AshLoop:
             session_id=session.session_id,
             turn_id=str(uuid4()),
         )
+        self._last_provider_tool_calls = (self.turn_context.turn_id, set())
         self._reset_last_turn_state()
         self._last_turn_token_budget = turn_token_budget
         set_log_context(
@@ -4718,8 +4849,10 @@ class AshLoop:
                     "blocked, explain the blocker and stop rather than claiming "
                     "completion."
                 )
-            iteration_tools = dict(self._provider_tools())
-            iteration_tool_schema = self._tool_schema_payload(iteration_tools)
+            request_budget = self._resolve_request_token_budget()
+            iteration_tools, iteration_tool_schema = self._provider_tool_snapshot(
+                request_budget
+            )
             # Optionally search project memory and inject relevant context.
             self._pending_memory_context = ""
             if self.enable_project_memory and self._memory_pipeline is not None:
@@ -4728,7 +4861,6 @@ class AshLoop:
                     self._pending_memory_context = "\n\n".join(
                         f"// From {hit.file_path}:\n{hit.content[:500]}" for hit in hits
                     )
-            request_budget = self._resolve_request_token_budget()
             repo_map_refresh_error = await self._refresh_repo_map_before_prompt()
             context_id = str(uuid4())
             try:
@@ -4767,6 +4899,14 @@ class AshLoop:
                             initial_error.rejection_accounting["native_tool_schema_tokens"]
                         ),
                     )
+                    if (
+                        "replace_file_edits" in iteration_tools
+                        and "replace_file_edits" not in reduced_tools
+                        and self.turn_context is not None
+                    ):
+                        self._deferred_catalog_omitted_turn_id = (
+                            self.turn_context.turn_id
+                        )
                     iteration_tools, iteration_tool_schema = reduced_tools, reduced_schema
                     # Only after successful admission: evict discovered
                     # declarations, not registered tools or permission grants.
@@ -4952,6 +5092,9 @@ class AshLoop:
                 raise
             assistant_text = model_completion.text
             tool_calls = [call.to_wire() for call in model_completion.tool_calls]
+            declared_tool_names = self._provider_tool_schema_names(iteration_tool_schema)
+            if not tool_calls:
+                self._remember_provider_tool_outcomes([], declared_tool_names, [])
             turn_prompt_tokens = model_completion.prompt_tokens
             turn_completion_tokens = model_completion.completion_tokens
             turn_cache_read_tokens = model_completion.cache_read_tokens
@@ -5193,6 +5336,7 @@ class AshLoop:
                 tools_snapshot=iteration_tools,
                 navigation_output_budgets=navigation_output_budgets,
             )
+            terminal_tool_records: list[ToolCallRecord] = []
             try:
                 results = await self._execute_tool_calls(
                     tool_calls,
@@ -5202,6 +5346,7 @@ class AshLoop:
                     tool_result_images=tool_result_images,
                     navigation_output_budgets=navigation_output_budgets,
                     command_result_preview_context=command_result_preview_context,
+                    _terminal_records=terminal_tool_records,
                 )
             except CircuitBreakerError as exc:
                 _log.warning("circuit breaker tripped — halting turn")
@@ -5225,6 +5370,9 @@ class AshLoop:
                     "Inspect the recorded tool failures before continuing.]"
                 ).strip()
                 break
+            self._remember_provider_tool_outcomes(
+                tool_calls, declared_tool_names, terminal_tool_records
+            )
             self._last_turn_non_goal_tool_calls += sum(
                 1 for call in tool_calls if call.get("name") != "update_goal"
             )
@@ -5855,17 +6003,12 @@ class AshLoop:
 
     # --- streaming & parsing ---------------------------------------------
 
-    def _tools_to_openai_format(self, tools: dict[str, Any]) -> list[dict[str, Any]]:
-        """Convert Ash tools dict to OpenAI tools format for API tool calling."""
-        result: list[dict[str, Any]] = []
-        encoded_bytes = 2
-        for tool in tools.values():
+    def _provider_tool_schema_item(self, tool: Any) -> dict[str, Any] | None:
+        if _provider_capabilities(self.provider).native_tools:
             if not hasattr(tool, "name") or not hasattr(tool, "description"):
-                continue
-            schema = (
-                deepcopy(tool.json_schema()) if hasattr(tool, "json_schema") else {}
-            )
-            item = {
+                return None
+            schema = deepcopy(tool.json_schema()) if hasattr(tool, "json_schema") else {}
+            return {
                 "type": "function",
                 "function": {
                     "name": validate_provider_tool_name(tool.name),
@@ -5873,48 +6016,270 @@ class AshLoop:
                     "parameters": schema,
                 },
             }
+        return {
+            "name": validate_provider_tool_name(tool.name),
+            "description": getattr(tool, "description", ""),
+            "parameters": deepcopy(tool.json_schema()),
+        }
+
+    def _tool_schema_snapshot(
+        self, tools: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], int, dict[str, dict[str, Any]]]:
+        payload: list[dict[str, Any]] = []
+        entries: dict[str, dict[str, Any]] = {}
+        encoded_bytes = 2
+        for name, tool in tools.items():
+            item = self._provider_tool_schema_item(tool)
+            if item is None:
+                continue
             encoded_bytes = _checked_tool_schema_size(
-                encoded_bytes,
-                item,
-                has_previous=bool(result),
+                encoded_bytes, item, has_previous=bool(payload)
             )
-            result.append(item)
-        return result
+            payload.append(item)
+            entries[name] = item
+        return payload, encoded_bytes, entries
+
+    def _tools_to_openai_format(self, tools: dict[str, Any]) -> list[dict[str, Any]]:
+        """Convert Ash tools dict to OpenAI tools format for API tool calling."""
+        return self._tool_schema_snapshot(tools)[0]
 
     def _provider_tools(self) -> dict[str, BaseTool]:
+        return self._provider_tool_snapshot()[0]
+
+    def _provider_tool_snapshot(
+        self,
+        request_budget: RequestTokenBudget | None = None,
+    ) -> tuple[dict[str, BaseTool], list[dict[str, Any]]]:
+        """Select tools and freeze their provider declarations for one request."""
+
         search_tool = self.tools.get("search_tools")
         visible_tools = getattr(search_tool, "visible_tools", None)
-        if callable(visible_tools):
-            visible = dict(visible_tools(self.tools))
+        if not callable(visible_tools):
+            visible = dict(self.tools)
+            return visible, self._tool_schema_payload(visible)
+        visible = dict(visible_tools(self.tools))
+
+        from ash.tools.filesystem import ReplaceFileEditsTool
+        from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES, SearchToolsTool
+
+        if request_budget is None:
+            request_budget = self._resolve_request_token_budget()
+
+        if type(search_tool) is not SearchToolsTool:
             if len(visible) < len(self.tools):
-                # Keep the compact essential catalog for small local models.
-                # Larger effective windows can afford one read-only review
-                # tool. In workspaces without a root Git marker prefer the
-                # Ash-owned checkpoint diff over a Git call that will fail.
-                # Git remains discoverable for nested checkouts. Leave
-                # apply_patch and read_files deferred rather than expanding
-                # every prompt:
-                # eager patches regressed local-model coding, while initial
-                # batch-read trials did not establish an end-to-end gain.
-                request_budget = self._resolve_request_token_budget()
-                if request_budget is not None and request_budget.input_limit >= 24_576:
-                    git_marker = self.project_root / ".git"
-                    try:
-                        marker_mode = git_marker.lstat().st_mode
-                        has_root_git = stat.S_ISDIR(marker_mode) or stat.S_ISREG(
-                            marker_mode
-                        )
-                    except OSError:
-                        has_root_git = False
-                    review_name = (
-                        "git_diff"
-                        if has_root_git or "workspace_diff" not in self.tools
-                        else "workspace_diff"
-                    )
-                    if review_name in self.tools:
-                        visible[review_name] = self.tools[review_name]
-            return visible
-        return self.tools
+                review_names = self._deferred_catalog_base_names(request_budget)
+                review_names.difference_update(ESSENTIAL_TOOL_NAMES | {"search_tools"})
+                visible.update({
+                    name: self.tools[name]
+                    for name in review_names
+                    if name in self.tools and name not in visible
+                })
+            return visible, self._tool_schema_payload(visible)
+
+        if len(visible) >= len(self.tools):
+            return visible, self._tool_schema_payload(visible)
+
+        base_names = self._deferred_catalog_base_names(request_budget)
+        review_names = base_names - ESSENTIAL_TOOL_NAMES - {"search_tools"}
+        visible.update(
+            {
+                name: self.tools[name]
+                for name in review_names
+                if name in self.tools and name not in visible
+            }
+        )
+        activated_names = set(search_tool.activated_names)
+        base_names.update(set(visible) - activated_names)
+        edit_tool = self.tools.get("replace_file_edits")
+        recent_names = self._current_turn_provider_tool_names()
+        builtin_edit = type(edit_tool) is ReplaceFileEditsTool
+        # Recent dispatch protects selected tools during fallback, not against
+        # discovery's LRU eviction. Only the independently eager built-in editor
+        # needs special retention for repair; a fresh discovery takes priority.
+        if (
+            builtin_edit
+            and edit_tool is not None
+            and edit_tool.name in recent_names
+            and "search_tools" not in recent_names
+        ):
+            visible[edit_tool.name] = edit_tool
+        selected_names = set(visible)
+        selected_tools = {
+            name: tool for name, tool in self.tools.items() if name in selected_names
+        }
+        schema, encoded_bytes, schema_entries = self._tool_schema_snapshot(selected_tools)
+
+        eager_edit = bool(
+            builtin_edit
+            and edit_tool is not None
+            and edit_tool.name not in selected_names
+            and self._contextual_edit_tool_promotion_allowed(
+                request_budget, activated_names
+            )
+        )
+        if eager_edit and edit_tool is not None:
+            candidate = self._provider_tool_schema_item(edit_tool)
+            assert candidate is not None
+            candidate_bytes = _provider_tool_schema_item_size(candidate)
+            projected_bytes = encoded_bytes + candidate_bytes + int(bool(schema))
+            if projected_bytes <= MAX_PROVIDER_TOOL_SCHEMA_BYTES:
+                edit_name = edit_tool.name
+                projected_entries = dict(schema_entries)
+                projected_entries[edit_name] = candidate
+                projected_names = set(selected_names) | {edit_name}
+                projected_schema = [
+                    projected_entries[name]
+                    for name in self.tools
+                    if name in projected_names and name in projected_entries
+                ]
+                if self._contextual_edit_tool_fits(
+                    request_budget,
+                    base_names,
+                    activated_names,
+                    projected_schema,
+                ):
+                    visible[edit_name] = edit_tool
+                    schema = projected_schema
+
+        visible_names = set(visible)
+        ordered_visible = {
+            name: visible.get(name, self.tools[name])
+            for name in self.tools
+            if name in visible_names and name in self.tools
+        }
+        return ordered_visible, self._filter_tool_schema_payload(schema, visible_names)
+
+    def _deferred_catalog_base_names(
+        self, request_budget: RequestTokenBudget | None
+    ) -> set[str]:
+        """Return the essential schemas and any existing eager review schema."""
+
+        from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES
+
+        names = set(ESSENTIAL_TOOL_NAMES) | {"search_tools"}
+        if request_budget is None or request_budget.input_limit < 24_576:
+            return names
+        git_marker = self.project_root / ".git"
+        try:
+            marker_mode = git_marker.lstat().st_mode
+            has_root_git = stat.S_ISDIR(marker_mode) or stat.S_ISREG(marker_mode)
+        except OSError:
+            has_root_git = False
+        review_name = (
+            "git_diff"
+            if has_root_git or "workspace_diff" not in self.tools
+            else "workspace_diff"
+        )
+        if review_name in self.tools:
+            names.add(review_name)
+        return names
+
+    def _contextual_edit_tool_fits(
+        self,
+        request_budget: RequestTokenBudget | None,
+        base_names: set[str],
+        activated_names: set[str],
+        schema_payload: list[dict[str, Any]],
+    ) -> bool:
+        """Expose only the built-in atomic editor when its schema has headroom."""
+
+        candidate = self.tools.get("replace_file_edits")
+        if request_budget is None or not self._contextual_edit_tool_promotion_allowed(
+            request_budget, activated_names
+        ):
+            return False
+        assert candidate is not None
+        projected_names = base_names | activated_names | {candidate.name}
+        base_schema = self._filter_tool_schema_payload(schema_payload, base_names)
+        projected_schema = self._filter_tool_schema_payload(
+            schema_payload, projected_names
+        )
+        base_tokens = self._estimate_tool_schema_tokens(base_schema)
+        projected_tokens = self._estimate_tool_schema_tokens(projected_schema)
+        share = max(1, (request_budget.input_limit - base_tokens) // 2)
+        return projected_tokens - base_tokens <= share
+
+    def _contextual_edit_tool_promotion_allowed(
+        self,
+        request_budget: RequestTokenBudget | None,
+        activated_names: set[str],
+    ) -> bool:
+        from ash.tools.filesystem import ReplaceFileEditsTool
+        from ash.tools.tool_search import SearchToolsTool
+
+        search_tool = self.tools.get("search_tools")
+        candidate = self.tools.get("replace_file_edits")
+        capabilities = _provider_capabilities(self.provider)
+        if (
+            request_budget is None
+            or request_budget.input_limit < 24_576
+            or (
+                capabilities.context_window is None
+                and capabilities.max_input_tokens is None
+            )
+            or type(search_tool) is not SearchToolsTool
+            or search_tool.threshold == 0
+            or len(self.tools) <= search_tool.threshold
+            or type(candidate) is not ReplaceFileEditsTool
+        ):
+            return False
+        return not (
+            self._contextual_edit_tool_is_suppressed()
+            and candidate.name not in activated_names
+        )
+
+    def _contextual_edit_tool_is_suppressed(self) -> bool:
+        turn_context = self.turn_context
+        if (
+            turn_context is None
+            or turn_context.turn_id != self._deferred_catalog_omitted_turn_id
+        ):
+            return False
+        recent_names = self._current_turn_provider_tool_names()
+        return "replace_file_edits" not in recent_names
+
+    def _current_turn_provider_tool_names(self) -> set[str]:
+        turn_context = self.turn_context
+        last_provider_tool_calls = self._last_provider_tool_calls
+        if turn_context is None or last_provider_tool_calls is None:
+            return set()
+        if last_provider_tool_calls[0] != turn_context.turn_id:
+            return set()
+        return set(last_provider_tool_calls[1])
+
+    def _remember_provider_tool_outcomes(
+        self,
+        tool_calls: list[dict[str, Any]],
+        declared_names: set[str],
+        terminal_records: list[ToolCallRecord],
+    ) -> None:
+        turn_context = self.turn_context
+        if turn_context is None:
+            self._last_provider_tool_calls = None
+            return
+        declared_calls = {
+            (call.get("call_id"), call.get("name"))
+            for call in tool_calls
+            if isinstance(call.get("call_id"), str)
+            and isinstance(call.get("name"), str)
+            and call["name"] in declared_names
+        }
+        names: set[str] = set()
+        for record in terminal_records:
+            name = record.tool_name
+            if (record.call_id, name) not in declared_calls:
+                continue
+            if name == "search_tools":
+                if (
+                    record.approved
+                    and record.dispatched
+                    and record.executed
+                    and record.success is True
+                ):
+                    names.add(name)
+            elif record.approved and record.dispatched:
+                names.add(name)
+        self._last_provider_tool_calls = (turn_context.turn_id, names)
 
     def _deferred_catalog_fallback(
         self,
@@ -5929,6 +6294,7 @@ class AshLoop:
         and approvals are not changed. Reuse the same schema snapshot so
         dynamic declarations are not evaluated a second time.
         """
+        from ash.tools.filesystem import ReplaceFileEditsTool
         from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES, SearchToolsTool
 
         search = self.tools.get("search_tools")
@@ -5953,19 +6319,7 @@ class AshLoop:
             return None
         # A just-completed discovery promises schemas on the next request.
         # Never immediately withdraw that promise to fit the window.
-        last_assistant = next(
-            (message for message in reversed(session.messages) if message.role == "assistant"),
-            None,
-        )
-        recent_calls = (
-            last_assistant.metadata.get("tool_calls", []) if last_assistant is not None else []
-        )
-        if not isinstance(recent_calls, list):
-            return None
-        recent_names = {
-            call["name"] for call in recent_calls
-            if isinstance(call, dict) and isinstance(call.get("name"), str)
-        }
+        recent_names = self._current_turn_provider_tool_names()
         if "search_tools" in recent_names:
             return None
         # A just-used optional tool may be needed to repair its failed action.
@@ -5974,6 +6328,9 @@ class AshLoop:
             ESSENTIAL_TOOL_NAMES | {"search_tools", "git_diff", "workspace_diff"} | recent_names
         )
         omitted = (set(tools) & search.activated_names) - preserve
+        if type(tools.get("replace_file_edits")) is ReplaceFileEditsTool:
+            if "replace_file_edits" not in preserve:
+                omitted.add("replace_file_edits")
         if not omitted:
             return None
         reduced = {name: tool for name, tool in tools.items() if name not in omitted}
@@ -6004,23 +6361,84 @@ class AshLoop:
         """
 
         budget = self._resolve_request_token_budget()
+        base_names = self._deferred_catalog_base_names(budget)
+        from ash.tools.filesystem import ReplaceFileEditsTool
+        from ash.tools.tool_search import SearchToolsTool
+
+        search = self.tools.get("search_tools")
+        already_activated = (
+            set(search.activated_names)
+            if type(search) is SearchToolsTool
+            else set()
+        )
+        required_names = base_names | (activated_names & already_activated)
+        required_tools = {
+            name: tool for name, tool in self.tools.items() if name in required_names
+        }
+        schema_payload, encoded_bytes, schema_entries = self._tool_schema_snapshot(
+            required_tools
+        )
+        prospective_names = set(required_names)
+        new_names = activated_names - prospective_names
+        for name, tool in self.tools.items():
+            if name not in new_names:
+                continue
+            item = self._provider_tool_schema_item(tool)
+            if item is None:
+                continue
+            encoded_bytes += (
+                _provider_tool_schema_item_size(item) + int(bool(schema_payload))
+            )
+            if encoded_bytes > MAX_PROVIDER_TOOL_SCHEMA_BYTES:
+                return False
+            schema_entries[name] = item
+            schema_payload.append(item)
+            prospective_names.add(name)
+        schema_payload = [
+            schema_entries[name]
+            for name in self.tools
+            if name in prospective_names and name in schema_entries
+        ]
+        candidate = self.tools.get("replace_file_edits")
+        promote_candidate = self._contextual_edit_tool_promotion_allowed(
+            budget, activated_names
+        )
+        schema_names = prospective_names
+        if (
+            promote_candidate
+            and type(candidate) is ReplaceFileEditsTool
+            and candidate.name not in schema_names
+        ):
+            item = self._provider_tool_schema_item(candidate)
+            assert item is not None
+            projected_bytes = (
+                encoded_bytes
+                + _provider_tool_schema_item_size(item)
+                + int(bool(schema_payload))
+            )
+            if projected_bytes <= MAX_PROVIDER_TOOL_SCHEMA_BYTES:
+                edit_name = candidate.name
+                projected_entries = dict(schema_entries)
+                projected_entries[edit_name] = item
+                projected_names = set(schema_names) | {edit_name}
+                projected_schema = [
+                    projected_entries[name]
+                    for name in self.tools
+                    if name in projected_names and name in projected_entries
+                ]
+                if self._contextual_edit_tool_fits(
+                    budget, base_names, activated_names, projected_schema
+                ):
+                    base_names.add(edit_name)
+                    schema_payload = projected_schema
         if budget is None:
             return True
-        from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES
-
-        base_names = ESSENTIAL_TOOL_NAMES | {"search_tools"}
-        base = {name: tool for name, tool in self.tools.items() if name in base_names}
-        visible = {
-            name: tool
-            for name, tool in self.tools.items()
-            if name in (base_names | activated_names)
-        }
-        base_tokens = self._estimate_tool_schema_tokens(
-            self._tool_schema_payload(base)
+        base_schema = self._filter_tool_schema_payload(schema_payload, base_names)
+        visible_schema = self._filter_tool_schema_payload(
+            schema_payload, base_names | activated_names
         )
-        full_tokens = self._estimate_tool_schema_tokens(
-            self._tool_schema_payload(visible)
-        )
+        base_tokens = self._estimate_tool_schema_tokens(base_schema)
+        full_tokens = self._estimate_tool_schema_tokens(visible_schema)
         share = max(1, (budget.input_limit - base_tokens) // 2)
         return (
             full_tokens - base_tokens
@@ -6038,26 +6456,39 @@ class AshLoop:
     ) -> list[dict[str, Any]]:
         """Snapshot the exact tool catalog exposed in one provider iteration."""
 
-        tools = self._provider_tools() if provider_tools is None else provider_tools
-        if not tools:
-            return []
-        if _provider_capabilities(self.provider).native_tools:
-            return self._tools_to_openai_format(tools)
-        result: list[dict[str, Any]] = []
-        encoded_bytes = 2
-        for tool in tools.values():
-            item = {
-                "name": validate_provider_tool_name(tool.name),
-                "description": getattr(tool, "description", ""),
-                "parameters": deepcopy(tool.json_schema()),
-            }
-            encoded_bytes = _checked_tool_schema_size(
-                encoded_bytes,
-                item,
-                has_previous=bool(result),
-            )
-            result.append(item)
-        return result
+        if provider_tools is None:
+            return self._provider_tool_snapshot()[1]
+        return self._tool_schema_snapshot(provider_tools)[0]
+
+    @staticmethod
+    def _provider_tool_schema_name(item: dict[str, Any]) -> str | None:
+        function = item.get("function")
+        if isinstance(function, dict) and isinstance(function.get("name"), str):
+            return function["name"]
+        name = item.get("name")
+        return name if isinstance(name, str) else None
+
+    @classmethod
+    def _provider_tool_schema_names(
+        cls, payload: list[dict[str, Any]]
+    ) -> set[str]:
+        return {
+            name
+            for item in payload
+            if (name := cls._provider_tool_schema_name(item)) is not None
+        }
+
+    @classmethod
+    def _filter_tool_schema_payload(
+        cls,
+        payload: list[dict[str, Any]],
+        names: set[str],
+    ) -> list[dict[str, Any]]:
+        return [
+            item
+            for item in payload
+            if cls._provider_tool_schema_name(item) in names
+        ]
 
     def _tool_schema_content(
         self,
@@ -6863,17 +7294,17 @@ class AshLoop:
                     "/restart-context with an explicit handoff."
                 )
         # Build OpenAI-format tools list for providers that support native tool_calls.
-        provider_tools = (
-            self._provider_tools() if provider_tools is None else provider_tools
-        )
+        if provider_tools is None:
+            provider_tools, snapshot_schema = self._provider_tool_snapshot()
+            if provider_tool_schema is None:
+                provider_tool_schema = snapshot_schema
+        elif provider_tool_schema is None:
+            provider_tool_schema = self._tool_schema_payload(provider_tools)
         native_protocol = _provider_capabilities(self.provider).native_tools
         openai_tools = None
         if provider_tools and native_protocol:
-            openai_tools = (
-                self._tools_to_openai_format(provider_tools)
-                if provider_tool_schema is None
-                else deepcopy(provider_tool_schema)
-            )
+            assert provider_tool_schema is not None
+            openai_tools = deepcopy(provider_tool_schema)
 
         parser = None if native_protocol else StreamingXMLParser()
         text_chunks: list[str] = []
@@ -7644,6 +8075,10 @@ class AshLoop:
             tool_calls = [
                 _normalize_native_tool_call(call) for call in native_tool_calls_from_api
             ]
+        else:
+            tool_calls = _normalize_xml_replace_file_edits_arguments(
+                tool_calls, provider_tools
+            )
         if not allow_tool_calls and tool_calls:
             raise ProviderCompletionError(
                 "tool-free model completion attempted a tool call"
@@ -7963,6 +8398,7 @@ class AshLoop:
         _tool_request_already_emitted: bool = False,
         _preapproved_record: ToolCallRecord | None = None,
         _approval_audit_already_recorded: bool = False,
+        _terminal_records: list[ToolCallRecord] | None = None,
     ) -> list[dict[str, Any]]:
         """Execute approved tool calls, gating each on the safety guard."""
 
@@ -8199,6 +8635,7 @@ class AshLoop:
                             if approved_records is not None
                             else None
                         ),
+                        _terminal_records=_terminal_records,
                         _approval_audit_already_recorded=(
                             approval_overrides is not None
                             and approved_records is not None
@@ -8414,6 +8851,7 @@ class AshLoop:
                     },
                     record,
                     defer_terminal_persistence=defer_terminal_persistence,
+                    terminal_records=_terminal_records,
                 )
                 if persist_tool_messages:
                     self._persist_deferred_tool_result(
@@ -8660,6 +9098,7 @@ class AshLoop:
                     },
                     record,
                     defer_terminal_persistence=defer_terminal_persistence,
+                    terminal_records=_terminal_records,
                 )
                 if persist_tool_messages:
                     self._persist_deferred_tool_result(
@@ -8741,6 +9180,7 @@ class AshLoop:
                             },
                             record,
                             defer_terminal_persistence=defer_terminal_persistence,
+                            terminal_records=_terminal_records,
                         )
                         if persist_tool_messages:
                             self._persist_deferred_tool_result(
@@ -9056,6 +9496,7 @@ class AshLoop:
                     record,
                     defer_terminal_persistence=defer_terminal_persistence,
                     archive_ambiguous_mcp_task=dispatched,
+                    terminal_records=_terminal_records,
                 )
                 if persist_tool_messages:
                     self._persist_deferred_tool_result(
@@ -9175,6 +9616,7 @@ class AshLoop:
                 },
                 record,
                 defer_terminal_persistence=defer_terminal_persistence,
+                terminal_records=_terminal_records,
                 archive_ambiguous_mcp_task=ambiguous,
             )
             if (
@@ -9254,12 +9696,15 @@ class AshLoop:
         record: ToolCallRecord,
         *,
         defer_terminal_persistence: bool,
+        terminal_records: list[ToolCallRecord] | None = None,
         archive_ambiguous_mcp_task: bool = False,
     ) -> dict[str, Any]:
         if defer_terminal_persistence:
             payload["_terminal_record"] = record.model_copy(deep=True)
             if archive_ambiguous_mcp_task:
                 payload["_archive_ambiguous_mcp_task"] = True
+        if terminal_records is not None:
+            terminal_records.append(record.model_copy(deep=True))
         return payload
 
     def _persist_unexecuted_tool_calls(
@@ -10518,7 +10963,11 @@ class AshLoop:
                     "provider request budget is unavailable for configured context"
                 )
             if provider_tools is None:
-                provider_tools = self._provider_tools()
+                provider_tools, snapshot_schema = self._provider_tool_snapshot(
+                    request_budget
+                )
+                if tool_schema_payload is None:
+                    tool_schema_payload = snapshot_schema
             if tool_schema_payload is None:
                 tool_schema_payload = self._tool_schema_payload(provider_tools)
             tool_schema_content = self._tool_schema_content(tool_schema_payload)
@@ -10649,7 +11098,10 @@ class AshLoop:
             messages[0]["content"] = f"{messages[0]['content']}\n\n{memory_section}"
         if not _provider_capabilities(self.provider).native_tools:
             if tool_schema_payload is None:
-                tool_schema_payload = self._tool_schema_payload(provider_tools)
+                if provider_tools is None:
+                    provider_tools, tool_schema_payload = self._provider_tool_snapshot()
+                else:
+                    tool_schema_payload = self._tool_schema_payload(provider_tools)
             tool_schema_content = self._tool_schema_content(tool_schema_payload)
             if tool_schema_content:
                 messages[0]["content"] = (
