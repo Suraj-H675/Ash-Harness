@@ -6003,8 +6003,12 @@ class AshLoop:
 
     # --- streaming & parsing ---------------------------------------------
 
-    def _provider_tool_schema_item(self, tool: Any) -> dict[str, Any] | None:
-        if _provider_capabilities(self.provider).native_tools:
+    def _provider_tool_schema_item(
+        self, tool: Any, *, native: bool | None = None
+    ) -> dict[str, Any] | None:
+        if native is None:
+            native = _provider_capabilities(self.provider).native_tools
+        if native:
             if not hasattr(tool, "name") or not hasattr(tool, "description"):
                 return None
             schema = deepcopy(tool.json_schema()) if hasattr(tool, "json_schema") else {}
@@ -6023,13 +6027,13 @@ class AshLoop:
         }
 
     def _tool_schema_snapshot(
-        self, tools: dict[str, Any]
+        self, tools: dict[str, Any], *, native: bool | None = None
     ) -> tuple[list[dict[str, Any]], int, dict[str, dict[str, Any]]]:
         payload: list[dict[str, Any]] = []
         entries: dict[str, dict[str, Any]] = {}
         encoded_bytes = 2
         for name, tool in tools.items():
-            item = self._provider_tool_schema_item(tool)
+            item = self._provider_tool_schema_item(tool, native=native)
             if item is None:
                 continue
             encoded_bytes = _checked_tool_schema_size(
@@ -6041,7 +6045,7 @@ class AshLoop:
 
     def _tools_to_openai_format(self, tools: dict[str, Any]) -> list[dict[str, Any]]:
         """Convert Ash tools dict to OpenAI tools format for API tool calling."""
-        return self._tool_schema_snapshot(tools)[0]
+        return self._tool_schema_snapshot(tools, native=True)[0]
 
     def _provider_tools(self) -> dict[str, BaseTool]:
         return self._provider_tool_snapshot()[0]
