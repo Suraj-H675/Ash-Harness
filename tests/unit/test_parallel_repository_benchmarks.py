@@ -203,6 +203,51 @@ def test_batch_and_pair_refuse_unapproved_model_dispatch_before_any_effect(
     assert not called
 
 
+@pytest.mark.parametrize("repetition", [1, 2])
+def test_final_cohort_refuses_either_engine_order_before_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repetition: int,
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("final-cohort refusal must precede readiness and engine dispatch")
+
+    monkeypatch.setattr(batch_runner, "preflight_plain_codex_readiness", unexpected)
+    monkeypatch.setattr(batch_runner, "prepare_pair_source", unexpected)
+    with pytest.raises(ValueError, match="Final cohort unavailable.*provenance"):
+        run_pair(
+            "h11-chunk-footer", repetition, tmp_path, 170, 32768,
+            invoke=unexpected, authorize_model_trial=True, final_cohort=True,
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_final_cohort_batch_and_cli_refuse_before_credentials_or_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("final-cohort refusal must precede readiness, auth and worker startup")
+
+    monkeypatch.setattr(batch_runner, "run_pair", unexpected)
+    monkeypatch.setattr(batch_runner, "preflight_plain_codex_readiness", unexpected)
+    monkeypatch.setattr(batch_runner, "refresh_existing_chatgpt_access", unexpected)
+    root = tmp_path / "final-evidence"
+    with pytest.raises(ValueError, match="Final cohort unavailable.*provenance"):
+        run_batch(
+            ["h11-chunk-footer"], 1, 1, root, 170, 32768,
+            authorize_model_trial=True, final_cohort=True,
+        )
+    monkeypatch.setattr(
+        sys, "argv", [
+            "parallel_repository_benchmarks.py", "--task", "h11-chunk-footer",
+            "--evidence-root", str(root), "--authorize-model-trial", "--final-cohort",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        batch_runner.main()
+    assert error.value.code == 2
+    assert "Final cohort unavailable" in capsys.readouterr().err
+    assert not root.exists()
+
+
 def test_offline_fixture_blocks_pair_batch_and_cli_before_readiness(tmp_path, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("offline fixture must not access readiness or dispatch")
@@ -525,6 +570,7 @@ def test_pair_alternates_order_and_validates_external_receipts(
     assert report["timing_available"] is True
     assert report["fully_controlled"] is False
     assert report["score_eligible"] is True
+    assert report["final_cohort_admitted"] is False
     assert report["preflight_verified"] is None
     assert report["host_connector_isolation_verified"] is True
     assert report["host_connector_disable_method"] == (

@@ -987,7 +987,9 @@ def run_task(
                 "host_connector_disabled_features"
             ),
             "native_binary_sha256": invocation.get("native_binary_sha256"),
+            # Legacy operational scoring does not verify final-cohort admission.
             "score_eligible": score_eligible,
+            "final_cohort_admitted": False,
             "skill_stack_isolated_verified": False,
             "native_binary_direct": invocation["native_binary_direct"],
             "isolated_codex_home": invocation["isolated_codex_home"],

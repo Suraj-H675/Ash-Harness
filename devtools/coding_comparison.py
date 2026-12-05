@@ -712,6 +712,8 @@ def compare(ash_dir: Path, codex_dir: Path) -> dict[str, Any]:
         "comparison_caveats": comparison_caveats,
         "comparison_verified": comparison_verified,
         "score_eligible": comparison_verified,
+        # This reporter reconciles post-run operational receipts only.
+        "final_cohort_admitted": False,
         "requested_model_effort_match": requested_model_effort_match,
         "requested_model": ash_model if requested_model_effort_match else None,
         "requested_effort": ash_effort if requested_model_effort_match else None,

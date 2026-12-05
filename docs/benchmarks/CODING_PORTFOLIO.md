@@ -715,6 +715,12 @@ relaxed and that non-runnable task was not added to the tracked portfolio.
    balanced ordering for latency comparison, not concurrent-load rankings.
    Synthetic fixtures currently have an **Ash-only** runner; do not invent
    matched Codex results or equate local-Qwen runs with GPT-6 Luna trials.
+   The existing `score_eligible` field applies to operational comparisons,
+   not final-cohort admission. Such results report `final_cohort_admitted: false`.
+   The paired runner's `--final-cohort` option stops before authentication,
+   evidence creation, or either engine launch: there is no supported
+   pre-dispatch attestation of the actual authenticated Codex invocation's
+   effective configuration and complete immutable skill provenance.
 4. **Cluster failure modes:** infrastructure/routing; task understanding;
    discovery and redundant inspection; editing; authorization and side-effect
    boundaries; verification; context/recovery; finalization. Prioritize a

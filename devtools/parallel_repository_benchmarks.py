@@ -4,6 +4,7 @@ Each pair runs its engines sequentially, but distinct pairs may overlap.
 Parallel batches are for correctness and throughput, NOT controlled latency
 ranking: concurrent provider load can change either engine's response time.
 No supervisory model is given access to the tasks or hidden oracle sources.
+Operational comparison results do not establish final-cohort admission.
 """
 
 from __future__ import annotations
@@ -41,7 +42,19 @@ from repository_benchmark import (
 ROOT = Path(__file__).resolve().parents[1]
 MAX_PARALLEL = 2  # Conserve local RAM and avoid an unbounded provider flood.
 MAX_PAIRS = 6
+FINAL_COHORT_UNAVAILABLE = (
+    "Final cohort unavailable: this runner cannot attest the exact authenticated "
+    "Codex invocation's effective configuration and immutable skill provenance "
+    "before dispatch; neither engine was launched."
+)
 Invoke = Callable[[list[str], Path], int]
+
+
+def _require_operational_mode(final_cohort: bool) -> None:
+    # Do not accept operator consent, flags, or post-run evidence as a substitute
+    # for a trusted pre-dispatch witness bound to the actual invocation.
+    if final_cohort:
+        raise ValueError(FINAL_COHORT_UNAVAILABLE)
 
 
 def invoke_runner(argv: list[str], evidence: Path) -> int:
@@ -121,7 +134,9 @@ def run_pair(
     invoke: Invoke = invoke_runner,
     order_offset: int = 0,
     authorize_model_trial: bool = False,
+    final_cohort: bool = False,
 ) -> dict[str, Any]:
+    _require_operational_mode(final_cohort)
     if TASKS[task].offline_only:
         raise ValueError("repository scenario is qualified for offline preflight only")
     if not authorize_model_trial:
@@ -152,6 +167,7 @@ def run_pair(
                     "failure_type": type(exc).__name__,
                     "runner_exit_codes": {},
                     "comparison_verified": False, "score_eligible": False,
+                    "final_cohort_admitted": False,
                     "fully_controlled": False,
                 }
                 if isinstance(exc, PinnedSourceError):
@@ -202,6 +218,7 @@ def run_pair(
         "comparison_verified": False,
         "fully_controlled": False,
         "score_eligible": False,
+        "final_cohort_admitted": False,
         "preflight_verified": None,
         "host_connector_isolation_verified": None,
         "host_connector_disable_method": None,
@@ -320,7 +337,9 @@ def run_batch(
     *,
     invoke: Invoke = invoke_runner,
     authorize_model_trial: bool = False,
+    final_cohort: bool = False,
 ) -> dict[str, Any]:
+    _require_operational_mode(final_cohort)
     if parallel not in (1, 2) or not 1 <= repeats <= 3:
         raise ValueError("parallel workers and repetition count exceed bounds")
     if len(tasks) * repeats > MAX_PAIRS:
@@ -358,6 +377,7 @@ def run_batch(
     results.sort(key=lambda entry: (entry["task"], entry["repetition"]))
     batch = {
         "schema_version": 1,
+        "final_cohort_admitted": False,
         "model_requested": "gpt-6-luna",
         "effort_requested": "xhigh",
         "context_requested": context,
@@ -399,11 +419,20 @@ def main() -> int:
     parser.add_argument("--context-tokens", type=int, default=32768)
     parser.add_argument("--evidence-root", type=Path)
     parser.add_argument(
+        "--final-cohort",
+        action="store_true",
+        help="Request strict cohort admission (currently refused before either engine launches)",
+    )
+    parser.add_argument(
         "--authorize-model-trial",
         action="store_true",
         help="Explicitly authorize model inference for every pair in this batch",
     )
     args = parser.parse_args()
+    try:
+        _require_operational_mode(args.final_cohort)
+    except ValueError as error:
+        parser.error(str(error))
     os.umask(0o077)
     if any(TASKS[t].offline_only for t in args.task):
         parser.error("repository scenario is qualified for offline preflight only")
@@ -447,6 +476,7 @@ def main() -> int:
         parser.error("invalid scenario configuration or private evidence path")
     print(json.dumps({
         "evidence_root": str(root),
+        "final_cohort_admitted": False,
         "parallel_pairs": report["parallel_pairs"],
         "sequential_pair_execution": report["sequential_pair_execution"],
         "uncontended_latency_mode": report["uncontended_latency_mode"],

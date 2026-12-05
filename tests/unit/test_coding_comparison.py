@@ -122,7 +122,12 @@ def test_comparison_separates_correct_code_from_terminal_completion(
     tmp_path: Path,
 ) -> None:
     ash, codex = _evidence(tmp_path)
+    grade_path = codex / "grade.json"
+    grade = json.loads(grade_path.read_text())
+    grade["final_cohort_admitted"] = True
+    grade_path.write_text(json.dumps(grade))
     report = comparison.compare(ash, codex)
+    assert report["final_cohort_admitted"] is False
     assert report["requested_model_effort_match"] is True
     assert report["ash"]["scored_pass"] is True
     assert report["codex"]["correct_source"] is True

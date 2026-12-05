@@ -1072,6 +1072,8 @@ def test_r17_codex_fake_grade_accepts_one_semantic_source_repair(
         authorize_model_trial=True,  # mock executor only; no model call
     )
     assert result["passed"] is (not late_edit)
+    assert result["score_eligible"] is True
+    assert result["final_cohort_admitted"] is False
     assert result["observed_edit_after_passing_test"] is late_edit
     assert result["verification_order_version"] == 1
     assert result["verification_freshness"] == ("observed_stale" if late_edit else "unknown")
