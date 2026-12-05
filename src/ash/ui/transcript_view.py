@@ -257,9 +257,11 @@ class TranscriptView(UIControl):
                 and isinstance(metadata, dict)
                 and metadata.get("type") in ("tool.output", "tool.output.tail")
             )
+            # Explicit command results are content, not background status.
+            is_command_output = entry.kind == "status" and entry.title == "output"
             content_style = (
                 "class:assistant-body"
-                if is_tool_output
+                if is_tool_output or is_command_output
                 else "class:transcript-body"
             )
             content_lines = entry.content.split("\n") or [""]

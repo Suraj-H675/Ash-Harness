@@ -1585,7 +1585,7 @@ def test_live_catalog_refresh_renders_discovered_and_static_models() -> None:
     assert "Live:" in rendered
     assert "openai/discovered-a (current)" in rendered
     assert "openai/discovered-b" in rendered
-    assert "Available models:" in rendered
+    assert rendered.count("Available models:") == 1
 
 
 def test_live_catalog_refresh_reports_failure_without_losing_static_catalog() -> None:
@@ -1596,6 +1596,7 @@ def test_live_catalog_refresh_reports_failure_without_losing_static_catalog() ->
     rendered = render_model_catalog_refresh(config, [], error="offline")
 
     assert "Live discovery unavailable: offline" in rendered
+    assert rendered.count("Available models:") == 1
     assert "claude-sonnet-5-5" in rendered
 
 

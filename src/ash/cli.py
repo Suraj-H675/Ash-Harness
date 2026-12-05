@@ -353,6 +353,7 @@ def _render_model_list(
     *,
     numbered: bool = False,
     discovered: list[str] | None = None,
+    include_heading: bool = True,
 ) -> str:
     """Render known models for interactive or machine-independent display."""
     from ash.providers.registry import configured_model_capabilities
@@ -363,11 +364,11 @@ def _render_model_list(
     except ValueError:
         current_provider, current_model = "anthropic", config.model
 
-    lines = ["Available models:"]
+    lines = ["Available models:"] if include_heading else []
     number = 0
     for prov, models in _grouped_model_catalog(config, discovered).items():
         display_provider = terminal_safe_text(prov.capitalize(), single_line=True)
-        lines.append(f"\n{display_provider}:")
+        lines.append(f"\n{display_provider}:" if lines else f"{display_provider}:")
         for model in models:
             number += 1
             marker = (
@@ -881,7 +882,7 @@ def render_model_catalog_refresh(
                 "  Bedrock entries are discovery candidates; use ash providers test "
                 "to verify Runtime Chat Completions compatibility."
             )
-    lines.extend(["", _render_model_list(config)])
+    lines.extend(["", _render_model_list(config, include_heading=False)])
     return "\n".join(lines)
 
 
@@ -3518,7 +3519,7 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                 )
                 continue
             refresh = arguments == ["--refresh"]
-            lines = ["Available models:", _render_model_list(config)]
+            lines = [_render_model_list(config)]
             custom_models = [
                 model
                 for model in _configured_model_catalog(config)

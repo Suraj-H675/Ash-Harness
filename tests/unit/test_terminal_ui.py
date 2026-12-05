@@ -1361,6 +1361,23 @@ def test_terminal_ui_renders_tool_output_with_distinct_transcript_style() -> Non
     assert ("class:transcript-body", "Completed · exit code 0") in outcome_row
 
 
+def test_terminal_ui_keeps_command_output_readable_without_brightening_status() -> None:
+    from ash.ui.transcript_view import TranscriptView
+
+    ui = TerminalUI(console=Console(file=StringIO(), force_terminal=False))
+    ui.bind_prompt_surface(lambda: None)
+    ui.write_output("Available models:\n  llama3 [local]")
+    ui.write_status("Background status")
+    view = TranscriptView(ui.transcript)
+    content = view.create_content(80, 12)
+    fragments = [
+        fragment for index in range(content.line_count) for fragment in content.get_line(index)
+    ]
+
+    assert ("class:assistant-body", "  llama3 [local]") in fragments
+    assert ("class:transcript-body", "Background status") in fragments
+
+
 def test_tool_lifecycle_summary_uses_only_explicit_safe_facts() -> None:
     output = StringIO()
     ui = TerminalUI(console=Console(file=output, force_terminal=False))
