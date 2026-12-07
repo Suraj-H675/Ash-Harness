@@ -556,9 +556,13 @@ Keep examples consistent with real commands and public APIs.
 
 ## 16. Commits and pushes
 
-Do not commit or push merely because files were modified.
-
-Commit and push only when the active task or user instructions call for it.
+Work on canonical main by default for a single writer. Routine independently reviewed,
+locally verified changes may be committed and fast-forward pushed directly to
+main under the standing project authorization. Verify the remote ref and
+ancestry before pushing. Isolate only for a concrete reason (overlapping
+owner changes, parallel writers, unsafe ancestry, risky trials or mandatory
+branch protection). Never bypass repository rules. Do not commit or push
+merely because files were modified, and do not include unrelated work.
 
 When commits are required:
 
@@ -581,8 +585,8 @@ When pushing and hosted CI monitoring are part of the task:
 2. stage only the intended files;
 3. inspect the final staged diff;
 4. commit the batch;
-5. push it to the current intended branch;
-6. monitor hosted CI to completion;
+5. push it to main by default (or the required review branch);
+6. monitor required hosted CI on the exact published SHA to completion;
 7. investigate any CI regression;
 8. fix and re-verify regressions before continuing to the next grouped batch.
 
