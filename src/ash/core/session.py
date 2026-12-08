@@ -4381,10 +4381,11 @@ class SessionStore:
             params.append(normalize_project_path(project_path))
         if query:
             clauses.append(
-                "(s.title LIKE ? OR s.session_id LIKE ? OR s.context_summary LIKE ?)"
+                "(instr(lower(s.title), lower(?)) > 0 "
+                "OR instr(lower(s.session_id), lower(?)) > 0 "
+                "OR instr(lower(s.context_summary), lower(?)) > 0)"
             )
-            pattern = f"%{query}%"
-            params.extend((pattern, pattern, pattern))
+            params.extend((query, query, query))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         # A session can have durable work even before its first message (for

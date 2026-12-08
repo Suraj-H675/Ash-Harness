@@ -889,7 +889,10 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
     sessions_parser.add_argument(
         "--handoff", help="User-authored handoff text for sessions restart-context",
     )
-    sessions_parser.add_argument("--query", default="")
+    sessions_parser.add_argument(
+        "--query", default="",
+        help="Literal title, session ID, or summary substring for list; transcript terms for search",
+    )
     sessions_parser.add_argument("--limit", type=int, default=20)
     sessions_parser.add_argument(
         "--after-sequence", type=int, default=0,

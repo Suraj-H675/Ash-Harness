@@ -338,6 +338,34 @@ def test_sessions_cli_filters_query_and_all_projects(
     ]
 
 
+@pytest.mark.parametrize(
+    ("query", "matching", "unrelated"),
+    [
+        ("parse_json", "Repair Parse_JSON", "Repair parseXjson"),
+        ("90%", "Coverage 90% achieved", "Coverage 900 lines"),
+        ("_", "One_under", "No underscore"),
+        ("x!_%", "Literal x!_% token", "Literal x!AZ token"),
+    ],
+)
+def test_sessions_list_queries_are_literal_substrings(
+    tmp_path: Path, monkeypatch, capsys, query: str, matching: str, unrelated: str
+) -> None:
+    db_dir = tmp_path / "db"
+    store = SessionStore(db_dir / "sessions.db")
+    wanted = store.create_session(str(tmp_path))
+    store.save_context_summary(wanted.session_id, matching)
+    newer = store.create_session(str(tmp_path))
+    store.rename_session(newer.session_id, unrelated)
+    monkeypatch.chdir(tmp_path)
+
+    assert main([
+        "--db-directory", str(db_dir), "sessions", "list",
+        "--query", query, "--limit", "1", "--json",
+    ]) == 0
+    results = json.loads(capsys.readouterr().out)["sessions"]
+    assert [result["session_id"] for result in results] == [wanted.session_id]
+
+
 def test_sessions_cli_searches_current_project_transcript_content(
     tmp_path: Path,
     monkeypatch,
