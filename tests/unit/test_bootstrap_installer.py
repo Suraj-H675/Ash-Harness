@@ -94,7 +94,11 @@ def test_bootstrap_uses_managed_python_when_system_python_is_missing(
         bin_dir / "uv",
         f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {log}\n",
     )
-    _write_executable(bin_dir / "curl", "#!/bin/sh\nprintf '#!/bin/sh\\nexit 0\\n'\n")
+    # The fixture already has uv, so its installer should never be requested.
+    _write_executable(
+        bin_dir / "curl",
+        '#!/bin/sh\n: > "$HOME/requested-uv-installer"\nprintf "exit 23\\n"\n',
+    )
     for name in ("sh", "dirname"):
         resolved = shutil.which(name)
         assert resolved is not None
@@ -108,6 +112,7 @@ def test_bootstrap_uses_managed_python_when_system_python_is_missing(
         env={"HOME": str(home), "PATH": str(bin_dir)},
     )
 
+    assert not (home / "requested-uv-installer").exists()
     assert completed.returncode == 0, completed.stderr
     assert log.read_text(encoding="utf-8").splitlines() == [
         "run", "--python", "3.14", "--no-project", "python", "-I", "-",

@@ -36,7 +36,8 @@ done
 uv_cmd="$(command -v uv 2>/dev/null || true)"
 pipx_cmd="$(command -v pipx 2>/dev/null || true)"
 
-if [ -z "$python_cmd" ] || { [ -z "$uv_cmd" ] && [ -z "$pipx_cmd" ]; }; then
+# An existing uv can run the bootstrap with managed Python even without a system interpreter.
+if [ -z "$uv_cmd" ] && { [ -z "$python_cmd" ] || [ -z "$pipx_cmd" ]; }; then
   printf '%s\n' "Preparing Ash's runtime..."
   curl --proto '=https' --tlsv1.2 -LsSf "$uv_installer" | UV_INSTALL_DIR="$HOME/.local/bin" sh
   uv_cmd="$(command -v uv 2>/dev/null || true)"
