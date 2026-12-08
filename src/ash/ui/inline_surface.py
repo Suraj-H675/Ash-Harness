@@ -1043,7 +1043,9 @@ class InlinePromptSurface:
             del event
             future = self._picker_future
             if self._picker is not None and future is not None and not future.done():
-                future.set_result(self._picker.accept())
+                selected = self._picker.accept()
+                if selected is not None:
+                    future.set_result(selected)
 
         @bindings.add("escape", filter=picker_active, eager=True)
         def picker_escape(event) -> None:

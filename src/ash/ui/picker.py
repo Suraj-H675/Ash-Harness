@@ -231,6 +231,7 @@ class FilterPicker:
         self.application.invalidate()
 
     def accept(self) -> str | None:
+        """Return the selected row, or None to keep an unmatched filter open."""
         return self._selected_option_value()
 
     def clear_filter(self) -> bool:
@@ -403,7 +404,9 @@ class FilterPicker:
 
         @bindings.add("enter", eager=True)
         def accept(event: Any) -> None:
-            event.app.exit(result=self.accept())
+            selected = self.accept()
+            if selected is not None:
+                event.app.exit(result=selected)
 
         @bindings.add("escape", eager=True)
         def escape(event: Any) -> None:

@@ -18,6 +18,7 @@ import ash.ui.history as history_module
 import ash.ui.prompt as prompt_module
 from ash.repo.parser import Symbol
 from ash.ui.input_signals import PromptInterrupted
+from ash.ui.picker import FilterPicker, PickerOption
 from ash.ui.prompt import AshCompleter, PromptChoice, PromptInput
 from ash.ui.transcript import Transcript
 
@@ -289,6 +290,45 @@ async def test_sgr_wheel_scrolls_transcript_without_editing_input_or_history(
         pipe.send_text("hello\r")
         assert await pending == "hello"
         await prompt.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedded", [False, True], ids=["setup", "inline"])
+async def test_enter_on_unmatched_filter_leaves_picker_open_for_correction(
+    tmp_path: Path,
+    cursor_ui: None,
+    embedded: bool,
+) -> None:
+    with create_pipe_input() as pipe:
+        output = DummyOutput()
+        picker = FilterPicker(
+            "Choose a provider",
+            [PickerOption("cloud", "Cloud route"), PickerOption("local", "Local runtime")],
+            input=pipe,
+            output=output,
+        )
+        prompt = PromptInput(
+            input_stream=TtyStringIO(),
+            history_path=tmp_path / "history",
+            input=pipe,
+            output=output,
+        )
+        try:
+            if embedded:
+                assert prompt._surface is not None
+                await prompt._surface.start()
+                selection = asyncio.create_task(prompt.pick(picker))
+                # Let pick() attach the filter to the already-running app.
+                await asyncio.sleep(0)
+            else:
+                selection = asyncio.create_task(picker.run_async())
+
+            # "locax" has no matches. Enter must not turn it into Back/Cancel.
+            # Backspace and "l" fix the same filter, then Enter selects Local.
+            pipe.send_bytes(b"locax\r\x7fl\r")
+            assert await asyncio.wait_for(selection, timeout=2) == "local"
+        finally:
+            await prompt.aclose()
 
 
 @pytest.mark.asyncio
