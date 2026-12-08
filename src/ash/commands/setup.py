@@ -608,7 +608,7 @@ def setup_model_provider(config, *, quick: bool = False) -> SetupOutcome:
 
 def _print_inference_verification_guidance() -> None:
     print(
-        "Route configuration is saved; setup does not make a billable model "
+        "Effective route configuration validated; setup does not make a billable model "
         "completion request."
     )
     print(

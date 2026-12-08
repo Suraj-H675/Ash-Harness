@@ -42,7 +42,8 @@ PROVIDER_ENV_KEYS = (
 
 
 def _setup_process(
-    tmp_path: Path, extra_env: dict[str, str]
+    tmp_path: Path, extra_env: dict[str, str],
+    args: tuple[str, ...] = ("setup", "--non-interactive"),
 ) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     for key in (*PROVIDER_ENV_KEYS, "ASH_MODEL", "ASH_PROVIDER"):
@@ -58,7 +59,7 @@ def _setup_process(
         }
     )
     return subprocess.run(
-        [sys.executable, "-m", "ash", "setup", "--non-interactive"],
+        [sys.executable, "-m", "ash", *args],
         cwd=tmp_path,
         env=environment,
         text=True,
@@ -141,6 +142,9 @@ def test_noninteractive_setup_accepts_preconfigured_fresh_process(
     assert result.returncode == 0, result.stderr
     assert f"Ash is configured for {expected_model}." in result.stdout
     assert "doctor --connect" in result.stdout
+    assert "Effective route configuration validated" in result.stdout
+    assert "saved" not in result.stdout.lower()
+    assert not (tmp_path / "home" / ".ash").exists()
 
 
 def test_noninteractive_setup_fails_cleanly_without_credentials(tmp_path: Path) -> None:
@@ -153,3 +157,27 @@ def test_noninteractive_setup_fails_cleanly_without_credentials(tmp_path: Path) 
     assert "authentication/configuration" in result.stderr
     assert "local runtime" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_noninteractive_setup_does_not_persist_environment_route(tmp_path: Path) -> None:
+    model = "vllm/feedback-fixture"
+    result = _setup_process(tmp_path, {"ASH_MODEL": model})
+    assert result.returncode == 0, result.stderr
+    assert "Effective route configuration validated" in result.stdout
+    assert not (tmp_path / "home" / ".ash").exists()
+    readback = _setup_process(tmp_path, {}, ("config", "explain"))
+    assert readback.returncode == 0, readback.stderr
+    assert model not in readback.stdout
+
+
+def test_noninteractive_setup_preserves_persistent_route(tmp_path: Path) -> None:
+    config = tmp_path / "home" / ".ash" / "ash.toml"
+    config.parent.mkdir(parents=True)
+    original = b'model = "vllm/persistent-fixture"\nmax_turn_iterations = 17\n'
+    config.write_bytes(original)
+    result = _setup_process(tmp_path, {})
+    assert result.returncode == 0, result.stderr
+    assert "vllm/persistent-fixture" in result.stdout
+    assert "Effective route configuration validated" in result.stdout
+    assert "saved" not in result.stdout.lower()
+    assert config.read_bytes() == original
