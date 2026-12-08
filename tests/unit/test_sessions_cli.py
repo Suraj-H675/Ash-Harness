@@ -28,6 +28,7 @@ from ash.commands.sessions import (
 from ash.core.checkpoints import recover_interrupted_turns
 from ash.core.session import (
     Message,
+    SessionResolutionError,
     SessionStore,
     SessionSummary,
     ToolCallRecord,
@@ -817,6 +818,51 @@ def test_invalid_explicit_resume_does_not_delete_expired_sessions(
 
     assert main(["--db-directory", str(tmp_path / "db"), *selection_args]) != 0
     assert all(store.session_exists(session.session_id) for session in sessions)
+
+
+def test_session_activity_finds_unicode_title_only_in_current_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "db"
+    store = SessionStore(db / "sessions.db")
+    target = store.create_session(str(tmp_path))
+    unaccented = store.create_session(str(tmp_path))
+    foreign = store.create_session(str(tmp_path / "other"))
+    store.rename_session(target.session_id, "Équipe Straße")
+    store.rename_session(unaccented.session_id, "Equipe Strasse")
+    store.rename_session(foreign.session_id, "ÉQUIPE STRASSE")
+
+    result = main(
+        ["--db-directory", str(db), "sessions", "activity", "--session", "équipe strasse", "--json"]
+    )
+
+    assert result == 0
+    assert json.loads(capsys.readouterr().out)["session_id"] == target.session_id
+
+
+def test_startup_resume_does_not_fork_a_wrong_unicode_title_match(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions.db")
+    first = store.create_session(str(tmp_path))
+    second = store.create_session(str(tmp_path))
+    store.rename_session(first.session_id, "Straße")
+    store.rename_session(second.session_id, "STRASSE")
+
+    with pytest.raises(SessionResolutionError, match="ambiguous"):
+        asyncio.run(
+            select_startup_session(
+                store, project_path=str(tmp_path), resume="strasse", fork_session=True
+            )
+        )
+
+    assert {s.session_id for s in store.list_sessions(project_path=str(tmp_path))} == {
+        first.session_id,
+        second.session_id,
+    }
+    selected = asyncio.run(
+        select_startup_session(store, project_path=str(tmp_path), resume=first.session_id)
+    )
+    assert selected.session_id == first.session_id
 
 
 def test_startup_resume_supports_name_and_fork(tmp_path: Path) -> None:

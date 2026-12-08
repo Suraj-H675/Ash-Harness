@@ -4666,6 +4666,14 @@ class SessionStore:
             if exact is not None:
                 row = exact
             else:
+                # SQLite NOCASE only folds ASCII; that can silently pick one of
+                # two case-equivalent Unicode titles instead of refusing ambiguity.
+                conn.create_function(
+                    "ash_title_casefold",
+                    1,
+                    lambda value: value.casefold() if isinstance(value, str) else None,
+                    deterministic=True,
+                )
                 rows = conn.execute(
                     """
                     SELECT s.session_id, s.project_path, s.title, s.created_at,
@@ -4675,12 +4683,12 @@ class SessionStore:
                            s.fork_message_count, s.branch_name, s.depth
                     FROM sessions s
                     LEFT JOIN messages m ON m.session_id = s.session_id
-                    WHERE s.project_key = ? AND s.title = ? COLLATE NOCASE
+                    WHERE s.project_key = ? AND ash_title_casefold(s.title) = ?
                     GROUP BY s.session_id
                     ORDER BY updated_at DESC
                     LIMIT 2
                     """,
-                    (project_key, normalized_reference),
+                    (project_key, normalized_reference.casefold()),
                 ).fetchall()
                 if len(rows) > 1:
                     raise SessionResolutionError(
