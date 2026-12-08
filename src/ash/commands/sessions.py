@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 
 from ash.core.activity import summarize_operational_events
 from ash.core.redaction import redact_text, redact_value
@@ -16,6 +18,7 @@ from ash.core.session import (
     SessionStore,
     SessionSummary,
     StoredRuntimeEvent,
+    normalize_session_search_query,
 )
 from ash.ui.safe_text import terminal_safe_text
 
@@ -62,6 +65,33 @@ def parse_session_retention_days(raw: str) -> int:
     return retention_days
 
 
+def _search_picker_sessions(
+    store: SessionStore, project_path: str, query: str
+) -> tuple[SessionSummary, ...]:
+    metadata = store.list_sessions(project_path=project_path, query=query, limit=50)
+    # A valid title can exceed transcript search's separate query bounds.
+    try:
+        transcript_query = normalize_session_search_query(query)
+    except ValueError:
+        return tuple(metadata)
+    try:
+        transcript = store.search_session_summaries(
+            project_path=project_path, query=transcript_query, limit=50
+        )
+    except sqlite3.OperationalError as exc:
+        # Only a missing optional FTS index leaves the metadata result sufficient.
+        # Do not turn I/O, schema, or summary-hydration errors into a success.
+        if (
+            exc.args != ("no such table: messages_fts",)
+            or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR
+        ):
+            raise
+        return tuple(metadata)
+    return tuple(
+        {item.session_id: item for item in (*metadata, *transcript)}.values()
+    )
+
+
 async def pick_session(
     store: SessionStore,
     *,
@@ -71,7 +101,7 @@ async def pick_session(
     theme: str = "dark",
     no_color: bool = False,
 ) -> str | None:
-    """Open the metadata-only session picker for one project."""
+    """Open the session picker for one project."""
 
     from ash.ui.session_picker import SessionPicker
 
@@ -83,19 +113,10 @@ async def pick_session(
     if not sessions:
         raise ValueError("no sessions found in this project")
 
-    def search_sessions(query: str) -> tuple[SessionSummary, ...]:
-        metadata = store.list_sessions(project_path=project_path, query=query, limit=50)
-        transcript = store.search_session_summaries(
-            project_path=project_path, query=query, limit=50
-        )
-        return tuple(
-            {item.session_id: item for item in (*metadata, *transcript)}.values()
-        )
-
     return await SessionPicker(
         sessions,
         load_preview=store.load_session_preview,
-        search_sessions=search_sessions,
+        search_sessions=partial(_search_picker_sessions, store, project_path),
         initial_query=initial_query,
         theme=theme,
         no_color=no_color,

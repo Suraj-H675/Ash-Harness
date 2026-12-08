@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
@@ -13,6 +15,7 @@ from prompt_toolkit.output import DummyOutput
 
 from ash.cli import main
 from ash.commands.sessions import (
+    _search_picker_sessions,
     list_session_summaries,
     parse_session_retention_days,
     pick_session,
@@ -89,6 +92,67 @@ async def test_pick_session_can_select_old_project_scoped_transcript_match(
         pipe.send_text(f"{query}\r")
 
         assert await pending == archived.session_id
+
+
+@pytest.mark.parametrize("unavailable_index", [False, True], ids=["long-title", "missing-index"])
+def test_picker_finds_title_outside_recent_list_without_transcript_results(
+    tmp_path: Path, unavailable_index: bool
+) -> None:
+    title = (
+        "Fix duplicate rows"
+        if unavailable_index
+        else (
+            "Fix the wrong editor cursor when opening a project with a blank workspace "
+            "and returning to the last tab in the window"
+        )
+    )
+    project = str(tmp_path / "project")
+    store = SessionStore(tmp_path / "sessions.db")
+    target = store.create_session(project)
+    store.rename_session(target.session_id, title)
+    newer = store.create_session(project)
+    foreign = store.create_session(str(tmp_path / "other-project"))
+    store.rename_session(foreign.session_id, title)
+    assert store.list_sessions(project_path=project, limit=1)[0].session_id == newer.session_id
+
+    if unavailable_index:
+        # This fixture owns its database. Remove only the optional transcript index.
+        with closing(store.open_connection()) as conn, conn:
+            conn.execute("DROP TABLE messages_fts")
+        with pytest.raises(sqlite3.OperationalError, match="no such table: messages_fts"):
+            store.search_session_summaries(project_path=project, query=title)
+    else:
+        with pytest.raises(ValueError, match="terms"):
+            store.search_session_summaries(project_path=project, query=title)
+
+    matches = _search_picker_sessions(store, project, title)
+    assert [match.session_id for match in matches] == [target.session_id]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sqlite3.OperationalError("disk I/O error"),
+        sqlite3.OperationalError("no such table: sessions"),
+        ValueError("invalid stored summary"),
+    ],
+    ids=["disk-io", "unrelated-table", "summary-hydration"],
+)
+def test_picker_search_does_not_report_partial_success_on_unrelated_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    project = str(tmp_path)
+    store = SessionStore(tmp_path / "sessions.db")
+    target = store.create_session(project)
+    store.rename_session(target.session_id, "Release checklist")
+
+    def fail_after_metadata(**_kwargs):
+        raise error
+
+    monkeypatch.setattr(store, "search_session_summaries", fail_after_metadata)
+    with pytest.raises(type(error)) as raised:
+        _search_picker_sessions(store, project, "Release checklist")
+    assert raised.value is error
 
 
 @pytest.mark.asyncio
