@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.data_structures import Size
@@ -285,6 +286,84 @@ def test_composer_height_counts_wrapped_rows() -> None:
     )
 
     assert surface._composer_height() == 3
+
+
+@pytest.fixture
+def repl_status_row(tmp_path, monkeypatch):
+    """Render the status providers actually wired by the REPL, without a live terminal."""
+    from ash.cli import _repl
+    from ash.config import AshConfig
+
+    output = SizedDummyOutput()
+    state = SimpleNamespace(mode="interactive", isolated=True)
+    config = AshConfig(
+        workspace_root=tmp_path, model="openai/gpt-6.2-astra",
+        max_context_tokens=1000, max_completion_tokens=500,
+    )
+    loop = SimpleNamespace(
+        project_root=tmp_path, active_model_id=config.model, reasoning_effort_label="effort high",
+        permission_policy=state, _last_context_tokens=250, ui=SimpleNamespace(),
+    )
+    captured = {}
+
+    class Wired(Exception):
+        pass
+
+    def capture_prompt(**kwargs):
+        captured.update(kwargs)
+        raise Wired
+
+    monkeypatch.setattr("ash.ui.prompt.PromptInput", capture_prompt)
+    sandbox = SimpleNamespace(is_fully_isolated=lambda: state.isolated)
+    with pytest.raises(Wired):
+        asyncio.run(_repl(loop, config, sandbox))
+    surface = InlinePromptSurface(
+        history=InMemoryHistory(), completer=None, status_provider=captured["status_provider"],
+        context_provider=captured["context_provider"], input_mode="emacs", keybindings={},
+        theme=get_theme("dark"), no_color=True, output=output,
+    )
+
+    def render(width, mode="interactive", isolated=True):
+        output.columns = width
+        state.mode, state.isolated = mode, isolated
+        row = fragment_list_to_text(to_formatted_text(surface._status_text()))
+        assert get_cwidth(row) <= width
+        return row
+
+    yield render
+    surface.transcript_view.close()
+
+
+@pytest.mark.parametrize("width", [32, 40, 48])
+def test_repl_status_exposes_permissions_and_limited_isolation_when_narrow(
+    repl_status_row, width
+):
+    ordinary = repl_status_row(width)
+    auto = repl_status_row(width, "auto_edit")
+    limited = repl_status_row(width, isolated=False)
+    both = repl_status_row(width, "auto_edit", False)
+    assert len({ordinary, auto, limited, both}) == 4
+    assert "auto_edit" in auto and "limited isolation" not in auto
+    assert "limited isolation" in limited and "auto_edit" not in limited
+    assert "auto_edit" in both and "limited isolation" in both and "50%" in both
+    if width >= 40:
+        assert "gpt" in both
+
+
+def test_repl_status_keeps_wide_format_and_warns_even_when_tiny(repl_status_row):
+    wide = repl_status_row(220, "auto_edit", False)
+    assert wide.startswith(
+        " gpt-6.2-astra  ·  effort high  ·  auto_edit  ·  ⚠ limited isolation  ·  "
+    )
+    assert wide.endswith("  50% ")
+    narrow = repl_status_row(26, "auto_edit", False)
+    assert "auto_edit" in narrow and "limited iso" in narrow
+    for width in (1, 2, 4, 8):
+        warning = repl_status_row(width, "auto_edit", False)
+        assert warning != repl_status_row(width)
+        assert "!" in warning
+    for mode in ("plan", "dry_run", "auto_approve"):
+        assert mode in repl_status_row(32, mode, False)
 
 
 def test_status_and_context_stay_inline_and_fit_narrow_terminals() -> None:

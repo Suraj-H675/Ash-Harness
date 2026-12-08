@@ -49,6 +49,7 @@ from prompt_toolkit.utils import get_cwidth
 from ash.ui.input_signals import PromptInterrupted
 from ash.ui.picker import FilterPicker, PickerInterrupted, PickerOption
 from ash.ui.safe_text import terminal_safe_text
+from ash.ui.status import StatusFields
 from ash.ui.theme import Theme, prompt_style, terminal_styles
 from ash.ui.transcript import Transcript
 from ash.ui.transcript_view import TranscriptView
@@ -121,7 +122,7 @@ def _wheel_output(output: Output) -> Output:
     )
 
 
-def _truncate_status(value: str, width: int) -> str:
+def _truncate_status(value: str, width: int, *, ellipsis: str = "…") -> str:
     if get_cwidth(value) <= width:
         return value
     if width <= 0:
@@ -134,7 +135,7 @@ def _truncate_status(value: str, width: int) -> str:
             break
         visible.append(character)
         remaining -= character_width
-    return "".join(visible) + "…"
+    return "".join(visible) + ellipsis
 
 
 def _take_cells(value: str, width: int) -> str:
@@ -151,6 +152,38 @@ def _take_cells(value: str, width: int) -> str:
     return "".join(visible)
 
 
+def _compact_safety_status(
+    state: StatusFields, width: int, percent: int, *, ascii_only: bool
+) -> FormattedText:
+    """Fit complete safety labels first; never clip one into a misleading mode."""
+    if state.limited_isolation:
+        labels = (
+            " ".join(filter(None, (state.mode, isolation)))
+            for isolation in ("limited isolation", "limited iso", "!iso")
+        )
+        candidates = (*labels, "limited isolation", "!iso", "!")
+    else:
+        candidates = (state.mode, "!")
+    label = next((item for item in candidates if get_cwidth(item) <= width), "")
+    suffix = f" {percent}%"
+    remaining = width - get_cwidth(label)
+    if get_cwidth(suffix) <= remaining:
+        remaining -= get_cwidth(suffix)
+    else:
+        suffix = ""
+    parts = [label]
+    # The model is still useful when there are a few cells to identify it.
+    if state.model and (remaining >= 4 or get_cwidth(state.model) + 1 <= remaining):
+        model = _truncate_status(
+            state.model, remaining - 1, ellipsis="~" if ascii_only else "…"
+        )
+        parts.append(model)
+        remaining -= 1 + get_cwidth(model)
+        if get_cwidth(state.effort) + 1 <= remaining:
+            parts.append(state.effort)
+    return FormattedText([("class:status", " ".join(parts) + suffix)])
+
+
 class InlinePromptSurface:
     """Persistent fullscreen owner for transcript navigation and composition."""
 
@@ -159,7 +192,7 @@ class InlinePromptSurface:
         *,
         history: History,
         completer,
-        status_provider: Callable[[], str],
+        status_provider: Callable[[], str | StatusFields],
         context_provider: ContextUsageProvider,
         thinking_provider: ThinkingViewProvider | None = None,
         dock_provider: DockViewProvider | None = None,
@@ -769,7 +802,11 @@ class InlinePromptSurface:
                     next_tick = loop.time() + interval
 
     def _status_text(self) -> FormattedText:
-        value = terminal_safe_text(self.status_provider(), single_line=True)
+        state = self.status_provider()
+        value = terminal_safe_text(
+            state.full_text() if isinstance(state, StatusFields) else state,
+            single_line=True,
+        )
         used, maximum = self.context_provider()
         width = self._output_width()
         ascii_only = not self._output_supports_unicode()
@@ -792,6 +829,12 @@ class InlinePromptSurface:
             prefix_width = 0
             separator_width = 0
         available = max(0, width - context_width - prefix_width - separator_width)
+        if (
+            isinstance(state, StatusFields)
+            and (state.mode or state.limited_isolation)
+            and get_cwidth(state.through_safety()) >= available
+        ):
+            return _compact_safety_status(state, width, percent, ascii_only=ascii_only)
         value = _truncate_status(value, available)
         fragments: StyleAndTextTuples = []
         if prefix_width:

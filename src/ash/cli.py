@@ -1166,7 +1166,7 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
     from ash.commands.slash import COMMANDS, SlashCommand, parse_slash_command, render_help
     from ash.safety.trust import is_workspace_trusted
     from ash.ui.prompt import PromptInput
-    from ash.ui.status import StatusLine
+    from ash.ui.status import StatusFields, StatusLine
     from ash.ui.turn_input import InteractiveTurnController
     from ash.ui.output import ReplPrinter
     from ash.ui.notifications import TerminalNotifier
@@ -1199,9 +1199,9 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
 
     status_line = StatusLine(loop, config, sandbox_manager)
 
-    def prompt_status() -> str:
+    def prompt_status() -> str | StatusFields:
         notice = getattr(loop.ui, "prompt_status_notice", lambda: None)()
-        return notice or status_line.left()
+        return notice or status_line.snapshot()
 
     thinking_provider = getattr(
         loop.ui,

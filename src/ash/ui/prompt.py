@@ -27,6 +27,7 @@ from ash.ui.inline_surface import (
 )
 from ash.ui.picker import FilterPicker, PickerInterrupted
 from ash.ui.safe_text import terminal_safe_text
+from ash.ui.status import StatusFields
 from ash.ui.theme import get_theme
 from ash.ui.transcript import Transcript
 
@@ -488,7 +489,7 @@ class PromptInput:
         *,
         history_path: Path | None = None,
         input_stream: TextIO | None = None,
-        status_provider: Callable[[], str] | None = None,
+        status_provider: Callable[[], str | StatusFields] | None = None,
         context_provider: Callable[[], tuple[int, int]] | None = None,
         thinking_provider: Callable[[int], tuple[int, Any]] | None = None,
         dock_provider: Callable[[], ActivityDockView] | None = None,

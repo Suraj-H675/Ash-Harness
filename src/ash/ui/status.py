@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -10,6 +11,28 @@ from ash.ui.safe_text import terminal_safe_text
 if TYPE_CHECKING:
     from ash.config import AshConfig
     from ash.core.loop import AshLoop
+
+
+@dataclass(frozen=True)
+class StatusFields:
+    """Terminal-safe runtime state, before the renderer chooses a layout."""
+
+    model: str
+    effort: str
+    mode: str  # empty for the ordinary interactive policy
+    limited_isolation: bool
+    directory: str
+
+    def through_safety(self) -> str:
+        parts = [self.model, self.effort]
+        if self.mode:
+            parts.append(self.mode)
+        if self.limited_isolation:
+            parts.append("⚠ limited isolation")
+        return "  ·  ".join(parts)
+
+    def full_text(self) -> str:
+        return f"{self.through_safety()}  ·  {self.directory}"
 
 
 class StatusLine:
@@ -27,7 +50,11 @@ class StatusLine:
         self._directory = _display_directory(loop.project_root)
 
     def left(self) -> str:
-        """Return model, effective reasoning effort, and workspace directory."""
+        """Return the unabridged text for callers that do not compose a status row."""
+        return self.snapshot().full_text()
+
+    def snapshot(self) -> StatusFields:
+        """Read display fields without changing permissions or probing the filesystem."""
 
         active_model = str(
             getattr(self.loop, "active_model_id", self.config.model)
@@ -47,18 +74,20 @@ class StatusLine:
                 if support is not None
                 else "effort unavailable"
             )
-        segments = [
-            terminal_safe_text(model_name, single_line=True),
-            effort,
-        ]
         mode = getattr(getattr(self.loop, "permission_policy", None), "mode", None)
         mode_value = getattr(mode, "value", str(mode or ""))
-        if mode_value and mode_value != "interactive":
-            segments.append(terminal_safe_text(mode_value, single_line=True))
-        if self.sandbox is not None and not self.sandbox.is_fully_isolated():
-            segments.append("⚠ limited isolation")
-        segments.append(terminal_safe_text(self._directory, single_line=True))
-        return "  ·  ".join(segments)
+        return StatusFields(
+            model=terminal_safe_text(model_name, single_line=True),
+            effort=terminal_safe_text(effort, single_line=True),
+            mode=(
+                terminal_safe_text(mode_value, single_line=True)
+                if mode_value and mode_value != "interactive" else ""
+            ),
+            limited_isolation=(
+                self.sandbox is not None and not self.sandbox.is_fully_isolated()
+            ),
+            directory=terminal_safe_text(self._directory, single_line=True),
+        )
 
     def context_usage(self) -> tuple[int, int]:
         """Return current prompt-context use and the usable context ceiling."""
