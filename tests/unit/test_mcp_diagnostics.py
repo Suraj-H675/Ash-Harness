@@ -480,10 +480,12 @@ async def test_repl_permission_mode_audit_records_actual_previous_mode(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exclude_skills", [False, True])
 async def test_repl_reports_targetless_reload_errors_and_redacts_cancel_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys,
+    exclude_skills: bool,
 ) -> None:
     marker = "synthetic repl diagnostic marker"
     commands = iter(
@@ -528,6 +530,7 @@ async def test_repl_reports_targetless_reload_errors_and_redacts_cancel_failure(
     guard = SafetyGuard(tmp_path)
     skill_catalog = SkillCatalog(())
     loop = SimpleNamespace(
+        exclude_discovered_skills=exclude_skills,
         ui=FakeTerminalUI(),
         project_root=tmp_path,
         repo_map=None,
