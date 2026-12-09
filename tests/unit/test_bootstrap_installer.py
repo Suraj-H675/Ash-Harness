@@ -4,8 +4,10 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP = ROOT / "install.sh"
@@ -46,7 +48,7 @@ def test_bootstrap_installer_bootstraps_uv_when_runtime_manager_is_missing(
 
     _write_executable(bin_dir / "uname", "#!/bin/sh\necho Linux\n")
     _write_executable(bin_dir / "dirname", "#!/bin/sh\n/usr/bin/dirname \"$@\"\n")
-    for name in ("sh", "mkdir", "chmod"):
+    for name in ("sh", "mkdir", "chmod", "mktemp", "rm"):
         resolved = shutil.which(name)
         assert resolved is not None
         (bin_dir / name).symlink_to(Path(resolved))
@@ -59,7 +61,10 @@ def test_bootstrap_installer_bootstraps_uv_when_runtime_manager_is_missing(
     _write_executable(
         bin_dir / "curl",
         "#!/bin/sh\n"
-        "printf '%s\\n' \\\n+        'mkdir -p \"$HOME/.local/bin\"' \\\n+        'printf \"%s\\\\n\" \"#!/bin/sh\" \"exit 0\" > \"$HOME/.local/bin/uv\"' \\\n+        'chmod +x \"$HOME/.local/bin/uv\"'\n",
+        "printf '%s\\n' "
+        "'mkdir -p \"$HOME/.local/bin\"' "
+        "'printf \"%s\\\\n\" \"#!/bin/sh\" \"exit 0\" > \"$HOME/.local/bin/uv\"' "
+        "'chmod +x \"$HOME/.local/bin/uv\"'\n",
     )
 
     completed = subprocess.run(
@@ -79,6 +84,88 @@ def test_bootstrap_installer_bootstraps_uv_when_runtime_manager_is_missing(
         "--extra",
         "browser",
     ]
+
+
+def _uv_transfer_fixture(tmp_path: Path, *tools: str) -> tuple[Path, Path, Path]:
+    bin_dir = tmp_path / "bin"
+    home = tmp_path / "home"
+    download_dir = tmp_path / "temp files"
+    for directory in (bin_dir, home, download_dir):
+        directory.mkdir()
+    for name in ("uname", "mktemp", "rm", *tools):
+        resolved = shutil.which(name)
+        assert resolved is not None
+        (bin_dir / name).symlink_to(Path(resolved))
+    return bin_dir, home, download_dir
+
+
+@pytest.mark.parametrize(
+    ("download_code", "expected_code", "installer_ran"),
+    [(18, 18, False), (0, 31, True)],
+    ids=["interrupted-download", "installer-failed"],
+)
+def test_bootstrap_uv_failure_cleanup(
+    tmp_path: Path, download_code: int, expected_code: int, installer_ran: bool
+) -> None:
+    bin_dir, home, download_dir = _uv_transfer_fixture(tmp_path)
+    # A transfer can return some bytes and then fail. The shell must never
+    # receive those bytes, even when they happen to form valid shell input.
+    _write_executable(
+        bin_dir / "curl",
+        f"#!/bin/sh\nprintf '%s\\n' '# installer stub'\nexit {download_code}\n",
+    )
+    _write_executable(bin_dir / "sh", '#!/bin/sh\n: > "$HOME/installer-ran"\nexit 31\n')
+
+    completed = subprocess.run(
+        ["/bin/sh", str(BOOTSTRAP)],
+        capture_output=True,
+        text=True,
+        env={"HOME": str(home), "PATH": str(bin_dir), "TMPDIR": str(download_dir)},
+    )
+
+    assert (home / "installer-ran").exists() is installer_ran
+    assert completed.returncode == expected_code
+    assert ("could not download the uv installer" in completed.stderr) is (not installer_ran)
+    assert list(download_dir.iterdir()) == []
+
+
+def test_cancelling_bootstrap_owner_during_uv_download_never_runs_installer(
+    tmp_path: Path,
+) -> None:
+    bin_dir, home, download_dir = _uv_transfer_fixture(tmp_path, "sleep")
+    _write_executable(
+        bin_dir / "curl",
+        "#!/bin/sh\n"
+        """trap ': > "$HOME/stopped"; exit 143' TERM\n"""
+        ': > "$HOME/ready"\n'
+        'while [ ! -f "$HOME/finish" ]; do sleep 0.05; done\n'
+        "printf '%s\\n' '# harmless fixture'\n",
+    )
+    _write_executable(bin_dir / "sh", '#!/bin/sh\n: > "$HOME/installer-ran"\n')
+
+    proc = subprocess.Popen(
+        ["/bin/sh", str(BOOTSTRAP)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={"HOME": str(home), "TMPDIR": str(download_dir), "PATH": str(bin_dir)},
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not (home / "ready").exists():
+            assert proc.poll() is None and time.monotonic() < deadline, "download did not start"
+            time.sleep(0.01)
+        # Only the top-level process receives TERM, not curl or its process group.
+        proc.terminate()
+        assert proc.wait(timeout=5) != 0
+    finally:
+        # Let any orphaned baseline transfer finish and close the inherited pipes.
+        (home / "finish").touch()
+        proc.communicate(timeout=5)
+
+    assert not (home / "installer-ran").exists()
+    assert (home / "stopped").is_file(), "the interrupted download must not be orphaned"
+    assert list(download_dir.iterdir()) == []
 
 
 def test_bootstrap_uses_managed_python_when_system_python_is_missing(

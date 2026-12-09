@@ -39,7 +39,38 @@ pipx_cmd="$(command -v pipx 2>/dev/null || true)"
 # An existing uv can run the bootstrap with managed Python even without a system interpreter.
 if [ -z "$uv_cmd" ] && { [ -z "$python_cmd" ] || [ -z "$pipx_cmd" ]; }; then
   printf '%s\n' "Preparing Ash's runtime..."
-  curl --proto '=https' --tlsv1.2 -LsSf "$uv_installer" | UV_INSTALL_DIR="$HOME/.local/bin" sh
+  # Own the transfer in this shell. If only this PID receives a stop signal,
+  # a subshell must not finish the download and start installing after we exit.
+  uv_script=
+  uv_download_pid=
+  uv_interrupted=0
+  cleanup_uv_download() {
+    if [ -n "$uv_download_pid" ]; then
+      kill -TERM "$uv_download_pid" 2>/dev/null || :
+      wait "$uv_download_pid" 2>/dev/null || :
+    fi
+    if [ -n "$uv_script" ]; then rm -f "$uv_script"; fi
+  }
+  trap 'trap "" HUP INT TERM; cleanup_uv_download' 0
+  # Record cancellation until both the tempfile and the child PID are ours.
+  trap 'uv_interrupted=1' HUP INT TERM
+  uv_script=$(mktemp "${TMPDIR:-/tmp}/ash-uv-install.XXXXXXXX")
+  if [ "$uv_interrupted" -ne 0 ]; then exit 1; fi
+  curl --proto '=https' --tlsv1.2 -LsSf "$uv_installer" > "$uv_script" &
+  uv_download_pid=$!
+  trap 'exit 1' HUP INT TERM
+  if [ "$uv_interrupted" -ne 0 ]; then exit 1; fi
+
+  download_status=0
+  wait "$uv_download_pid" || download_status=$?
+  uv_download_pid=
+  if [ "$download_status" -ne 0 ]; then
+    printf '%s\n' "Ash could not download the uv installer. Check your connection and retry." >&2
+    exit "$download_status"
+  fi
+  UV_INSTALL_DIR="$HOME/.local/bin" sh < "$uv_script"
+  rm -f "$uv_script"
+  trap - 0 HUP INT TERM
   uv_cmd="$(command -v uv 2>/dev/null || true)"
   if [ -z "$uv_cmd" ] && [ -x "${HOME:-}/.local/bin/uv" ]; then
     uv_cmd="${HOME}/.local/bin/uv"
