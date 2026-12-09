@@ -431,6 +431,41 @@ def test_sessions_list_queries_are_literal_substrings(
     assert [result["session_id"] for result in results] == [wanted.session_id]
 
 
+@pytest.mark.parametrize(
+    ("query", "text", "lookalike"),
+    [
+        ("STRASSE_%", "Reparatur Straße_% prüfen", "Reparatur StraßeAX prüfen"),
+        ("ΣΙΓΜΑΣ", "Αρχείο σιγμας", "Αρχείο σίγμας"),
+    ],
+)
+def test_archived_metadata_search_uses_literal_unicode_casefold(
+    tmp_path: Path, monkeypatch, capsys, query: str, text: str, lookalike: str
+) -> None:
+    project = str(tmp_path)
+    db_dir = tmp_path / "db"
+    store = SessionStore(db_dir / "sessions.db")
+    by_title = store.create_session(project)
+    store.rename_session(by_title.session_id, text)
+    by_summary = store.create_session(project)
+    store.save_context_summary(by_summary.session_id, text)
+    newer = store.create_session(project)
+    store.rename_session(newer.session_id, lookalike)
+    foreign = store.create_session(str(tmp_path / "other"))
+    store.rename_session(foreign.session_id, text)
+    wanted = {by_title.session_id, by_summary.session_id}
+
+    monkeypatch.chdir(tmp_path)
+    assert main([
+        "--db-directory", str(db_dir), "sessions", "list", "--query", query, "--json"
+    ]) == 0
+    rows = json.loads(capsys.readouterr().out)["sessions"]
+    assert {row["session_id"] for row in rows} == wanted
+    # This is the resume picker's database search for sessions beyond its recent page.
+    assert {
+        row.session_id for row in _search_picker_sessions(store, project, query.casefold())
+    } == wanted
+
+
 def test_sessions_cli_searches_current_project_transcript_content(
     tmp_path: Path,
     monkeypatch,

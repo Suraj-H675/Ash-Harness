@@ -1085,6 +1085,16 @@ def _validate_session_permission_mode(value: str) -> str:
     return value
 
 
+def _register_session_casefold(conn: sqlite3.Connection) -> None:
+    # Match the picker and exact-title resume. SQLite lower()/NOCASE fold ASCII only.
+    conn.create_function(
+        "ash_session_casefold",
+        1,
+        lambda value: value.casefold() if isinstance(value, str) else None,
+        deterministic=True,
+    )
+
+
 def _normalize_session_title(title: str, *, allow_empty: bool = False) -> str:
     normalized = " ".join(title.split())
     if not normalized and not allow_empty:
@@ -4381,11 +4391,11 @@ class SessionStore:
             params.append(normalize_project_path(project_path))
         if query:
             clauses.append(
-                "(instr(lower(s.title), lower(?)) > 0 "
-                "OR instr(lower(s.session_id), lower(?)) > 0 "
-                "OR instr(lower(s.context_summary), lower(?)) > 0)"
+                "(instr(ash_session_casefold(s.title), ?) > 0 "
+                "OR instr(ash_session_casefold(s.session_id), ?) > 0 "
+                "OR instr(ash_session_casefold(s.context_summary), ?) > 0)"
             )
-            params.extend((query, query, query))
+            params.extend([query.casefold()] * 3)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         # A session can have durable work even before its first message (for
@@ -4415,6 +4425,8 @@ class SessionStore:
                 THEN 1 ELSE 0 END DESC, updated_at DESC
             """
         with closing(self._connect()) as conn:
+            if query:
+                _register_session_casefold(conn)
             rows = conn.execute(
                 f"""
                 SELECT s.session_id, s.project_path, s.title, s.created_at,
@@ -4666,14 +4678,7 @@ class SessionStore:
             if exact is not None:
                 row = exact
             else:
-                # SQLite NOCASE only folds ASCII; that can silently pick one of
-                # two case-equivalent Unicode titles instead of refusing ambiguity.
-                conn.create_function(
-                    "ash_title_casefold",
-                    1,
-                    lambda value: value.casefold() if isinstance(value, str) else None,
-                    deterministic=True,
-                )
+                _register_session_casefold(conn)
                 rows = conn.execute(
                     """
                     SELECT s.session_id, s.project_path, s.title, s.created_at,
@@ -4683,7 +4688,7 @@ class SessionStore:
                            s.fork_message_count, s.branch_name, s.depth
                     FROM sessions s
                     LEFT JOIN messages m ON m.session_id = s.session_id
-                    WHERE s.project_key = ? AND ash_title_casefold(s.title) = ?
+                    WHERE s.project_key = ? AND ash_session_casefold(s.title) = ?
                     GROUP BY s.session_id
                     ORDER BY updated_at DESC
                     LIMIT 2
