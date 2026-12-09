@@ -607,6 +607,7 @@ async def test_repl_plugin_reload_failure_preserves_simple_live_state(
     read_skill = ReadSkillResourceTool(guard, old_catalog)
     old_hooks = object()
     loop = SimpleNamespace(
+        exclude_discovered_skills=False,
         ui=FakeTerminalUI(),
         project_root=tmp_path,
         repo_map=None,
@@ -686,6 +687,7 @@ async def test_repl_plugin_reload_refuses_replaced_workspace_root(
     reload_calls: list[object] = []
 
     loop = SimpleNamespace(
+        exclude_discovered_skills=False,
         ui=FakeTerminalUI(),
         project_root=workspace,
         repo_map=None,
@@ -752,10 +754,12 @@ async def test_repl_plugin_reload_refuses_replaced_workspace_root(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exclude_skills", [False, True])
 async def test_repl_mcp_reload_exception_commits_other_plugin_state_and_reports_partial(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys,
+    exclude_skills: bool,
 ) -> None:
     commands = iter(
         (
@@ -786,6 +790,7 @@ async def test_repl_mcp_reload_exception_commits_other_plugin_state_and_reports_
     old_hooks = object()
     old_mcp_runtime = object()
     loop = SimpleNamespace(
+        exclude_discovered_skills=exclude_skills,
         ui=FakeTerminalUI(),
         project_root=tmp_path,
         repo_map=None,
@@ -833,16 +838,16 @@ async def test_repl_mcp_reload_exception_commits_other_plugin_state_and_reports_
 
     captured = capsys.readouterr()
     assert "Reloaded 0 plugin(s)" in captured.out
-    assert "1 skills" in captured.out
-    assert captured.out.count("No matching skills.") == 1
-    assert "added-after-start: Added during the session" in captured.out
+    assert f"{0 if exclude_skills else 1} skills" in captured.out
+    assert captured.out.count("No matching skills.") == (2 if exclude_skills else 1)
+    assert ("added-after-start: Added during the session" in captured.out) is (not exclude_skills)
     assert "injected MCP reload failure" in captured.err
     assert list_skills.catalog is not old_catalog
     assert activate_skill.catalog is list_skills.catalog
     assert read_skill.catalog is list_skills.catalog
-    assert [skill.name for skill in list_skills.catalog.list()] == [
-        "added-after-start"
-    ]
+    assert [skill.name for skill in list_skills.catalog.list()] == (
+        [] if exclude_skills else ["added-after-start"]
+    )
     assert loop.hooks is not old_hooks
     assert loop._mcp_runtime is old_mcp_runtime
 
@@ -875,6 +880,7 @@ async def test_repl_plugin_action_reports_persisted_state_when_reload_fails(
     guard = SafetyGuard(tmp_path)
     old_catalog = SkillCatalog(())
     loop = SimpleNamespace(
+        exclude_discovered_skills=False,
         ui=FakeTerminalUI(),
         project_root=tmp_path,
         repo_map=None,

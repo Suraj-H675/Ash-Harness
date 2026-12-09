@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from pydantic import BaseModel, Field
@@ -18,6 +18,12 @@ from pydantic import BaseModel, Field
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
 from ash.safety.guard import SafetyGuard, SafetyViolation
 from ash.tools.base import BaseTool, ToolResult, count_output_tokens
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from ash.plugins.registry import DiscoveredPlugin
 
 
 MAX_SKILL_BYTES = 512 * 1024
@@ -171,6 +177,29 @@ class SkillCatalog:
         )
         self._skills: dict[str, InstructionSkill] = {}
         self.errors: dict[str, str] = {}
+
+    @classmethod
+    def for_session(
+        cls,
+        workspace: Path,
+        *,
+        include_project: bool,
+        plugins: Iterable[DiscoveredPlugin],
+        excluded: bool,
+    ) -> SkillCatalog:
+        if excluded:
+            return cls(())
+        return cls(
+            skill_sources_for_workspace(
+                Path.home(),
+                workspace,
+                include_project=include_project,
+                plugin_sources=tuple(
+                    SkillSource(plugin.skill_paths(), plugin.manifest.name)
+                    for plugin in plugins
+                ),
+            )
+        )
 
     def discover(self) -> list[InstructionSkill]:
         discovered: dict[str, InstructionSkill] = {}

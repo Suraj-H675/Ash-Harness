@@ -137,8 +137,6 @@ def build_tools(
         ListSkillsTool,
         ReadSkillResourceTool,
         SkillCatalog,
-        SkillSource,
-        skill_sources_for_workspace,
     )
     from ash.plugins.runtime import build_plugin_runtime_tools
     from ash.tools.agent import SpawnAgentTool
@@ -174,17 +172,6 @@ def build_tools(
             root, include_project=allow_project_extensions
         )
 
-    plugin_skill_sources = tuple(
-        SkillSource(paths=plugin.skill_paths(), namespace=plugin.manifest.name)
-        for plugin in plugins
-    )
-    skill_roots = skill_sources_for_workspace(
-        Path.home(),
-        root,
-        include_project=allow_project_extensions,
-        plugin_sources=plugin_skill_sources,
-    )
-
     agent_sources: list[Path | AgentSource] = [Path.home() / ".ash" / "agents"]
     if allow_project_extensions:
         agent_sources.append(root / ".ash" / "agents")
@@ -196,7 +183,12 @@ def build_tools(
         definition.name: definition
         for definition in AgentCatalog(tuple(agent_sources)).discover()
     }
-    catalog = SkillCatalog(tuple(skill_roots))
+    catalog = SkillCatalog.for_session(
+        root,
+        include_project=allow_project_extensions,
+        plugins=plugins,
+        excluded=runtime_config.exclude_discovered_skills if runtime_config else False,
+    )
     environment_allowlist = (
         runtime_config.command_env_allowlist if runtime_config else ()
     )

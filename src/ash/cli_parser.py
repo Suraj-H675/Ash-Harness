@@ -1532,6 +1532,10 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
         default=None,
         help="Override ASH_DB_DIRECTORY for this run.",
     )
+    parser.add_argument(
+        "--no-discovered-skills", action="store_true",
+        help="Exclude skill catalogs and implicit memory from this session; not a general sandbox.",
+    )
     session_group = parser.add_mutually_exclusive_group()
     session_group.add_argument(
         "--session",

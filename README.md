@@ -112,6 +112,22 @@ menus, with Escape dismissing the choice. Unsupported models do not offer effort
 choices. Reasoning effort controls generation behavior; it does not control
 whether provider-exposed thinking text appears in the dock.
 
+### Run without discovered skills
+
+Start a fresh session with `ash --no-discovered-skills` to leave user, project
+and plugin skill catalogs out of requests and disable implicit project-memory
+and prior-session recall. Skill lookup and activation have no entries in this
+mode. Resume with the same setting; forks and interrupted-session recovery
+keep the original selection. Older sessions use the normal skill-enabled mode.
+Ash refuses a mismatched resume instead of replaying or rewriting its history.
+Transcript imports are disabled in this mode: exported JSONL cannot prove its
+original skill scope.
+
+This is **not a fixture-only or private mode**: global or trusted project
+instructions, hooks, plugin or MCP capabilities, explicit file and history
+reads, and the messages already in a session remain separate inputs. Normal
+trust, approvals, and operating-system sandbox controls do not change.
+
 ## Capability overview
 
 ### Provider and model layer

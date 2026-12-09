@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from ash.core.session import SessionStore
+from ash.core.session import CURRENT_SCHEMA_VERSION, SessionStore
 from ash.safety.grants import load_permission_rules
 
 
@@ -222,6 +222,9 @@ print(json.dumps({
     ],
     "audit_errors": store.verify_audit_log(session.session_id),
     "schema_version": schema_version,
+    "exclude_discovered_skills": (
+        store.excludes_discovered_skills(session.session_id) if schema_version >= 24 else None
+    ),
 }))
 """
     result = subprocess.run(
@@ -1951,6 +1954,7 @@ def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
                 python_executable, database, workspace, environment
             )
             assert old_snapshot["schema_version"] == 21, old_snapshot
+            assert old_snapshot["exclude_discovered_skills"] is None
             assert old_snapshot["audit_errors"] == [], old_snapshot
             old_messages = old_snapshot["messages"]
             old_calls = old_snapshot["tool_calls"]
@@ -2080,7 +2084,10 @@ def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
             candidate_snapshot = _installed_session_snapshot(
                 python_executable, database, workspace, environment
             )
-            assert candidate_snapshot["schema_version"] == 23, candidate_snapshot
+            assert (
+                candidate_snapshot["schema_version"] == CURRENT_SCHEMA_VERSION
+            ), candidate_snapshot
+            assert candidate_snapshot["exclude_discovered_skills"] is False
             assert candidate_snapshot["session_id"] == old_snapshot["session_id"]
             candidate_calls = candidate_snapshot["tool_calls"]
             assert isinstance(candidate_calls, list) and len(candidate_calls) == 3
@@ -2135,13 +2142,18 @@ def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
             assert candidate_snapshot["audit_errors"] == [], candidate_snapshot
 
             backup_paths = sorted(
-                database.parent.glob("sessions.db.before-v23-migration.*.backup")
+                database.parent.glob(
+                    f"sessions.db.before-v{CURRENT_SCHEMA_VERSION}-migration.*.backup"
+                )
             )
             assert len(backup_paths) == 1, backup_paths
             with sqlite3.connect(backup_paths[0]) as backup, sqlite3.connect(
                 database
             ) as upgraded:
                 assert backup.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                assert "exclude_discovered_skills" not in {
+                    row[1] for row in backup.execute("PRAGMA table_info(sessions)")
+                }
                 # Runtime counters belong to the durable database, not to
                 # the Session model serialization. The new turn must advance
                 # them without altering or losing earlier totals.
@@ -2205,7 +2217,8 @@ def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
                 restored_environment,
             )
             assert restored_snapshot["session_id"] == old_snapshot["session_id"]
-            assert restored_snapshot["schema_version"] == 23
+            assert restored_snapshot["schema_version"] == CURRENT_SCHEMA_VERSION
+            assert restored_snapshot["exclude_discovered_skills"] is False
             assert_payload_prefix_preserved(
                 old_messages, restored_snapshot["messages"], label="restored messages"
             )

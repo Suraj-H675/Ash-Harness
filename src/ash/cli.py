@@ -237,6 +237,8 @@ def _config_overrides_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "ASH_NO_COLOR", ""
     ).strip().casefold() in {"1", "true", "yes", "on"}:
         overrides["no_color"] = True
+    if getattr(args, "no_discovered_skills", False):
+        overrides["exclude_discovered_skills"] = True
     if getattr(args, "db_directory", None) is not None:
         overrides["db_directory"] = args.db_directory
     if (
@@ -1322,8 +1324,6 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
             ListSkillsTool,
             ReadSkillResourceTool,
             SkillCatalog,
-            SkillSource,
-            skill_sources_for_workspace,
         )
         from ash.plugins.runtime import build_plugin_runtime_tools
         from ash.tools.agent import SpawnAgentTool
@@ -1365,21 +1365,15 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
         agent_sources: list[Path | AgentSource] = [Path.home() / ".ash" / "agents"]
         if trusted:
             agent_sources.append(loop.project_root / ".ash" / "agents")
-        plugin_skill_sources = tuple(
-            SkillSource(plugin.skill_paths(), plugin.manifest.name)
-            for plugin in plugins
-        )
         agent_sources.extend(
             AgentSource(plugin.agent_paths(), plugin.manifest.name)
             for plugin in plugins
         )
-        next_skills = SkillCatalog(
-            skill_sources_for_workspace(
-                Path.home(),
-                loop.project_root,
-                include_project=trusted,
-                plugin_sources=plugin_skill_sources,
-            )
+        next_skills = SkillCatalog.for_session(
+            loop.project_root,
+            include_project=trusted,
+            plugins=plugins,
+            excluded=loop.exclude_discovered_skills,
         )
         discovered_skills = next_skills.discover()
         if next_skills.errors:
@@ -2496,6 +2490,13 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
             if command.name == "import":
                 if len(arguments) != 1:
                     print(f"Usage: {command.usage}", file=sys.stderr, flush=True)
+                    continue
+                if loop.exclude_discovered_skills:
+                    print(
+                        "Cannot import with --no-discovered-skills: a transcript "
+                        "cannot establish its original skill scope. Nothing was imported.",
+                        file=sys.stderr, flush=True,
+                    )
                     continue
                 try:
                     input_path = loop.safety_guard.validate_path(arguments[0])
@@ -3727,6 +3728,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
             args.output_format = "stream-json"
         if args.command == "setup":
             args.non_interactive = True
+    if args.no_discovered_skills and args.command is not None:
+        parser.error("--no-discovered-skills applies only to interactive or one-shot sessions")
     if args.reasoning_effort is not None and (
         args.prompt is None or args.command is not None
     ):

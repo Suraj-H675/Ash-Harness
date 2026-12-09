@@ -2011,7 +2011,8 @@ class AshLoop:
         self.tool_middlewares: list[ToolMiddleware] = list(tool_middlewares or [])
         self.on_tool_approval = on_tool_approval
         self.on_plan_approval = on_plan_approval
-        self.enable_memory_recall = enable_memory_recall
+        self.exclude_discovered_skills = bool(config and config.exclude_discovered_skills)
+        self.enable_memory_recall = enable_memory_recall and not self.exclude_discovered_skills
         self.hooks = hooks
         self.turn_context = turn_context
         self._last_provider_tool_calls: tuple[str, set[str]] | None = None
@@ -2089,17 +2090,17 @@ class AshLoop:
         self._permission_mode_validator = permission_mode_validator
         self.safety_tier = safety_tier
         self.permission_policy = PermissionPolicy(safety_tier)
-        self.enable_project_memory = enable_project_memory
+        self.enable_project_memory = enable_project_memory and not self.exclude_discovered_skills
         self._memory_pipeline: "MemorySearchPipeline | None" = None
         self._memory_auto_index_task: asyncio.Task[int] | None = None
-        self._auto_index_memory = auto_index_memory
+        self._auto_index_memory = auto_index_memory and not self.exclude_discovered_skills
         self._auto_index_max_files = auto_index_max_files
         self._auto_index_max_bytes_per_file = auto_index_max_bytes_per_file
         self._pending_memory_context: str = ""
         self._prior_session_context: str = ""
         self._pending_plan_context: str = ""
         self._pending_goal_context: str = ""
-        if enable_project_memory:
+        if self.enable_project_memory:
             if memory_db_path is None:
                 raise ValueError("project memory requires a durable memory_db_path")
             self._init_memory_pipeline(
@@ -2758,6 +2759,15 @@ class AshLoop:
                     self.project_root,
                     worker_binding,
                 )
+            stored_exclusion = self.session_store.excludes_discovered_skills(session_id)
+            if stored_exclusion != self.exclude_discovered_skills:
+                if stored_exclusion:
+                    raise ValueError(
+                        "Session skill discovery is off: resume with --no-discovered-skills."
+                    )
+                raise ValueError(
+                    "Session skill discovery was on. Start a new session to exclude skills."
+                )
             target_model = (
                 self.session_store.session_model(session_id)
                 or self._default_session_model
@@ -2927,7 +2937,10 @@ class AshLoop:
             self._config.model if self._config is not None else self.active_model_id
         )
         session = self.session_store.create_session(
-            str(self.project_root), model=requested_model, permission_mode=""
+            str(self.project_root),
+            model=requested_model,
+            permission_mode="",
+            exclude_discovered_skills=self.exclude_discovered_skills,
         )
         self.current_session = session
         self._apply_session_permission_mode(target_permission_mode)
@@ -10878,7 +10891,9 @@ class AshLoop:
             from ash.plugins.skills import ListSkillsTool, render_available_skills
 
             list_skills_tool = self.tools.get("list_skills")
-            if isinstance(list_skills_tool, ListSkillsTool):
+            if not self.exclude_discovered_skills and isinstance(
+                list_skills_tool, ListSkillsTool
+            ):
                 skill_section = render_available_skills(list_skills_tool.catalog)
                 if skill_section:
                     skill_content = skill_section

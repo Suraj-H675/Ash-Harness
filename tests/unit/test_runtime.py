@@ -2652,3 +2652,126 @@ def test_coworker_bound_loop_always_disables_tool_dispatch(tmp_path: Path) -> No
             tools={"git_diff": GitDiffTool(guard)},
             _coworker_worker_binding=binding,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("excluded", [False, True])
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_session_skill_context_controls_actual_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excluded: bool, trusted: bool
+) -> None:
+    """Only dummy skill metadata is planted. No connected provider or account."""
+    import json
+
+    home, workspace = tmp_path / "home", tmp_path / "workspace"
+    monkeypatch.setenv("HOME", str(home))
+    for root, name in [(home, "user-canary"), (workspace, "project-canary")]:
+        directory = root / ".agents" / "skills" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name}-description\n---\nDummy body\n"
+        )
+    (home / ".ash").mkdir(exist_ok=True)
+    (home / ".ash" / "ASH.md").write_text("NONSKILL-CONTEXT-CONTROL\n")
+    config = AshConfig(
+        model="local/runtime-model", workspace_root=workspace,
+        db_directory=tmp_path / "db", memory_backend="sqlite" if excluded else "off",
+        repo_map_enabled=False, automation_enabled=False, lsp_enabled=False,
+        exclude_discovered_skills=excluded,
+    )
+    runtime = build_runtime(
+        config, HeadlessUI(output_format="text", stream=io.StringIO()),
+        provider=RuntimeProvider(), workspace_trusted=trusted, run_maintenance=False,
+    )
+    try:
+        session = await runtime.loop.start_session()
+        payload = json.dumps(runtime.loop._build_messages(session, assembly_purpose="request"))
+        assert "NONSKILL-CONTEXT-CONTROL" in payload
+        if excluded:
+            assert not runtime.loop.enable_project_memory
+            assert runtime.loop._memory_pipeline is None
+        listed = await runtime.loop.tools["list_skills"].run()
+        assert ("user-canary-description" in payload) is (not excluded)
+        assert ("project-canary-description" in payload) is (trusted and not excluded)
+        assert ("user-canary" in listed.output) is (not excluded)
+        active = await runtime.loop.tools["activate_skill"].run(name="user-canary")
+        assert active.success is (not excluded)
+    finally:
+        await runtime.loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resumed_history_and_forks_cannot_cross_skill_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+
+    def make(excluded: bool):
+        config = AshConfig(
+            model="local/runtime-model", workspace_root=workspace,
+            db_directory=tmp_path / "db", memory_backend="off", repo_map_enabled=False,
+            automation_enabled=False, lsp_enabled=False, exclude_discovered_skills=excluded,
+        )
+        return build_runtime(
+            config, HeadlessUI(output_format="text", stream=io.StringIO()),
+            provider=RuntimeProvider(), workspace_trusted=False, run_maintenance=False,
+        ).loop
+
+    for excluded in (True, False):
+        writer = make(excluded)
+        try:
+            original = await writer.start_session()
+            fork = writer.session_store.fork_session(
+                original.session_id, expected_project_path=workspace, message_count=0,
+            )
+            restart = writer.session_store.restart_context_session(
+                original.session_id, expected_project_path=workspace,
+                user_handoff="Synthetic checkpoint handoff",
+            )
+        finally:
+            await writer.aclose()
+        incompatible = make(not excluded)
+        try:
+            async def no_negotiation():
+                pytest.fail("mismatched resume reached provider negotiation")
+
+            monkeypatch.setattr(incompatible, "_negotiate_provider_capabilities", no_negotiation)
+            for sid in (original.session_id, fork.session_id, restart.session_id):
+                with pytest.raises(ValueError, match="skill discovery"):
+                    await incompatible.start_session(sid)
+                assert incompatible.current_session is None
+        finally:
+            await incompatible.aclose()
+        compatible = make(excluded)
+        try:
+            assert (await compatible.start_session(fork.session_id)).session_id == fork.session_id
+        finally:
+            await compatible.aclose()
+
+
+def test_excluded_skill_catalog_does_not_probe_plugin_sources(tmp_path: Path) -> None:
+    from ash.plugins.skills import SkillCatalog
+
+    def disallow_plugin_enumeration():
+        raise AssertionError("excluded plugin skills should not be considered")
+        yield
+
+    catalog = SkillCatalog.for_session(
+        tmp_path, include_project=True, plugins=disallow_plugin_enumeration(), excluded=True,
+    )
+    assert catalog.discover() == []
+
+
+def test_cli_no_discovered_skills_is_an_explicit_session_option() -> None:
+    import argparse
+
+    from ash.cli import _config_overrides_from_args
+    from ash.cli_parser import configure_parser
+
+    parser = argparse.ArgumentParser()
+    configure_parser(parser, "test")
+    assert "exclude_discovered_skills" not in _config_overrides_from_args(parser.parse_args([]))
+    args = parser.parse_args(["--no-discovered-skills"])
+    assert _config_overrides_from_args(args)["exclude_discovered_skills"] is True

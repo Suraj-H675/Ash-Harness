@@ -5485,3 +5485,27 @@ def test_read_handoff_parser_rejects_large_nonconsecutive_range() -> None:
         "1: x\n2147483647: y"
     )
     assert _parse_automatic_context_read_output(output) is None
+
+
+def test_v23_skill_context_migration_defaults_to_historical_behavior(tmp_path: Path) -> None:
+    database = tmp_path / "history.db"
+    initial = SessionStore(database)
+    session = initial.create_session(str(tmp_path))
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("ALTER TABLE sessions DROP COLUMN exclude_discovered_skills")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 24")
+        conn.execute("PRAGMA user_version = 23")
+    upgraded = SessionStore(database)
+    assert upgraded.excludes_discovered_skills(session.session_id) is False
+    [backup] = tmp_path.glob("history.db.before-v24-migration.*.backup")
+    with closing(sqlite3.connect(backup)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 23
+        assert "exclude_discovered_skills" not in {
+            row[1] for row in conn.execute("PRAGMA table_info(sessions)")
+        }
+        assert conn.execute("SELECT session_id FROM sessions").fetchall() == [(session.session_id,)]
+    with closing(sqlite3.connect(database)) as conn, conn:
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 24
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE sessions SET exclude_discovered_skills = 7")

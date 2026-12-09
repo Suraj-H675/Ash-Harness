@@ -1136,6 +1136,11 @@ class AshConfig(BaseSettings):
             "Enable installed language servers and post-edit diagnostics in trusted workspaces."
         ),
     )
+    exclude_discovered_skills: bool = Field(
+        False,
+        description="Exclude discovered skills and implicit remembered context from this session.",
+    )
+
     memory_backend: str = Field(
         "sqlite",
         description="Project-memory backend: built-in SQLite or off.",

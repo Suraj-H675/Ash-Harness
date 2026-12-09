@@ -64,7 +64,7 @@ AuditAction = Literal[
     "permission_mode",
 ]
 AuditResult = Literal["APPROVED", "DENIED", "BLOCKED_BY_GUARD", "SUCCESS", "FAILURE"]
-CURRENT_SCHEMA_VERSION = 23
+CURRENT_SCHEMA_VERSION = 24
 TURN_JOURNAL_INPUT_OMITTED: Final[str] = "<prompt omitted>"
 INTERACTIVE_CONTEXT_TASK_MARKER: Final[str] = "interactive_context_restart_task"
 INTERACTIVE_CONTEXT_TASK_MARKER_VERSION: Final[int] = 1
@@ -2645,6 +2645,8 @@ class SessionStore:
                 self._migrate_v22(conn)
             if from_version < 23:
                 self._migrate_v23(conn)
+            if from_version < 24:
+                self._migrate_v24(conn)
 
     def _migrate_v1(self, conn: sqlite3.Connection) -> None:
         """Migrate databases created before explicit schema tracking."""
@@ -3294,6 +3296,18 @@ class SessionStore:
             (23, _serialize_datetime(_utc_now())),
         )
 
+    def _migrate_v24(self, conn: sqlite3.Connection) -> None:
+        """Preserve the selection of skill inputs across restarts and forks."""
+        if not _column_exists(conn, "sessions", "exclude_discovered_skills"):
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN exclude_discovered_skills INTEGER NOT NULL "
+                "DEFAULT 0 CHECK(exclude_discovered_skills IN (0, 1))"
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            (24, _serialize_datetime(_utc_now())),
+        )
+
     def backup(
         self, destination: str | Path | None = None, *, reason: str = "manual"
     ) -> Path:
@@ -3461,6 +3475,8 @@ class SessionStore:
                     context_summary_message_count INTEGER NOT NULL DEFAULT 0
                         CHECK(context_summary_message_count >= 0),
                     model TEXT DEFAULT '',
+                    exclude_discovered_skills INTEGER NOT NULL DEFAULT 0
+                        CHECK(exclude_discovered_skills IN (0, 1)),
                     permission_mode TEXT NOT NULL DEFAULT ''
                         CHECK(permission_mode IN (
                             '', 'interactive', 'auto_edit', 'plan',
@@ -3642,6 +3658,7 @@ class SessionStore:
         session_id: str | None = None,
         model: str = "",
         permission_mode: str = "",
+        exclude_discovered_skills: bool = False,
         parent_session_id: str | None = None,
         fork_message_count: int | None = None,
         branch_name: str = "",
@@ -3660,7 +3677,7 @@ class SessionStore:
             raise ValueError("fork_message_count requires parent_session_id")
         if parent_session_id is not None:
             parent = conn.execute(
-                "SELECT project_key, root_session_id, depth, "
+                "SELECT project_key, root_session_id, depth, exclude_discovered_skills, "
                 "(SELECT COUNT(*) FROM messages WHERE session_id = ?) "
                 "AS message_count FROM sessions WHERE session_id = ?",
                 (parent_session_id, parent_session_id),
@@ -3671,6 +3688,7 @@ class SessionStore:
                 raise ValueError("parent session belongs to a different project")
             if fork_message_count is None or fork_message_count < 0:
                 raise ValueError("fork_message_count must be non-negative for a branch")
+            exclude_discovered_skills = self._skill_scope_from_row(parent)
             parent_message_count = int(parent["message_count"])
             if fork_message_count > parent_message_count:
                 raise ValueError(
@@ -3700,9 +3718,9 @@ class SessionStore:
             INSERT INTO sessions (
                 session_id, project_path, project_key, created_at, updated_at,
                 model, permission_mode, parent_session_id, root_session_id,
-                fork_message_count, branch_name, branch_summary, depth
+                fork_message_count, branch_name, branch_summary, depth, exclude_discovered_skills
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session.session_id,
@@ -3718,6 +3736,7 @@ class SessionStore:
                 session.branch_name,
                 session.branch_summary,
                 session.depth,
+                int(exclude_discovered_skills),
             ),
         )
 
@@ -3729,6 +3748,7 @@ class SessionStore:
         *,
         model: str = "",
         permission_mode: str = "",
+        exclude_discovered_skills: bool = False,
     ) -> Session:
         """Create a new session record in SQLite and return its model."""
 
@@ -3738,6 +3758,7 @@ class SessionStore:
                 project_path,
                 model=model,
                 permission_mode=permission_mode,
+                exclude_discovered_skills=exclude_discovered_skills,
             )
 
     @staticmethod
@@ -4219,6 +4240,22 @@ class SessionStore:
         current = self._bind_coworker_worker_session(session_id, project_root)
         if current != binding:
             raise ValueError("coworker worker session binding changed")
+
+    def _skill_scope_from_row(self, row: sqlite3.Row) -> bool:
+        value = row["exclude_discovered_skills"]
+        if type(value) is not int or value not in (0, 1):
+            raise _invalid_stored_data_error(self.db_path)
+        return bool(value)
+
+    def excludes_discovered_skills(self, session_id: str) -> bool:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT exclude_discovered_skills FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Session not found: {session_id}")
+        return self._skill_scope_from_row(row)
 
     def session_model(self, session_id: str) -> str:
         """Return the durable requested model route for one session."""

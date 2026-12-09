@@ -141,6 +141,7 @@ def _config(tmp_path: Path, **overrides):
         "allow_unsafe_auto_approve": False,
         "safety_tier": "interactive",
         "attachment_token_budget": 1024,
+        "exclude_discovered_skills": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -174,8 +175,10 @@ async def _run_repl(
     monkeypatch.setattr("ash.safety.trust.is_workspace_trusted", lambda root: False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     store = session_store or SessionStore(tmp_path / "repl-test-sessions.db")
+    config = _config(tmp_path, **(config_overrides or {}))
     loop = SimpleNamespace(
         ui=ui_type(),
+        exclude_discovered_skills=config.exclude_discovered_skills,
         project_root=tmp_path,
         repo_map=None,
         _mcp_runtime=None,
@@ -228,7 +231,6 @@ async def _run_repl(
         return session
 
     loop.start_session = start_session
-    config = _config(tmp_path, **(config_overrides or {}))
 
     def set_permission_mode(mode):
         resolved = PermissionMode(mode)
@@ -584,6 +586,44 @@ async def test_import_uses_current_runtime_model_not_exported_model(
 
     imported_id = loads[-1][0]
     assert store.load_session(imported_id).model == "ollama/test-model"
+
+
+@pytest.mark.asyncio
+async def test_repeated_import_in_skill_excluded_session_never_reads_or_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    from unittest.mock import Mock
+
+    from ash.cli import read_bounded_bytes
+
+    store = SessionStore(tmp_path / "sessions.db")
+    current = store.create_session(str(tmp_path), exclude_discovered_skills=True)
+    foreign = tmp_path / "transcript.jsonl"
+    # A file cannot grant itself a compatible scope.
+    foreign.write_text(
+        '{"schema_version":1,"type":"session","exclude_discovered_skills":true}\n'
+        '{"schema_version":1,"type":"message","role":"user","content":"foreign",'
+        '"timestamp":"2026-01-01T00:00:00+00:00"}\n',
+        encoding="utf-8",
+    )
+    reads = Mock(wraps=read_bounded_bytes)
+    monkeypatch.setattr("ash.cli.read_bounded_bytes", reads)
+    loads: list = []
+    starts: list[str | None] = []
+    assert await _run_repl(
+        tmp_path, monkeypatch, iter((f"/import {foreign}", f"/import {foreign}", "/exit")),
+        session_store=store, current_session=current,
+        config_overrides={"exclude_discovered_skills": True},
+        session_loads=loads, session_starts=starts,
+    ) == 0
+
+    assert [s.session_id for s in store.list_sessions(project_path=str(tmp_path))] == [
+        current.session_id
+    ]
+    assert store.load_session(current.session_id).messages == []
+    reads.assert_not_called()
+    assert starts == [] and loads == [(current.session_id, [])]
+    assert capsys.readouterr().err.count("Cannot import with --no-discovered-skills") == 2
 
 
 @pytest.mark.asyncio
