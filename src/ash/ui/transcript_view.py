@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.layout.controls import UIContent, UIControl
+from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.utils import get_cwidth
 from rich.cells import cell_len, split_graphemes
 from rich.console import Console
@@ -79,12 +81,11 @@ class TranscriptView(UIControl):
         self._ensure_layout(self._layout_width or 80)
         if not self._rows:
             return
-        if self.follow_latest:
-            current = max(0, len(self._rows) - self._height)
-        else:
-            current = self._anchor_row()
-        target = max(0, min(current + rows, max(0, len(self._rows) - self._height)))
-        if target >= max(0, len(self._rows) - self._height - 1):
+        latest_top = max(0, len(self._rows) - self._height)
+        current = latest_top if self.follow_latest else min(self._anchor_row(), latest_top)
+        target = max(0, min(current + rows, latest_top))
+        # At short heights Page Up moves by one row; only the actual bottom follows.
+        if target == latest_top:
             self.scroll_to_latest()
             return
         self.follow_latest = False
@@ -207,7 +208,10 @@ class TranscriptView(UIControl):
                     wrapped = cached[2]
                 else:
                     wrapped = tuple(
-                        _wrap_styled_rows(layout.rows, wrapped_width, entry.entry_id)
+                        _wrap_styled_rows(
+                            layout.rows, wrapped_width, entry.entry_id,
+                            literal=entry.kind == "approval",
+                        )
                     )
                     self._wrapped_entry_cache[entry.entry_id] = (
                         layout.signature,
@@ -389,16 +393,24 @@ def _wrap_styled_rows(
     lines: tuple[tuple[int, tuple[tuple[str, str], ...]], ...],
     width: int,
     entry_id: str,
+    *,
+    literal: bool = False,
 ) -> list[_DisplayRow]:
     result: list[_DisplayRow] = []
     for offset, fragments in lines:
         text = "".join(fragment for _style, fragment in fragments)
         user_band = bool(fragments and fragments[0][0] == "class:user-band")
         user_prefix_width = min(2, max(0, width - 1)) if user_band else 0
-        split = _wrap_line_spans(
-            text,
-            max(1, width - user_prefix_width) if user_band else width,
-        )
+        if literal:
+            split = [
+                (chunk if chunk is not None else "…", start)
+                for chunk, start in wrap_literal_line_spans(text, width)
+            ]
+        else:
+            split = _wrap_line_spans(
+                text,
+                max(1, width - user_prefix_width) if user_band else width,
+            )
         for index, (chunk, start) in enumerate(split):
             chunk_offset = offset + start
             styles: tuple[tuple[str, str], ...]
@@ -442,6 +454,34 @@ def _slice_fragments(
         if offset >= end:
             break
     return tuple(result) or (("", ""),)
+
+
+def wrap_literal_line_spans(value: str, width: int) -> Iterator[tuple[str | None, int]]:
+    """Wrap a literal logical line without discarding spaces or splitting graphemes.
+
+    None marks a grapheme wider than the viewport, at its source offset.
+    """
+    if not value:
+        yield "", 0
+        return
+    start = used = 0
+    spans, _ = split_graphemes(value)
+    for left, right, cells in spans:
+        # Prompt Toolkit renders a literal tab as ^I even though its source has no width.
+        rendered = value[left:right].replace("\t", Char.display_mappings["\t"])
+        visual = max(cells, get_cwidth(rendered))
+        if visual > width:
+            if left > start:
+                yield value[start:left], start
+            yield None, left
+            start, used = right, 0
+            continue
+        if used + visual > width:
+            yield value[start:left], start
+            start, used = left, 0
+        used += visual
+    if start < len(value):
+        yield value[start:], start
 
 
 def _wrap_line_spans(value: str, width: int) -> list[tuple[str, int]]:

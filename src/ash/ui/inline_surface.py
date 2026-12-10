@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 from prompt_toolkit.application import Application, get_app_or_none, run_in_terminal
 from prompt_toolkit.application.current import get_app_session
@@ -52,7 +52,7 @@ from ash.ui.safe_text import terminal_safe_text
 from ash.ui.status import StatusFields
 from ash.ui.theme import Theme, prompt_style, terminal_styles
 from ash.ui.transcript import Transcript
-from ash.ui.transcript_view import TranscriptView
+from ash.ui.transcript_view import TranscriptView, wrap_literal_line_spans
 
 
 ThinkingViewProvider = Callable[[int], tuple[int, AnyFormattedText]]
@@ -150,6 +150,12 @@ def _take_cells(value: str, width: int) -> str:
         visible.append(character)
         remaining -= character_width
     return "".join(visible)
+
+
+def _literal_preview_rows(value: str, width: int) -> Iterator[str | None]:
+    for line in value.split("\n"):
+        for text, _ in wrap_literal_line_spans(line, width):
+            yield text
 
 
 def _compact_safety_status(
@@ -294,7 +300,7 @@ class InlinePromptSurface:
             Window(
                 FormattedTextControl(self._decision_context_text),
                 height=self._decision_context_height,
-                wrap_lines=True,
+                wrap_lines=False,
                 style="class:decision-context",
                 dont_extend_height=True,
             ),
@@ -658,30 +664,41 @@ class InlinePromptSurface:
     def _has_decision_context(self) -> bool:
         return bool(self._selection_context or self._read_context)
 
-    def _decision_context_text(self) -> FormattedText:
+    def _decision_context_rows(self) -> list[str]:
         value = self._selection_context or self._read_context
         if not value:
-            return FormattedText([])
-        lines = value.splitlines()[:8]
-        clipped = "\n".join(lines)
-        if len(lines) < len(value.splitlines()):
-            clipped += "\n… more details in transcript"
-        return FormattedText([("class:decision-context", " " + clipped)])
-
-    def _decision_context_height(self) -> int:
-        if not self._has_decision_context():
-            return 0
-        rows = max(1, self.application.output.get_size().rows)
+            return []
+        size = self.application.output.get_size()
+        rows, width = max(1, size.rows), max(1, size.columns)
         dock = int(self._dock_visible())
         picker = (
             self._picker.embedded_preferred_height(rows)
             if self._picker is not None else 0
         )
         composer = 0 if self._picker_hides_composer else min(8, self._composer_height())
-        reserve = 2  # one transcript row and the status row
-        available = max(1, rows - dock - picker - composer - reserve)
-        text = fragment_list_to_text(self._decision_context_text())
-        return min(5, available, max(1, len(text.splitlines())))
+        # Keep a transcript row, its optional scroll hint, the controls, and the status.
+        reserve = 2 + int(self.transcript_view.detached)
+        limit = min(5, max(0, rows - dock - picker - composer - reserve))
+        if not limit:
+            return []
+
+        wrapped: list[str] = []
+        for row in _literal_preview_rows(value, width):
+            if row is None or len(wrapped) == limit:
+                # Make clipping visible even if a single logical line wraps several times.
+                labels = ("PgUp: more in transcript", "PgUp: more", "PgUp", "…")
+                hint = next(label for label in labels if get_cwidth(label) <= width)
+                return [*wrapped[: limit - 1], hint]
+            wrapped.append(row)
+        return wrapped
+
+    def _decision_context_text(self) -> FormattedText:
+        return FormattedText(
+            [("class:decision-context", "\n".join(self._decision_context_rows()))]
+        )
+
+    def _decision_context_height(self) -> int:
+        return len(self._decision_context_rows())
 
     def _latest_hint(self) -> FormattedText:
         return FormattedText([("class:muted", " ↓ latest · Ctrl+End")])

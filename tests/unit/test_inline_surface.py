@@ -13,6 +13,7 @@ from prompt_toolkit.utils import get_cwidth
 from ash.ui.inline_surface import (
     ActivityDockView,
     InlinePromptSurface,
+    PromptChoice,
     format_context_bar,
 )
 from ash.ui.theme import get_theme
@@ -21,12 +22,13 @@ from ash.ui.transcript import Transcript
 
 class SizedDummyOutput(DummyOutput):
     columns = 80
+    rows = 20
 
     def get_size(self) -> Size:
-        return Size(rows=20, columns=self.columns)
+        return Size(rows=self.rows, columns=self.columns)
 
     def get_rows_below_cursor_position(self) -> int:
-        return 20
+        return self.rows
 
 
 def test_context_bar_represents_usage_and_clamps_bounds() -> None:
@@ -130,6 +132,117 @@ async def test_composer_and_status_dock_to_bottom_in_fullscreen_app() -> None:
         pipe.send_text("done\r")
         assert await pending == "done"
         await surface.aclose()
+
+
+@pytest.mark.parametrize("spaces", [0, 9, 30, 100])
+def test_approval_wrap_preserves_literal_spaces(spaces: int) -> None:
+    from ash.ui.inline_surface import _literal_preview_rows
+
+    command = f"  printf '%s' 'aaaaaaaaaaaaa{' ' * spaces}b'  "
+    rows = list(_literal_preview_rows(command, 30))
+    assert all(row is not None for row in rows)
+    assert "".join(row for row in rows if row is not None) == command
+    assert all(get_cwidth(row) <= 30 for row in rows if row is not None)
+
+
+def test_approval_wrap_keeps_graphemes_intact_or_reports_omission() -> None:
+    from ash.ui.inline_surface import _literal_preview_rows
+
+    assert list(_literal_preview_rows("abe\u0301東cd", 4)) == ["abe\u0301", "東cd"]
+    assert list(_literal_preview_rows("東", 1)) == [None]
+
+
+def test_approval_wrap_counts_the_rendered_tab_width() -> None:
+    from ash.ui.inline_surface import _literal_preview_rows
+
+    prefix = "+" + "a" * 25
+    # Prompt Toolkit displays this tab as the two cells ^I, not as a zero-width glyph.
+    assert list(_literal_preview_rows(prefix + "\tTAIL", 30)) == [prefix + "\tTA", "IL"]
+
+
+def test_approval_transcript_preserves_wrapped_literal_request() -> None:
+    from ash.ui.transcript_view import TranscriptView
+
+    literal = f"  printf '%s' 'aaaaaaaaaaaaa{' ' * 150}b'  "
+    transcript = Transcript()
+    transcript.append("approval", literal, title="run_command")
+    view = TranscriptView(transcript)
+    try:
+        content = view.create_content(30, 10)
+        assert content.line_count > 5
+        assert "".join(
+            fragment_list_to_text(content.get_line(i)) for i in range(content.line_count)
+        ) == "run_command  " + literal
+    finally:
+        view.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [12, 20])
+async def test_narrow_approval_discloses_clipping_and_keeps_keyboard_review(rows: int) -> None:
+    output = SizedDummyOutput()
+    output.rows, output.columns = rows, 30
+    context = (
+        "Tool: run_command\n"
+        "Args:\n"
+        "  command_line = 'python3 tests/test_package.py "
+        "--fixture packages/a-long-test-fixture "
+        + "--checkout-only " * 16
+        + "'\n  timeout_seconds = 30"
+    )
+    transcript = Transcript()
+    transcript.append("approval", context, title="run_command")
+    with create_pipe_input() as pipe:
+        surface = InlinePromptSurface(
+            history=InMemoryHistory(), completer=None, status_provider=lambda: "model",
+            context_provider=lambda: (0, 100), input_mode="emacs", keybindings={},
+            theme=get_theme("dark"), no_color=True, input=pipe, output=output,
+            transcript=transcript,
+        )
+
+        async def render_when(predicate) -> str:
+            ready = asyncio.get_running_loop().create_future()
+
+            def after_render(_app):
+                screen = surface.application.renderer._last_screen
+                if screen is None:
+                    return
+                rendered = "\n".join(
+                    "".join(cell.char for _x, cell in sorted(cells.items())).rstrip()
+                    for _y, cells in sorted(screen.data_buffer.items())
+                )
+                if predicate(rendered) and not ready.done():
+                    ready.set_result(rendered)
+
+            surface.application.after_render += after_render
+            try:
+                surface.invalidate()
+                return await asyncio.wait_for(ready, timeout=2)
+            finally:
+                surface.application.after_render -= after_render
+
+        task = asyncio.create_task(surface.choose(
+            "run_command permission", (
+                PromptChoice("allow", "Allow once"),
+                PromptChoice("deny", "Deny"),
+            ), default_value="deny", context=context,
+        ))
+        try:
+            shown = await render_when(lambda view: "> Deny" in view)
+            assert "PgUp: more in transcript" in shown
+            assert "> Deny" in shown
+            pipe.send_text("\x1b[5~")
+            scrolled = await render_when(lambda view: "Ctrl+End" in view)
+            assert "> Deny" in scrolled
+            pipe.send_text("\x1b[1;5F")
+            await render_when(
+                lambda view: "Ctrl+End" not in view and "PgUp: more in transcript" in view
+            )
+            pipe.send_text("\r")
+            assert await asyncio.wait_for(task, timeout=2) == "deny"
+        finally:
+            await surface.aclose()
+            await task
 
 
 def test_transcript_resize_preserves_the_detached_reading_anchor() -> None:

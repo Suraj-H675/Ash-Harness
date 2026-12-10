@@ -54,7 +54,10 @@ edit diff visible while presenting a compact selector for the common decisions:
 - **More approval options…** — open the less common persistent or broader
   permission choices.
 
-Use the arrow keys and Enter to choose. Normal conversation interaction remains
+Use the arrow keys and Enter to choose. If the approval preview shows a PgUp
+hint, use Page Up to review more of the request in the transcript before
+deciding. Use Ctrl+End to return to the latest output. Scrolling does not
+change the selected approval option. Normal conversation interaction remains
 terminal-native: selection, copy, wheel scrolling, links, and context-menu
 behavior are not routed through Ash's transcript renderer.
 
