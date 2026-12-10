@@ -26,6 +26,7 @@ from ash.safety.scoped_io import (
     ScopedIOError,
     atomic_write_scoped_bytes,
     read_scoped_bytes,
+    snapshot_scoped_file,
 )
 from ash.tools.base import (
     BaseTool,
@@ -395,6 +396,18 @@ class ReadFileTool(BaseTool):
         self._reference_admission_context: ContextVar[
             Callable[[ToolResult], str | None] | None
         ] = ContextVar(f"read_reference_admission_{id(self)}", default=None)
+        self._single_link_read: ContextVar[bool] = ContextVar(
+            f"single_link_read_{id(self)}", default=False
+        )
+
+    @contextmanager
+    def require_single_link(self) -> Iterator[None]:
+        """Narrow this invocation at the opened descriptor, never at model request."""
+        token = self._single_link_read.set(True)
+        try:
+            yield
+        finally:
+            self._single_link_read.reset(token)
 
     @contextmanager
     def reference_admission_context(
@@ -462,11 +475,20 @@ class ReadFileTool(BaseTool):
                 success=False, output="", error=f"Error: Not a file: {args.file_path}"
             )
         try:
-            _, raw_content = read_scoped_bytes(
-                resolved_path,
-                self.safety_guard,
-                max_bytes=MAX_TEXT_FILE_BYTES,
-            )
+            if self._single_link_read.get():
+                _, snapshot = snapshot_scoped_file(
+                    resolved_path, self.safety_guard,
+                    max_bytes=MAX_TEXT_FILE_BYTES, require_single_link=True,
+                )
+                if not snapshot.exists:
+                    return ToolResult(
+                        success=False, output="", error=f"Error: File not found: {args.file_path}"
+                    )
+                raw_content = snapshot.content
+            else:
+                _, raw_content = read_scoped_bytes(
+                    resolved_path, self.safety_guard, max_bytes=MAX_TEXT_FILE_BYTES
+                )
         except (OSError, ScopedIOError) as exc:
             return ToolResult(success=False, output="", error=f"Error: {exc}")
         digest = _sha256_bytes(raw_content)
@@ -923,6 +945,19 @@ class ReadFilesTool(BaseTool):
                 "evidence, edit/test, or explicitly enabled safe continuation."
             ),
         )
+
+
+def verified_scope_reader(
+    name: str, tool: BaseTool | None, guard: SafetyGuard
+) -> ReadFileTool | None:
+    """Return the actual builtin that opens files for this one guarded invocation."""
+    if type(tool) is ReadFileTool and name == "read_file" and tool.safety_guard is guard:
+        return tool
+    if type(tool) is ReadFilesTool and name == "read_files" and tool.safety_guard is guard:
+        reader = tool._reader
+        if type(reader) is ReadFileTool and reader.safety_guard is guard:
+            return reader
+    return None
 
 
 class WriteFileTool(BaseTool):

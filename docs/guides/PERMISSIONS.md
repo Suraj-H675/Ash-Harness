@@ -19,6 +19,28 @@ They cannot edit them from `ash permissions`, project configuration, plugins,
 or interactive session approvals. A malformed managed file prevents startup
 rather than silently ignoring the restriction.
 
+## Limit file reads in a fixture workspace
+
+From the fixture root, an owner can set a strict boundary for `read_file` and
+each entry of `read_files`:
+
+```bash
+ash permissions deny read_file --except-files README.md src/logic.py
+```
+
+Start the fixture session **after** setting the rule. Give the model the exact
+workspace-relative names: absolute paths, alternate spellings and symlinks do
+not qualify. Each listed path must still be a single-link regular file inside the
+executing workspace; the reader checks the opened file as well as the path.
+A worker in a different checkout does not inherit access to same-named files.
+This rule is a denial, not a grant: an existing deny or ask still applies. Multiple boundaries intersect. It persists for this workspace across
+fresh or resumed runs until its rule ID is removed; it is not a one-turn flag.
+
+This limits **only these file-reading tools**, not search, shell, plugins,
+delegation or instructions already included in a prompt. Constrain the other
+tools separately when preparing a fixture. Without this rule, normal read
+behavior is unchanged.
+
 ## Interactive Approvals
 
 In the interactive terminal UI, Ash keeps the requested tool arguments and any

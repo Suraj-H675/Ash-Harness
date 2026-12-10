@@ -18,6 +18,7 @@ from typing import Any
 
 from ash.json_utils import strict_json_loads
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
+from ash.safety.guard import SafetyGuard, SafetyViolation
 from ash.safety.trust import canonical_workspace
 from ash.safe_io import (
     read_bounded_open_file,
@@ -71,6 +72,7 @@ class MatchOperator(StrEnum):
     COMMAND_PREFIX = "command_prefix"
     PATH_PREFIX = "path_prefix"
     PATH_GLOB = "path_glob"
+    OUTSIDE_FILES = "outside_files"
     SUFFIX = "suffix"
     DOMAIN = "domain"
 
@@ -237,6 +239,18 @@ def _simple_path_glob_matches(candidate: str, pattern: str) -> bool:
     return pattern_index == len(pattern)
 
 
+def _literal_workspace_file(value: object) -> bool:
+    """Use exact portable spelling, never shell expansion, globs or path folding."""
+    if not isinstance(value, str) or not 0 < len(value) <= 512 or value.startswith("~"):
+        return False
+    if any(ord(char) < 32 or char in '\\:*?"<>|' for char in value):
+        return False
+    return all(
+        part and part not in {".", ".."} and not part.endswith((".", " "))
+        for part in value.split("/")
+    )
+
+
 @dataclass(frozen=True)
 class ArgumentMatcher:
     """One argument condition in a permission rule."""
@@ -247,6 +261,19 @@ class ArgumentMatcher:
 
     def __post_init__(self) -> None:
         _validate_identifier(self.argument, label="argument name")
+        if self.operator == MatchOperator.OUTSIDE_FILES:
+            paths = self.value
+            if (
+                self.argument != "file_path"
+                or not isinstance(paths, (list, tuple))
+                or not 1 <= len(paths) <= 32
+                or any(not _literal_workspace_file(path) for path in paths)
+            ):
+                raise PermissionGrantError(
+                    "except-files requires 1 to 32 literal workspace-relative files"
+                )
+            object.__setattr__(self, "value", tuple(sorted(set(paths))))
+            return
         if self.operator == MatchOperator.EXACT:
             if _json_size(self.value) > MAX_EXACT_VALUE_BYTES:
                 raise PermissionGrantError("exact matcher value exceeds 8 KiB")
@@ -394,7 +421,21 @@ class ArgumentMatcher:
             )
         return self.value.strip()
 
-    def matches(self, arguments: Mapping[str, Any]) -> bool:
+    def matches(
+        self, arguments: Mapping[str, Any], *, read_guard: SafetyGuard | None = None
+    ) -> bool:
+        if self.operator == MatchOperator.OUTSIDE_FILES:
+            # This matcher is legal only as a standalone read_file denial.
+            # No guard or no verified regular file means the denial matches.
+            path = arguments.get("file_path")
+            if not isinstance(path, str) or path not in self.value or read_guard is None:
+                return True
+            try:
+                target = read_guard.validate_mutation_path(path)
+                observed = target.lstat()
+                return not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1
+            except (SafetyViolation, OSError, RuntimeError, ValueError):
+                return True
         if self.argument not in arguments:
             return False
         candidate = arguments[self.argument]
@@ -506,6 +547,15 @@ class PermissionRule:
         normalized_effect = RuleEffect(effect)
         normalized_tool = _validate_identifier(tool_name, label="tool name")
         normalized_matchers = tuple(matchers)
+        if any(m.operator == MatchOperator.OUTSIDE_FILES for m in normalized_matchers):
+            if (
+                normalized_effect != RuleEffect.DENY
+                or normalized_tool != "read_file"
+                or len(normalized_matchers) != 1
+            ):
+                raise PermissionGrantError(
+                    "except-files must be the sole matcher of a deny read_file rule"
+                )
         if len(normalized_matchers) > MAX_RULE_MATCHERS:
             raise PermissionGrantError(
                 f"permission rule exceeds {MAX_RULE_MATCHERS} matchers"
@@ -544,9 +594,15 @@ class PermissionRule:
     def scoped(self) -> bool:
         return bool(self.matchers)
 
-    def matches(self, tool_name: str, arguments: Mapping[str, Any]) -> bool:
+    def matches(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        read_guard: SafetyGuard | None = None,
+    ) -> bool:
         return self.tool_name == tool_name and all(
-            matcher.matches(arguments) for matcher in self.matchers
+            matcher.matches(arguments, read_guard=read_guard) for matcher in self.matchers
         )
 
     def as_payload(self) -> dict[str, Any]:

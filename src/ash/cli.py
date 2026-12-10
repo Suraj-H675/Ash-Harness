@@ -4970,6 +4970,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     suffix=args.suffix,
                     domain=args.domain,
                     command_prefix=args.command_prefix,
+                    except_files=getattr(args, "except_files", None),
                 )
             elif action == "revoke":
                 revoke_permission_grant(workspace, args.tool_name)

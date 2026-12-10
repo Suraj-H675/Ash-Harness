@@ -2775,3 +2775,272 @@ def test_cli_no_discovered_skills_is_an_explicit_session_option() -> None:
     assert "exclude_discovered_skills" not in _config_overrides_from_args(parser.parse_args([]))
     args = parser.parse_args(["--no-discovered-skills"])
     assert _config_overrides_from_args(args)["exclude_discovered_skills"] is True
+
+
+@pytest.mark.asyncio
+async def test_fixture_read_scope_refuses_before_dispatch_and_survives_resume_and_fork(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ash.commands.permissions import add_cli_permission_rule
+    from ash.tools.base import ToolResult
+
+    home, work = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    for path in ("README.md", "other.md"):
+        (work / path).write_text("Synthetic fixture only.")
+    (work / "alias").symlink_to(work / "other.md")
+    add_cli_permission_rule(
+        work, "deny", "read_file", except_files=["README.md", "alias"]
+    )
+    add_cli_permission_rule(work, "allow", "read_file")
+    add_cli_permission_rule(work, "deny", "browser_tabs")
+    add_cli_permission_rule(
+        work, "allow", "run_command", exact=['command_line="fixture-test"']
+    )
+    edit = {
+        "file_path": "README.md",
+        "target_content": "Synthetic fixture only.",
+        "replacement_content": "Synthetic revised fixture.",
+    }
+    add_cli_permission_rule(
+        work,
+        "allow",
+        "replace_file_content",
+        exact=[f"{k}={json.dumps(v)}" for k, v in edit.items()],
+    )
+    config = AshConfig(
+        model="local/runtime-model",
+        workspace_root=work,
+        db_directory=home / "db",
+        memory_backend="off",
+        repo_map_enabled=False,
+        automation_enabled=False,
+        lsp_enabled=False,
+        exclude_discovered_skills=True,
+    )
+    runtime = build_runtime(
+        config,
+        HeadlessUI(output_format="text", stream=io.StringIO()),
+        provider=RuntimeProvider(),
+        workspace_trusted=False,
+        run_maintenance=False,
+    )
+    loop = runtime.loop
+    handlers = []
+
+    async def canary(**kwargs):
+        handlers.append(kwargs)
+        return ToolResult(success=True, output="synthetic", exit_code=0)
+
+    for name in (
+        "read_file",
+        "read_files",
+        "run_command",
+        "replace_file_content",
+        "browser_tabs",
+    ):
+        monkeypatch.setattr(loop.tools[name], "run", canary)
+
+    async def dispatch(name, args, admitted):
+        before = len(handlers)
+        await loop.execute_tool(name, args)
+        row = loop.session_store.load_session(
+            loop.current_session.session_id
+        ).tool_calls[-1]
+        assert row.tool_name == name
+        assert (row.approved, row.dispatched, row.executed) == (admitted,) * 3
+        assert len(handlers) == before + int(admitted)
+
+    try:
+        parent = await loop.start_session()
+        await dispatch("read_file", {"file_path": "README.md"}, True)
+        await dispatch("read_file", {"file_path": "other.md"}, False)
+        await dispatch("read_file", {"file_path": "alias"}, False)
+        await dispatch("read_files", {"files": [{"file_path": "README.md"}]}, True)
+        await dispatch(
+            "read_files",
+            {"files": [{"file_path": "README.md"}, {"file_path": "other.md"}]},
+            False,
+        )
+        await dispatch("run_command", {"command_line": "fixture-test"}, True)
+        await dispatch("run_command", {"command_line": "different-fixture-test"}, False)
+        await dispatch("replace_file_content", edit, True)
+        await dispatch("replace_file_content", {**edit, "file_path": "other.md"}, False)
+        await loop.execute_tool("search_tools", {"query": "browser_tabs", "limit": 1})
+        assert loop.session_store.load_session(parent.session_id).tool_calls[-1].success
+        await dispatch("browser_tabs", {}, False)
+        fork = loop.session_store.fork_session(parent.session_id, message_count=0)
+        for session in (fork, parent):
+            await loop.start_session(session.session_id)
+            await dispatch("read_file", {"file_path": "other.md"}, False)
+            await dispatch("read_file", {"file_path": "README.md"}, True)
+    finally:
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scoped_interactive_reader_rechecks_policy_and_opens_single_link_snapshot(
+    tmp_path,
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from ash.commands.permissions import add_cli_permission_rule
+    from ash.safety.grants import PermissionRule
+    from ash.safety.scoped_io import ScopedFileChanged
+    from ash.tools import filesystem
+    from ash.ui.turn_input import InteractiveTurnController
+
+    home, work = tmp_path / "home", tmp_path / "fixture"
+    home.mkdir()
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    for name in ("one.md", "other.md"):
+        (work / name).write_text("Harmless synthetic text.\n")
+    add_cli_permission_rule(work, "deny", "read_file", except_files=["one.md"])
+    cfg = AshConfig(
+        model="local/fixture",
+        workspace_root=work,
+        db_directory=home / "db",
+        memory_backend="off",
+        repo_map_enabled=False,
+        automation_enabled=False,
+        lsp_enabled=False,
+        exclude_discovered_skills=True,
+    )
+    loop = build_runtime(
+        cfg,
+        HeadlessUI(output_format="text", stream=io.StringIO()),
+        provider=RuntimeProvider(),
+        workspace_trusted=False,
+        run_maintenance=False,
+    ).loop
+    controller = InteractiveTurnController(
+        loop,
+        object(),
+        SimpleNamespace(is_tool_approved_for_session=lambda _name: True),
+    )
+    dialogs, reads = [], []
+    changed = False
+    real_snapshot = filesystem.snapshot_scoped_file
+
+    def observe(path, guard, *, require_single_link, max_bytes):
+        reads.append((Path(path).name, require_single_link))
+        if changed:
+            raise ScopedFileChanged("synthetic snapshot changed")
+        return real_snapshot(
+            path, guard, max_bytes=max_bytes, require_single_link=require_single_link
+        )
+
+    async def refuse_dialog(name, _arguments):
+        dialogs.append(name)
+        return False
+
+    monkeypatch.setattr(filesystem, "snapshot_scoped_file", observe)
+    monkeypatch.setattr(controller, "_prompt_tool_approval", refuse_dialog)
+    loop.on_tool_approval = controller._request_approval
+    one, other = {"file_path": "one.md"}, {"file_path": "other.md"}
+
+    async def dispatch(name, arguments):
+        await loop.execute_tool(name, arguments)
+        return loop.session_store.load_session(
+            loop.current_session.session_id
+        ).tool_calls[-1]
+
+    try:
+        await loop.start_session()
+        assert (await dispatch("read_file", one)).success
+        assert (await dispatch("read_files", {"files": [one]})).success
+        assert not (await dispatch("read_files", {"files": [one, other]})).dispatched
+        assert not await controller._request_approval("read_file", other)
+        assert reads == [("one.md", True), ("one.md", True)] and not dialogs
+
+        # Existing explicit ASK must beat even a tool-wide UI/session preference.
+        loop.permission_policy.set_managed_rules(
+            [PermissionRule.create("ask", "read_file")]
+        )
+        assert not (await dispatch("read_file", one)).dispatched
+        assert dialogs == ["read_file"] and len(reads) == 2
+        loop.permission_policy.set_managed_rules([])
+
+        # A callback can yield; a stricter rule is not inherited as a stale approval.
+        async def tighten(name, arguments):
+            assert await controller._request_approval(name, arguments)
+            loop.permission_policy.set_managed_rules(
+                [PermissionRule.create("deny", "read_file")]
+            )
+            return True
+
+        loop.on_tool_approval = tighten
+        assert not (await dispatch("read_file", one)).dispatched and len(reads) == 2
+        loop.permission_policy.set_managed_rules([])
+        loop.on_tool_approval = controller._request_approval
+
+        # A refused descriptor snapshot must not fall back to an ordinary read.
+        changed = True
+        for name, args in [("read_file", one), ("read_files", {"files": [one]})]:
+            assert not (await dispatch(name, args)).success
+        assert reads == [("one.md", True)] * 4
+        loop.permission_policy.set_persistent_rules([])
+        assert (await dispatch("read_file", other)).success
+        assert len(reads) == 4  # ordinary reads retain their original reader
+    finally:
+        await loop.aclose()
+
+
+def test_scoped_read_requires_current_invocation_approval() -> None:
+    from ash.core.loop import _scoped_read_approval_denial
+    from ash.safety.policy import PolicyAction, PolicyDecision
+
+    allow = PolicyDecision(PolicyAction.ALLOW, "read-only tool")
+    ask = PolicyDecision(PolicyAction.ASK, "matched ask rule", "rule-a")
+    other_ask = PolicyDecision(PolicyAction.ASK, "matched ask rule", "rule-b")
+    deny = PolicyDecision(PolicyAction.DENY, "matched deny rule", "rule-c")
+
+    def check(
+        original: PolicyDecision,
+        fresh: PolicyDecision,
+        *,
+        deferred: bool = False,
+        same_authority: bool = True,
+    ) -> PolicyDecision | None:
+        return _scoped_read_approval_denial(
+            original, fresh, deferred_approval=deferred, same_authority=same_authority
+        )
+
+    changed = PolicyDecision(PolicyAction.DENY, "scoped read approval changed")
+    # A fan-out child's first decision is not what its deferred approval saw.
+    assert check(ask, ask, deferred=True) == changed
+    assert check(allow, allow, deferred=True) == changed
+    assert check(ask, deny, deferred=True) is deny
+    assert check(allow, ask) == changed
+    assert check(ask, other_ask) == changed
+    assert check(ask, ask, same_authority=False) == changed
+    assert check(ask, deny) is deny
+    assert check(ask, ask) is None
+    assert check(allow, allow) is None
+
+
+def test_scoped_read_approval_distinguishes_rule_authorities() -> None:
+    from ash.core.loop import _file_read_approval_authority
+    from ash.safety.grants import ArgumentMatcher, MatchOperator, PermissionRule, RuleEffect
+    from ash.safety.policy import PermissionPolicy
+
+    ask = PermissionRule.create(
+        RuleEffect.ASK, "read_file", [ArgumentMatcher("file_path", MatchOperator.EXACT, "a.txt")]
+    )
+    policy = PermissionPolicy(persistent_rules=[ask])
+    initial = _file_read_approval_authority(policy)
+    policy.add_session_rule(PermissionRule.create(RuleEffect.ALLOW, "read_file"))
+    policy.set_managed_rules([PermissionRule.create(RuleEffect.ASK, "git_status")])
+    assert _file_read_approval_authority(policy) == initial
+    policy.set_persistent_rules([])
+    policy.set_managed_rules([ask])
+    managed = _file_read_approval_authority(policy)
+    assert managed != initial
+    policy.set_managed_rules([ask, PermissionRule.create(RuleEffect.ASK, "read_files")])
+    assert _file_read_approval_authority(policy) != managed

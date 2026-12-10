@@ -1056,6 +1056,11 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
             help=f"Add a persistent {effect} rule for one tool",
         )
         permissions_rule.add_argument("tool_name")
+        if effect == "deny":
+            permissions_rule.add_argument(
+                "--except-files", nargs="+", metavar="FILE",
+                help="Only for read_file: refuse every file except these literal workspace paths.",
+            )
         permissions_rule.add_argument(
             "--exact",
             action="append",

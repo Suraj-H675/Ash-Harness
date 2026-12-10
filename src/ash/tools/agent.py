@@ -2230,6 +2230,17 @@ class SpawnAgentTool(BaseTool):
             expected_project_root_identity=workspace_identity,
         )
         worker_policy = self._worker_permission_policy()
+        if worker_policy.restricts_file_reads and (
+            guard.project_root != self.safety_guard.project_root
+            or self.safety_guard.project_root_identity is None
+            or guard.project_root_identity != self.safety_guard.project_root_identity
+        ):
+            # A parent file list is not a grant in a different worker checkout.
+            from ash.safety.grants import PermissionRule
+
+            worker_policy.set_managed_rules(
+                [*worker_policy.managed_rules, PermissionRule.create("deny", "read_file")]
+            )
         worker_safety_tier = worker_policy.mode.value
         worker_config = (
             self._config.model_copy(
@@ -2442,7 +2453,7 @@ class SpawnAgentTool(BaseTool):
             async def approve_worker_tool(
                 tool_name: str, arguments: dict[str, Any]
             ) -> bool | str | tuple[bool, str]:
-                decision = worker_policy.evaluate(tool_name, arguments)
+                decision = loop.evaluate_tool_permission(tool_name, arguments)
                 if decision.action == PolicyAction.ALLOW:
                     return True
                 if decision.action == PolicyAction.DENY:
@@ -2488,7 +2499,7 @@ class SpawnAgentTool(BaseTool):
             async def approve_durable_worker_tool(
                 tool_name: str, arguments: dict[str, Any]
             ) -> bool | str | tuple[bool, str]:
-                decision = worker_policy.evaluate(tool_name, arguments)
+                decision = loop.evaluate_tool_permission(tool_name, arguments)
                 if decision.action == PolicyAction.ALLOW:
                     return True
                 if decision.action == PolicyAction.DENY:

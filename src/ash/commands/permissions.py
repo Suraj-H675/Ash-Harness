@@ -258,25 +258,25 @@ def add_cli_permission_rule(
     suffix: list[str] | None = None,
     domain: list[str] | None = None,
     command_prefix: list[str] | None = None,
+    except_files: list[str] | None = None,
 ) -> tuple[PermissionRule, list[PermissionRule]]:
     if command_prefix and tool_name != "run_command":
         raise ValueError("--command-prefix is only valid for run_command")
-    rule = PermissionRule.create(
-        effect,
-        tool_name,
-        build_argument_matchers(
-            exact=exact,
-            contains=contains,
-            maximum=maximum,
-            allowed_set=in_set,
-            prefix=prefix,
-            path_prefix=path_prefix,
-            path_glob=path_glob,
-            suffix=suffix,
-            domain=domain,
-            command_prefix=command_prefix,
-        ),
+    matchers = build_argument_matchers(
+        exact=exact,
+        contains=contains,
+        maximum=maximum,
+        allowed_set=in_set,
+        prefix=prefix,
+        path_prefix=path_prefix,
+        path_glob=path_glob,
+        suffix=suffix,
+        domain=domain,
+        command_prefix=command_prefix,
     )
+    if except_files is not None:
+        matchers.append(ArgumentMatcher("file_path", MatchOperator.OUTSIDE_FILES, except_files))
+    rule = PermissionRule.create(effect, tool_name, matchers)
     return rule, add_permission_rule(workspace, rule)
 
 

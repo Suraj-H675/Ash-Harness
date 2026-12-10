@@ -318,10 +318,12 @@ class InteractiveTurnController:
     async def _request_approval(
         self, tool_name: str, arguments: dict[str, object]
     ) -> bool | str:
-        decision = self.loop.permission_policy.evaluate(tool_name, dict(arguments))
+        decision = self.loop.evaluate_tool_permission(tool_name, dict(arguments))
+        if decision.action == PolicyAction.DENY:
+            return False
         if decision.action == PolicyAction.ALLOW:
             return True
-        if self.ui.is_tool_approved_for_session(tool_name):
+        if decision.rule_id is None and self.ui.is_tool_approved_for_session(tool_name):
             return True
         return await self._prompt_tool_approval(tool_name, arguments)
 

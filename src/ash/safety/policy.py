@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from ash.safety.grants import PermissionRule, RuleEffect
+from ash.safety.grants import MatchOperator, PermissionRule, RuleEffect
+from ash.safety.guard import SafetyGuard
 
 
 MAX_SESSION_PERMISSION_RULES = 1024
@@ -156,11 +157,22 @@ class PermissionPolicy:
         self.session_rules.append(rule)
         return True
 
+    @property
+    def restricts_file_reads(self) -> bool:
+        return any(
+            rule.tool_name == "read_file"
+            and bool(rule.matchers)
+            and rule.matchers[0].operator == MatchOperator.OUTSIDE_FILES
+            for rules in (self.managed_rules, self.session_rules, self.persistent_rules)
+            for rule in rules
+        )
+
     def _matching_rule(
         self,
         effect: RuleEffect,
         tool_name: str,
         arguments: dict[str, Any],
+        read_guard: SafetyGuard | None = None,
     ) -> PermissionRule | None:
         return next(
             (
@@ -170,7 +182,7 @@ class PermissionPolicy:
                     *self.session_rules,
                     *self.persistent_rules,
                 )
-                if rule.effect == effect and rule.matches(tool_name, arguments)
+                if rule.effect == effect and rule.matches(tool_name, arguments, read_guard=read_guard)
             ),
             None,
         )
@@ -179,13 +191,15 @@ class PermissionPolicy:
         self,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        read_guard: SafetyGuard | None = None,
     ) -> PolicyDecision:
         read_only = is_read_only_tool_call(tool_name, arguments)
         if self.mode == PermissionMode.DRY_RUN:
             return PolicyDecision(
                 PolicyAction.DENY, "dry-run mode forbids side effects"
             )
-        deny_rule = self._matching_rule(RuleEffect.DENY, tool_name, arguments)
+        deny_rule = self._matching_rule(RuleEffect.DENY, tool_name, arguments, read_guard)
         if deny_rule is not None:
             return PolicyDecision(
                 PolicyAction.DENY,
@@ -199,11 +213,17 @@ class PermissionPolicy:
             # malformed batches are rejected by the tool schema downstream.
             file_requests = arguments.get("files")
             pending_ask: PolicyDecision | None = None
+            if self.restricts_file_reads and (
+                not isinstance(file_requests, list)
+                or not file_requests
+                or any(not isinstance(item, dict) for item in file_requests)
+            ):
+                return PolicyDecision(PolicyAction.DENY, "unverified scoped read batch")
             if isinstance(file_requests, list):
                 for item in file_requests:
                     if not isinstance(item, dict):
                         continue
-                    decision = self.evaluate("read_file", item)
+                    decision = self.evaluate("read_file", item, read_guard=read_guard)
                     if decision.action == PolicyAction.DENY:
                         return decision
                     if decision.action == PolicyAction.ASK:

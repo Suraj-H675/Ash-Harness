@@ -4055,3 +4055,92 @@ async def test_isolated_agent_requires_branch_apply_before_resume(tmp_path) -> N
     assert result.success is False
     assert "Apply isolated branch" in (result.error or "")
     await tool.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("shared_root", [False, True])
+async def test_fixture_worker_approval_checks_its_own_bound_reader(
+    tmp_path, monkeypatch, durable, shared_root
+):
+    from ash.safety.grants import ArgumentMatcher, MatchOperator
+    from ash.sandbox.manager import SandboxManager
+
+    fixture, alternate = tmp_path / "fixture", tmp_path / "other-workspace"
+    for workspace in (fixture, alternate):
+        workspace.mkdir()
+        (workspace / "listed").write_text("Synthetic fixture.")
+    worker_root = fixture if shared_root else alternate
+    policy = PermissionPolicy(
+        "interactive",
+        persistent_rules=[
+            PermissionRule.create(
+                "deny",
+                "read_file",
+                [ArgumentMatcher("file_path", MatchOperator.OUTSIDE_FILES, ["listed"])],
+            )
+        ],
+    )
+    state = SharedState(tmp_path / "agents.db")
+    tool = SpawnAgentTool(
+        SafetyGuard(fixture),
+        state,
+        FakeProvider,
+        config=AshConfig(workspace_root=fixture, safety_tier="interactive"),
+    )
+    tool.set_permission_policy_provider(lambda: policy)
+    prompts = []
+
+    async def witness(loop, _task):
+        # Exercise the real closures on the actual inherited worker registry.
+        approve = loop.on_tool_approval
+        assert await approve("read_file", {"file_path": "listed"}) is shared_root
+        assert not await approve("read_file", {"file_path": "not-listed"})
+        assert "read_files" not in loop.tools
+        assert not await approve("read_files", {"files": [{"file_path": "listed"}]})
+        assert not await approve(
+            "write_file", {"file_path": "listed", "content": "not dispatched"}
+        )
+        return "done"
+
+    async def broker(_agent_id, name, _arguments):
+        prompts.append(("broker", name))
+        return False
+
+    async def inbox(**kw):
+        prompts.append(("durable", kw["tool_name"]))
+        return False
+
+    # Only approval wiring is under test; no provider, process effects or task queue.
+    monkeypatch.setattr(AshLoop, "run_turn", witness)
+    monkeypatch.setattr(SandboxManager, "_backend_available", lambda self, name: False)
+    monkeypatch.setattr(
+        type(state.tasks), "mark_recovery_unsafe", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(tool, "_consume_worker_messages", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool, "_await_durable_approval", inbox)
+    try:
+        result, *_ = await tool._run_worker_loop(
+            role="coder",
+            execution_role="coder",
+            agent_definition=None,
+            task="observe synthetic approvals",
+            workspace=worker_root,
+            workspace_identity=SafetyGuard(worker_root).project_root_identity,
+            agent_id="fixture",
+            durable_task_id="offline",
+            durable_lease_token="offline",
+            lease_heartbeat=None,
+            token_budget=1000,
+            time_budget_seconds=4,
+            dependency_context="",
+            approval_broker=None if durable else broker,
+            durable_approval=durable,
+            durable_attempt=1,
+            spawn_depth=0,
+            attempt_state={},
+        )
+        assert result == "done"
+        assert prompts == [("durable" if durable else "broker", "write_file")]
+    finally:
+        await tool.aclose()

@@ -137,6 +137,7 @@ from ash.providers.retry import (
     retry_delay,
 )
 from ash.repo.repomap import RepoMap
+from ash.safety.grants import RuleEffect
 from ash.safety.guard import SafetyGuard, SafetyViolation
 from ash.safety.policy import (
     PermissionMode,
@@ -185,6 +186,44 @@ MAX_SCHEDULED_HOOK_LIFECYCLE_TASKS = 32
 HOOK_LIFECYCLE_SHUTDOWN_GRACE_SECONDS = 5.0
 MAX_COMMAND_MEMORY_ALLOWANCE_CHARS = 65_536
 _APPROVAL_RESULT_UNSET = object()
+_SCOPED_READ_TOOLS = frozenset({"read_file", "read_files"})
+
+
+def _file_read_approval_authority(
+    policy: PermissionPolicy,
+) -> tuple[PermissionPolicy, PermissionMode, tuple[tuple[str, ...], ...]]:
+    # Keep authority sources distinct. In a grouped read the visible decision
+    # may report just one ASK, while other applicable rules have changed.
+    # A user's newly saved ALLOW does not override an ASK or DENY for reads.
+    return (
+        policy,
+        policy.mode,
+        tuple(
+            tuple(
+                rule.rule_id for rule in rules
+                if rule.tool_name in _SCOPED_READ_TOOLS and rule.effect != RuleEffect.ALLOW
+            )
+            for rules in (policy.managed_rules, policy.session_rules, policy.persistent_rules)
+        ),
+    )
+
+
+def _scoped_read_approval_denial(
+    prompted_under: PolicyDecision,
+    fresh: PolicyDecision,
+    *,
+    deferred_approval: bool,
+    same_authority: bool,
+) -> PolicyDecision | None:
+    if fresh.action == PolicyAction.DENY:
+        return fresh
+    if deferred_approval or (
+        fresh.action == PolicyAction.ASK and (
+            fresh != prompted_under or not same_authority
+        )
+    ):
+        return PolicyDecision(PolicyAction.DENY, "scoped read approval changed")
+    return None
 
 
 class _TurnToolResultImages:
@@ -8399,6 +8438,25 @@ class AshLoop:
             raise RuntimeError("single mediated tool call returned an invalid result count")
         return results[0]
 
+    def evaluate_tool_permission(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        tools: dict[str, BaseTool] | None = None,
+    ) -> PolicyDecision:
+        """Re-evaluate this call using the actual read tool, never a saved approval."""
+        policy = self.permission_policy
+        if name in _SCOPED_READ_TOOLS and policy.restricts_file_reads:
+            from ash.tools.filesystem import verified_scope_reader
+
+            registry = self.tools if tools is None else tools
+            reader = verified_scope_reader(name, registry.get(name), self.safety_guard)
+            return policy.evaluate(
+                name, arguments, read_guard=reader.safety_guard if reader else None
+            )
+        return policy.evaluate(name, arguments)
+
     async def _execute_tool_calls(
         self,
         tool_calls: list[dict[str, Any]],
@@ -8445,13 +8503,18 @@ class AshLoop:
             if not safe_by_contract:
                 return False
             if self.on_tool_approval is not None or self.ui.has_approval_callback:
-                return True
+                # On scoped reads, gather approval in the invocation that
+                # will use it, rather than hand it off to a fan-out child.
+                return not (
+                    tool_name in _SCOPED_READ_TOOLS
+                    and self.permission_policy.restricts_file_reads
+                )
             arguments = call.get("arguments")
             if not isinstance(arguments, dict):
                 return False
             try:
-                decision = self.permission_policy.evaluate(
-                    tool_name, deepcopy(arguments)
+                decision = self.evaluate_tool_permission(
+                    tool_name, deepcopy(arguments), tools=active_tools
                 )
             except (TypeError, ValueError):
                 return False
@@ -8494,8 +8557,8 @@ class AshLoop:
                     parallel_batch = False
                     break
 
-                decision = self.permission_policy.evaluate(
-                    tool_name, deepcopy(arguments)
+                decision = self.evaluate_tool_permission(
+                    tool_name, deepcopy(arguments), tools=active_tools
                 )
                 navigation_budget = (
                     navigation_output_budgets.get(call_id)
@@ -8796,8 +8859,8 @@ class AshLoop:
                     and self._navigation_projection_safe()
                     and self.on_tool_approval is None
                     and not self.ui.has_approval_callback
-                    and self.permission_policy.evaluate(
-                        tool_name, deepcopy(arguments)
+                    and self.evaluate_tool_permission(
+                        tool_name, deepcopy(arguments), tools=active_tools
                     ).action == PolicyAction.ALLOW
                 )
 
@@ -8824,8 +8887,8 @@ class AshLoop:
                             "invalid_arguments", "invalid_search", "navigation_budget",
                         }
                         and can_attest_navigation_rejection()
-                        and self.permission_policy.evaluate(
-                            tool_name, deepcopy(arguments)
+                        and self.evaluate_tool_permission(
+                            tool_name, deepcopy(arguments), tools=active_tools
                         ).action != PolicyAction.DENY
                     )
                 )
@@ -8919,8 +8982,16 @@ class AshLoop:
             # the navigation result would not fit the context. Evaluating
             # policy has no external side effects; do NOT seek user approval
             # or dispatch before the budget refusal.
-            decision = self.permission_policy.evaluate(
-                tool_name, deepcopy(arguments)
+            restrict_opened_read = (
+                tool_name in _SCOPED_READ_TOOLS
+                and self.permission_policy.restricts_file_reads
+            )
+            decision = self.evaluate_tool_permission(
+                tool_name, deepcopy(arguments), tools=active_tools
+            )
+            scoped_read_authority = (
+                _file_read_approval_authority(self.permission_policy)
+                if restrict_opened_read else None
             )
             navigation_budget = (
                 navigation_output_budgets.get(call_id)
@@ -9028,6 +9099,26 @@ class AshLoop:
                 approved = self.ui.request_tool_approval(
                     tool_name, deepcopy(arguments)
                 )
+            if approved and tool_name in _SCOPED_READ_TOOLS and (
+                restrict_opened_read or self.permission_policy.restricts_file_reads
+            ):
+                # Scope may have been enabled since an ordinary batch queued
+                # its callback. That handoff is not a scoped approval.
+                fresh = self.evaluate_tool_permission(
+                    tool_name, arguments, tools=active_tools
+                )
+                approval_denial = _scoped_read_approval_denial(
+                    decision,
+                    fresh,
+                    deferred_approval=_approval_override is not _APPROVAL_RESULT_UNSET,
+                    same_authority=(
+                        scoped_read_authority
+                        == _file_read_approval_authority(self.permission_policy)
+                    ),
+                )
+                if approval_denial is not None:
+                    decision, approved = approval_denial, False
+                restrict_opened_read = True
             if not (
                 decision.action == PolicyAction.DENY
                 and _preapproved_record is not None
@@ -9346,8 +9437,19 @@ class AshLoop:
                             reference_admission_context = (
                                 tool.reference_admission_context(verified_batch_reference)
                             )
+                    opened_read_context: ContextManager[None] = nullcontext()
+                    if restrict_opened_read or (
+                        tool_name in _SCOPED_READ_TOOLS
+                        and self.permission_policy.restricts_file_reads
+                    ):
+                        from ash.tools.filesystem import verified_scope_reader
+
+                        reader = verified_scope_reader(tool_name, tool, self.safety_guard)
+                        if reader is None:
+                            raise SafetyViolation("Unverified scoped file reader.")
+                        opened_read_context = reader.require_single_link()
                     with tool.event_context(tool_context):
-                        with reference_admission_context:
+                        with reference_admission_context, opened_read_context:
                             tool_started = True
                             result_dict = await _execute_tool_once(
                                 tool,

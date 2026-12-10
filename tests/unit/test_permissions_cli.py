@@ -672,3 +672,122 @@ def test_runtime_permission_mode_changes_are_audit_chained(
         assert store.verify_audit_log(session.session_id) == []
     finally:
         pass
+
+
+def test_explicit_read_file_boundary_cli_and_deny_precedence(
+    tmp_path, monkeypatch, capsys
+):
+    from ash.safety.grants import (
+        ArgumentMatcher,
+        MatchOperator,
+        PermissionRule,
+        RuleEffect,
+        load_permission_rules,
+    )
+    from ash.safety.guard import SafetyGuard
+    from ash.safety.policy import PermissionPolicy, PolicyAction
+
+    home, workspace = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    workspace.mkdir()
+    (workspace / "README.md").touch()
+    (workspace / "source.py").touch()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(workspace)
+    guard = SafetyGuard(workspace)
+    assert (
+        main(
+            [
+                "permissions",
+                "deny",
+                "read_file",
+                "--except-files",
+                "README.md",
+                "source.py",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    rule = load_permission_rules(workspace)[0]
+    assert (
+        PermissionRule.from_payload(json.loads(capsys.readouterr().out)["rules"][0])
+        == rule
+    )
+    policy = PermissionPolicy("auto_approve", persistent_rules=[rule])
+
+    def action(path, **kw):
+        return policy.evaluate("read_file", {"file_path": path}, **kw).action
+
+    assert action("README.md", read_guard=guard) == PolicyAction.ALLOW
+    for path in (
+        "other",
+        "./README.md",
+        "../repo/README.md",
+        str(workspace / "README.md"),
+    ):
+        assert action(path, read_guard=guard) == PolicyAction.DENY
+    link = workspace / "readme-copy"
+    link.hardlink_to(workspace / "README.md")
+    assert action("README.md", read_guard=guard) == PolicyAction.DENY
+    link.unlink()
+    (workspace / "source.py").unlink()
+    assert action("source.py", read_guard=guard) == PolicyAction.DENY
+    (workspace / "source.py").touch()
+    assert action("README.md") == PolicyAction.DENY  # no executing workspace
+    assert (
+        policy.evaluate("read_files", {"files": [{}]}, read_guard=guard).action
+        == PolicyAction.DENY
+    )
+    assert (
+        policy.evaluate("read_files", {}, read_guard=guard).action == PolicyAction.DENY
+    )
+    second = PermissionRule.create(
+        "deny",
+        "read_file",
+        [
+            ArgumentMatcher("file_path", MatchOperator.OUTSIDE_FILES, ["source.py"]),
+        ],
+    )
+    policy.set_managed_rules([second])
+    assert action("README.md", read_guard=guard) == PolicyAction.DENY
+    assert action("source.py", read_guard=guard) == PolicyAction.ALLOW
+    policy.set_managed_rules([PermissionRule.create(RuleEffect.ASK, "read_file")])
+    assert action("README.md", read_guard=guard) == PolicyAction.ASK
+    assert action("other", read_guard=guard) == PolicyAction.DENY
+    policy.set_managed_rules([PermissionRule.create(RuleEffect.DENY, "read_file")])
+    assert action("README.md", read_guard=guard) == PolicyAction.DENY
+    assert (
+        PermissionPolicy().evaluate("read_file", {"file_path": "other"}).action
+        == PolicyAction.ALLOW
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../a", "/a", "./a", "a/../b", "a//b", "~/a", "a*", "C:/a", "a\\b", "", "a/."],
+)
+def test_explicit_file_rule_requires_literal_workspace_names(name):
+    from ash.safety.grants import ArgumentMatcher, MatchOperator, PermissionGrantError
+
+    with pytest.raises(PermissionGrantError):
+        ArgumentMatcher("file_path", MatchOperator.OUTSIDE_FILES, [name])
+
+
+def test_except_files_is_only_a_standalone_read_denial():
+    from ash.safety.grants import (
+        ArgumentMatcher,
+        MatchOperator,
+        PermissionGrantError,
+        PermissionRule,
+    )
+
+    m = ArgumentMatcher("file_path", MatchOperator.OUTSIDE_FILES, ["a", "b"])
+    for action, tool, matchers in [
+        ("allow", "read_file", [m]),
+        ("ask", "read_file", [m]),
+        ("deny", "run_command", [m]),
+        ("deny", "read_file", [m, ArgumentMatcher("max_chars", MatchOperator.MAX, 4)]),
+    ]:
+        with pytest.raises(PermissionGrantError):
+            PermissionRule.create(action, tool, matchers)
