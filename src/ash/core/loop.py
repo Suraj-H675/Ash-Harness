@@ -8815,6 +8815,17 @@ class AshLoop:
             )
             arguments = deepcopy(raw_arguments)
             tool = active_tools.get(tool_name)
+            withheld_denial: PolicyDecision | None = None
+            redaction_tool = tool
+            if tool is None and tool_name in self.permission_policy.unconditionally_denied_tools():
+                withheld = self.tools.get(tool_name)
+                if withheld is not None:
+                    denied = self.permission_policy.evaluate(tool_name, arguments)
+                    if denied.action == PolicyAction.DENY:
+                        # A registered but undisclosed tool still gets the policy's refusal.
+                        # Keep it absent from the request's dispatch snapshot.
+                        withheld_denial = denied
+                        redaction_tool = withheld
             _log.debug(
                 "executing tool {!r} with argument keys {}",
                 tool_name,
@@ -8826,7 +8837,7 @@ class AshLoop:
                 else ToolCallRecord(
                     call_id=call_id,
                     tool_name=tool_name,
-                    arguments=redact_tool_arguments(tool, arguments),
+                    arguments=redact_tool_arguments(redaction_tool, arguments),
                     approved=False,
                     executed=False,
                     timestamp=_utc_now(),
@@ -8966,32 +8977,32 @@ class AshLoop:
                 if breaker_failure:
                     record_breaker_outcome(tool_name, False)
 
-            if tool is None:
-                await reject_invalid_call(
-                    error=_bounded_durable_tool_error(
-                        f"Unknown tool: {tool_name}", fallback="Unknown tool"
-                    ),
-                    provider_error=f"Unknown tool: {tool_name}",
-                )
-                continue
-
-            try:
-                if tool.args_schema is not None:
-                    tool.validate_args(**deepcopy(arguments))
-            except (TypeError, ValueError) as exc:
-                error = (
-                    _file_edit_argument_validation_error(exc, tool)
-                    if isinstance(exc, ValidationError)
-                    else None
-                )
-                await reject_invalid_call(
-                    error=_bounded_durable_tool_error(
-                        error or f"Invalid tool arguments: {exc}",
-                        fallback="Invalid tool arguments",
-                    ),
-                    safe_rejection_kind="invalid_arguments",
-                )
-                continue
+            if withheld_denial is None:
+                if tool is None:
+                    await reject_invalid_call(
+                        error=_bounded_durable_tool_error(
+                            f"Unknown tool: {tool_name}", fallback="Unknown tool"
+                        ),
+                        provider_error=f"Unknown tool: {tool_name}",
+                    )
+                    continue
+                try:
+                    if tool.args_schema is not None:
+                        tool.validate_args(**deepcopy(arguments))
+                except (TypeError, ValueError) as exc:
+                    error = (
+                        _file_edit_argument_validation_error(exc, tool)
+                        if isinstance(exc, ValidationError)
+                        else None
+                    )
+                    await reject_invalid_call(
+                        error=_bounded_durable_tool_error(
+                            error or f"Invalid tool arguments: {exc}",
+                            fallback="Invalid tool arguments",
+                        ),
+                        safe_rejection_kind="invalid_arguments",
+                    )
+                    continue
 
             # Policy DENY must retain its normal safety_block audit even if
             # the navigation result would not fit the context. Evaluating
@@ -9001,7 +9012,7 @@ class AshLoop:
                 tool_name in _SCOPED_READ_TOOLS
                 and self.permission_policy.restricts_file_reads
             )
-            decision = self.evaluate_tool_permission(
+            decision = withheld_denial or self.evaluate_tool_permission(
                 tool_name, deepcopy(arguments), tools=active_tools
             )
             scoped_read_authority = (
@@ -9232,6 +9243,7 @@ class AshLoop:
                 results.append(result_payload)
                 continue
 
+            assert tool is not None  # A withheld tool can only reach the denial above.
             # Persist approved intent before execution so a fresh process can
             # distinguish an interrupted tool from an unstarted request.
             if self._safe_edit_preflight:

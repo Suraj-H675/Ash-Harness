@@ -1157,8 +1157,28 @@ async def test_blanket_denials_hide_tools_from_declarations_and_discovery(
         assert calls[0].error == "matched deny rule"
         assert not calls[0].approved and not calls[0].dispatched and not calls[0].executed
 
+        [hidden] = await loop._execute_tool_calls(
+            [{"call_id": "hidden", "name": "list_dir", "arguments": {"text": "."}}],
+            session, tools_snapshot=visible,
+        )
+        assert hidden["success"] is False
+        calls = loop.session_store.load_session(session.session_id).tool_calls
+        assert calls[-1].error == "matched deny rule"
+        assert not calls[-1].approved and not calls[-1].dispatched and not calls[-1].executed
+        log = loop.session_store.list_audit_logs(session.session_id)[-1]
+        assert log.action_type == "safety_block"
+        assert log.result == "BLOCKED_BY_GUARD"
+
         loop.permission_policy.set_managed_rules([])
         loop.permission_policy.set_persistent_rules([])
+        [not_in_snapshot] = await loop._execute_tool_calls(
+            [{"call_id": "unavailable", "name": "list_dir", "arguments": {"text": "."}}],
+            session, tools_snapshot=visible,
+        )
+        assert not_in_snapshot["success"] is False
+        calls = loop.session_store.load_session(session.session_id).tool_calls
+        assert calls[-1].error == "Unknown tool: list_dir"
+        assert not calls[-1].approved and not calls[-1].dispatched and not calls[-1].executed
         assert "list_dir" in loop._provider_tools()
         result = await search.run(query="workspace_diff", limit=1)
         assert json.loads(result.output)["tools"][0]["name"] == "workspace_diff"
