@@ -61,6 +61,11 @@ change the selected approval option. Normal conversation interaction remains
 terminal-native: selection, copy, wheel scrolling, links, and context-menu
 behavior are not routed through Ash's transcript renderer.
 
+A deny for a whole tool also hides that tool from the model's available tool
+list and tool search. A deny on particular arguments still leaves the tool
+available for other requests. The policy is enforced again at dispatch even
+if a model requests a tool it saw before a rule changed.
+
 The advanced selector retains Ash's explicit permission scopes: allow a tool
 for the session, persist an exact project scope, edit and persist an exact
 scope, persist an exact deny, and (for `run_command`) persist a verified command

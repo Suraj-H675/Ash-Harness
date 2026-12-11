@@ -21,6 +21,7 @@ from ash.core.loop import AshLoop, LARGE_CONTEXT_CODING_GUIDANCE, _default_syste
 from ash.core.session import Message, SessionStore
 from ash.providers.base import ProviderABC, StreamChunk
 from ash.providers.capabilities import ProviderCapabilities
+from ash.safety.grants import ArgumentMatcher, MatchOperator, PermissionRule, RuleEffect
 from ash.safety.guard import SafetyGuard
 from ash.tools.base import BaseTool, ToolResult
 from ash.tools.automation import ListAutomationsTool, ManageAutomationTool
@@ -886,9 +887,13 @@ async def test_large_context_prefers_checkpoint_review_without_git_and_git_with_
     try:
         assert "workspace_diff" in loop._provider_tools()
         assert "git_diff" not in loop._provider_tools()
+        loop.permission_policy.set_persistent_rules([PermissionRule.create("deny", "workspace_diff")])
+        assert {"git_diff", "workspace_diff"}.isdisjoint(loop._provider_tools())
         (tmp_path / ".git").mkdir()
         assert "git_diff" in loop._provider_tools()
         assert "workspace_diff" not in loop._provider_tools()
+        loop.permission_policy.set_persistent_rules([PermissionRule.create("deny", "git_diff")])
+        assert {"git_diff", "workspace_diff"}.isdisjoint(loop._provider_tools())
     finally:
         await loop.aclose()
 
@@ -1097,6 +1102,70 @@ async def test_loop_search_catalog_tracks_runtime_additions_and_removals(
     assert json.loads(result.output)["tools"] == []
     assert late.name not in search.activated_names
     await loop.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_tools", [True, False])
+@pytest.mark.parametrize("threshold", [0, 2])
+async def test_blanket_denials_hide_tools_from_declarations_and_discovery(
+    tmp_path: Path, native_tools: bool, threshold: int,
+) -> None:
+    guard = SafetyGuard(tmp_path)
+    catalog = {
+        name: DummyTool(guard, name, name)
+        for name in ("list_dir", "workspace_diff", "read_file", "replace_file_content")
+    }
+    catalog["replace_file_edits"] = ReplaceFileEditsTool(guard)
+    search = SearchToolsTool(guard, lambda: catalog, threshold=threshold)
+    catalog[search.name] = search
+    provider = ScriptedDiscoveryProvider("no request", None, 65_536, native_tools=native_tools)
+    loop = AshLoop(
+        SessionStore(tmp_path / "restricted-tools.db"),
+        provider, guard, HeadlessUI(output_format="text", stream=io.StringIO()),
+        tmp_path, tools=catalog,
+        config=AshConfig(workspace_root=tmp_path, max_context_tokens=65_536),
+    )
+    try:
+        # Simulate discovery before the owner restricts the tools; stale activations
+        # must not advertise them. A scoped rule does not disable the whole tool.
+        await search.run(query="workspace_diff", limit=1)
+        old_tools, _ = loop._provider_tool_snapshot()
+        assert {"list_dir", "workspace_diff", "replace_file_edits"} <= set(old_tools)
+        loop.permission_policy.set_managed_rules([PermissionRule.create("deny", "list_dir")])
+        loop.permission_policy.set_persistent_rules([PermissionRule.create("deny", "workspace_diff")])
+        loop.permission_policy.add_session_rule(PermissionRule.create("deny", "replace_file_edits"))
+        loop.permission_policy.add_session_rule(PermissionRule.create(
+            RuleEffect.DENY, "replace_file_content",
+            [ArgumentMatcher("text", MatchOperator.EXACT, "protected")],
+        ))
+        visible, declarations = loop._provider_tool_snapshot()
+        assert set(visible) == {"search_tools", "read_file", "replace_file_content"}
+        assert loop._provider_tool_schema_names(declarations) == set(visible)
+        assert set(loop.tools) == set(catalog)
+        result = await search.run(query="workspace_diff", limit=1)
+        assert json.loads(result.output)["tools"] == []
+        assert "workspace_diff" not in search.activated_names
+
+        session = await loop.start_session()
+        [blocked] = await loop._execute_tool_calls(
+            [{"call_id": "stale", "name": "list_dir", "arguments": {"text": "."}}],
+            session, tools_snapshot=old_tools,
+        )
+        assert blocked["success"] is False
+        calls = loop.session_store.load_session(session.session_id).tool_calls
+        assert len(calls) == 1
+        assert calls[0].error == "matched deny rule"
+        assert not calls[0].approved and not calls[0].dispatched and not calls[0].executed
+
+        loop.permission_policy.set_managed_rules([])
+        loop.permission_policy.set_persistent_rules([])
+        assert "list_dir" in loop._provider_tools()
+        result = await search.run(query="workspace_diff", limit=1)
+        assert json.loads(result.output)["tools"][0]["name"] == "workspace_diff"
+        assert "workspace_diff" in loop._provider_tools()
+        assert provider.calls == 0
+    finally:
+        await loop.aclose()
 
 
 @pytest.mark.asyncio

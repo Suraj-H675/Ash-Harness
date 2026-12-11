@@ -87,7 +87,7 @@ class SearchToolsArgs(BaseModel):
 class SearchToolsTool(BaseTool):
     name = "search_tools"
     description = (
-        "Search the complete runtime tool catalog and activate exact schemas for "
+        "Search the available runtime tool catalog and activate exact schemas for "
         "the best matches."
     )
     args_schema = SearchToolsArgs
@@ -130,6 +130,7 @@ class SearchToolsTool(BaseTool):
     async def run(self, **kwargs: Any) -> ToolResult:
         args = SearchToolsArgs(**kwargs)
         catalog = self._catalog()
+        self.prune_activations(set(catalog))
         matches = _rank_tools(catalog, args.query, args.limit)
         selected: list[tuple[str, BaseTool]] = []
         selected_metadata: list[dict[str, Any]] = []

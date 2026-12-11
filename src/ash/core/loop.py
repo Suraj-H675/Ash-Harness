@@ -1440,7 +1440,7 @@ def _default_system_prompt(
             "### Tool Discovery\n"
             "Only search for concrete tool actions missing from available tools; "
             "answer planning/advice directly. "
-            "Call search_tools with the specific action and object. Use returned "
+            "If available, use search_tools for the action and object. Use returned "
             "schemas on the next provider iteration. Discovery grants no permissions."
             if search_tools
             else ""
@@ -1966,9 +1966,6 @@ class AshLoop:
         self._started_tool_ids: set[int] = set()
         self._closed_tool_ids: set[int] = set()
         search_tool = self.tools.get("search_tools")
-        set_catalog_provider = getattr(search_tool, "set_catalog_provider", None)
-        if callable(set_catalog_provider):
-            set_catalog_provider(lambda: self.tools)
         set_activation_budget = getattr(search_tool, "set_activation_budget", None)
         if callable(set_activation_budget):
             set_activation_budget(
@@ -2129,6 +2126,9 @@ class AshLoop:
         self._permission_mode_validator = permission_mode_validator
         self.safety_tier = safety_tier
         self.permission_policy = PermissionPolicy(safety_tier)
+        set_catalog_provider = getattr(search_tool, "set_catalog_provider", None)
+        if callable(set_catalog_provider):
+            set_catalog_provider(self._provider_tool_catalog)
         self.enable_project_memory = enable_project_memory and not self.exclude_discovered_skills
         self._memory_pipeline: "MemorySearchPipeline | None" = None
         self._memory_auto_index_task: asyncio.Task[int] | None = None
@@ -6099,6 +6099,14 @@ class AshLoop:
         """Convert Ash tools dict to OpenAI tools format for API tool calling."""
         return self._tool_schema_snapshot(tools, native=True)[0]
 
+    def _provider_tool_catalog(self) -> dict[str, BaseTool]:
+        # The runtime registry and its dispatch permissions remain authoritative.
+        # A scoped deny doesn't prove that the function is unusable for every call.
+        hidden = self.permission_policy.unconditionally_denied_tools()
+        if not hidden:
+            return self.tools
+        return {name: tool for name, tool in self.tools.items() if name not in hidden}
+
     def _provider_tools(self) -> dict[str, BaseTool]:
         return self._provider_tool_snapshot()[0]
 
@@ -6108,12 +6116,16 @@ class AshLoop:
     ) -> tuple[dict[str, BaseTool], list[dict[str, Any]]]:
         """Select tools and freeze their provider declarations for one request."""
 
-        search_tool = self.tools.get("search_tools")
+        catalog = self._provider_tool_catalog()
+        search_tool = catalog.get("search_tools")
         visible_tools = getattr(search_tool, "visible_tools", None)
         if not callable(visible_tools):
-            visible = dict(self.tools)
+            visible = dict(catalog)
             return visible, self._tool_schema_payload(visible)
-        visible = dict(visible_tools(self.tools))
+        visible = {
+            name: tool for name, tool in visible_tools(catalog).items()
+            if name in catalog
+        }
 
         from ash.tools.filesystem import ReplaceFileEditsTool
         from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES, SearchToolsTool
@@ -6122,31 +6134,31 @@ class AshLoop:
             request_budget = self._resolve_request_token_budget()
 
         if type(search_tool) is not SearchToolsTool:
-            if len(visible) < len(self.tools):
-                review_names = self._deferred_catalog_base_names(request_budget)
+            if len(visible) < len(catalog):
+                review_names = self._deferred_catalog_base_names(request_budget, catalog)
                 review_names.difference_update(ESSENTIAL_TOOL_NAMES | {"search_tools"})
                 visible.update({
-                    name: self.tools[name]
+                    name: catalog[name]
                     for name in review_names
-                    if name in self.tools and name not in visible
+                    if name in catalog and name not in visible
                 })
             return visible, self._tool_schema_payload(visible)
 
-        if len(visible) >= len(self.tools):
+        if len(visible) >= len(catalog):
             return visible, self._tool_schema_payload(visible)
 
-        base_names = self._deferred_catalog_base_names(request_budget)
+        base_names = self._deferred_catalog_base_names(request_budget, catalog)
         review_names = base_names - ESSENTIAL_TOOL_NAMES - {"search_tools"}
         visible.update(
             {
-                name: self.tools[name]
+                name: catalog[name]
                 for name in review_names
-                if name in self.tools and name not in visible
+                if name in catalog and name not in visible
             }
         )
         activated_names = set(search_tool.activated_names)
         base_names.update(set(visible) - activated_names)
-        edit_tool = self.tools.get("replace_file_edits")
+        edit_tool = catalog.get("replace_file_edits")
         recent_names = self._current_turn_provider_tool_names()
         builtin_edit = type(edit_tool) is ReplaceFileEditsTool
         # Recent dispatch protects selected tools during fallback, not against
@@ -6161,7 +6173,7 @@ class AshLoop:
             visible[edit_tool.name] = edit_tool
         selected_names = set(visible)
         selected_tools = {
-            name: tool for name, tool in self.tools.items() if name in selected_names
+            name: tool for name, tool in catalog.items() if name in selected_names
         }
         schema, encoded_bytes, schema_entries = self._tool_schema_snapshot(selected_tools)
 
@@ -6185,7 +6197,7 @@ class AshLoop:
                 projected_names = set(selected_names) | {edit_name}
                 projected_schema = [
                     projected_entries[name]
-                    for name in self.tools
+                    for name in catalog
                     if name in projected_names and name in projected_entries
                 ]
                 if self._contextual_edit_tool_fits(
@@ -6199,20 +6211,20 @@ class AshLoop:
 
         visible_names = set(visible)
         ordered_visible = {
-            name: visible.get(name, self.tools[name])
-            for name in self.tools
-            if name in visible_names and name in self.tools
+            name: visible.get(name, catalog[name])
+            for name in catalog
+            if name in visible_names and name in catalog
         }
         return ordered_visible, self._filter_tool_schema_payload(schema, visible_names)
 
     def _deferred_catalog_base_names(
-        self, request_budget: RequestTokenBudget | None
+        self, request_budget: RequestTokenBudget | None, catalog: dict[str, BaseTool],
     ) -> set[str]:
         """Return the essential schemas and any existing eager review schema."""
 
         from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES
 
-        names = set(ESSENTIAL_TOOL_NAMES) | {"search_tools"}
+        names = set(ESSENTIAL_TOOL_NAMES | {"search_tools"}).intersection(catalog)
         if request_budget is None or request_budget.input_limit < 24_576:
             return names
         git_marker = self.project_root / ".git"
@@ -6226,7 +6238,7 @@ class AshLoop:
             if has_root_git or "workspace_diff" not in self.tools
             else "workspace_diff"
         )
-        if review_name in self.tools:
+        if review_name in catalog:
             names.add(review_name)
         return names
 
@@ -6263,8 +6275,9 @@ class AshLoop:
         from ash.tools.filesystem import ReplaceFileEditsTool
         from ash.tools.tool_search import SearchToolsTool
 
-        search_tool = self.tools.get("search_tools")
-        candidate = self.tools.get("replace_file_edits")
+        catalog = self._provider_tool_catalog()
+        search_tool = catalog.get("search_tools")
+        candidate = catalog.get("replace_file_edits")
         capabilities = _provider_capabilities(self.provider)
         if (
             request_budget is None
@@ -6275,7 +6288,7 @@ class AshLoop:
             )
             or type(search_tool) is not SearchToolsTool
             or search_tool.threshold == 0
-            or len(self.tools) <= search_tool.threshold
+            or len(catalog) <= search_tool.threshold
             or type(candidate) is not ReplaceFileEditsTool
         ):
             return False
@@ -6353,11 +6366,12 @@ class AshLoop:
         from ash.tools.filesystem import ReplaceFileEditsTool
         from ash.tools.tool_search import ESSENTIAL_TOOL_NAMES, SearchToolsTool
 
-        search = self.tools.get("search_tools")
+        catalog = self._provider_tool_catalog()
+        search = catalog.get("search_tools")
         if (
             type(search) is not SearchToolsTool
             or search.threshold == 0
-            or len(self.tools) <= search.threshold
+            or len(catalog) <= search.threshold
             or not _provider_capabilities(self.provider).native_tools
             or not error.provider_replay_state_preserved
             or error.required_history_summary
@@ -6417,11 +6431,12 @@ class AshLoop:
         """
 
         budget = self._resolve_request_token_budget()
-        base_names = self._deferred_catalog_base_names(budget)
+        catalog = self._provider_tool_catalog()
+        base_names = self._deferred_catalog_base_names(budget, catalog)
         from ash.tools.filesystem import ReplaceFileEditsTool
         from ash.tools.tool_search import SearchToolsTool
 
-        search = self.tools.get("search_tools")
+        search = catalog.get("search_tools")
         already_activated = (
             set(search.activated_names)
             if type(search) is SearchToolsTool
@@ -6429,14 +6444,14 @@ class AshLoop:
         )
         required_names = base_names | (activated_names & already_activated)
         required_tools = {
-            name: tool for name, tool in self.tools.items() if name in required_names
+            name: tool for name, tool in catalog.items() if name in required_names
         }
         schema_payload, encoded_bytes, schema_entries = self._tool_schema_snapshot(
             required_tools
         )
         prospective_names = set(required_names)
         new_names = activated_names - prospective_names
-        for name, tool in self.tools.items():
+        for name, tool in catalog.items():
             if name not in new_names:
                 continue
             item = self._provider_tool_schema_item(tool)
@@ -6452,10 +6467,10 @@ class AshLoop:
             prospective_names.add(name)
         schema_payload = [
             schema_entries[name]
-            for name in self.tools
+            for name in catalog
             if name in prospective_names and name in schema_entries
         ]
-        candidate = self.tools.get("replace_file_edits")
+        candidate = catalog.get("replace_file_edits")
         promote_candidate = self._contextual_edit_tool_promotion_allowed(
             budget, activated_names
         )
@@ -6479,7 +6494,7 @@ class AshLoop:
                 projected_names = set(schema_names) | {edit_name}
                 projected_schema = [
                     projected_entries[name]
-                    for name in self.tools
+                    for name in catalog
                     if name in projected_names and name in projected_entries
                 ]
                 if self._contextual_edit_tool_fits(

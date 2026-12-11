@@ -157,6 +157,15 @@ class PermissionPolicy:
         self.session_rules.append(rule)
         return True
 
+    def unconditionally_denied_tools(self) -> set[str]:
+        """Return names with a deny that applies to every argument combination."""
+        return {
+            rule.tool_name
+            for rules in (self.managed_rules, self.session_rules, self.persistent_rules)
+            for rule in rules
+            if rule.effect == RuleEffect.DENY and not rule.scoped
+        }
+
     @property
     def restricts_file_reads(self) -> bool:
         return any(
