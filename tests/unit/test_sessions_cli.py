@@ -855,6 +855,87 @@ def test_invalid_explicit_resume_does_not_delete_expired_sessions(
     assert all(store.session_exists(session.session_id) for session in sessions)
 
 
+@pytest.mark.parametrize("action", ["tree", "recovery", "activity"])
+@pytest.mark.parametrize("case", ["missing", "empty", "ambiguous", "other-project"])
+def test_session_selection_errors_are_structured_in_json_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+    case: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db = tmp_path / "db"
+    store = SessionStore(db / "sessions.db")
+    ids: list[str] = []
+    selection: list[str] = []
+    foreign_workspace = tmp_path / "distinct-foreign-workspace"
+    if case == "missing":
+        selection = ["--session", "synthetic missing title"]
+        expected = "no session named or identified"
+    elif case == "empty":
+        expected = "no sessions found in this project"
+    elif case == "ambiguous":
+        for title in ("Duplicate title", "DUPLICATE TITLE"):
+            session = store.create_session(str(workspace))
+            store.rename_session(session.session_id, title)
+            ids.append(session.session_id)
+        selection = ["--session", "duplicate title"]
+        expected = "is ambiguous"
+    else:
+        session = store.create_session(str(foreign_workspace))
+        ids.append(session.session_id)
+        selection = ["--session", session.session_id]
+        expected = "session belongs to a different project"
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.delenv("ASH_PROFILE", raising=False)
+
+    assert main(["--db-directory", str(db), "sessions", action, "--json", *selection]) == 2
+    output = capsys.readouterr()
+    assert output.err == ""
+    payload = json.loads(output.out)
+    assert set(payload) == {"error"}
+    error = payload["error"]
+    assert error["category"] == "session"
+    assert error["exit_code"] == 2
+    assert error["retriable"] is False
+    assert expected in error["message"]
+    assert "ash sessions list" in error["remedy"]
+    assert foreign_workspace.name not in output.out
+    assert str(foreign_workspace) not in output.out
+    assert all(store.session_exists(session_id) for session_id in ids)
+
+
+def test_session_selection_does_not_forward_internal_key_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("ASH_PROFILE", raising=False)
+    db = tmp_path / "db"
+    store = SessionStore(db / "sessions.db")
+    session = store.create_session(str(tmp_path))
+    diagnostic = "synthetic internal detail"
+
+    def no_longer_available(*_args: object) -> None:
+        raise KeyError(diagnostic)
+
+    monkeypatch.setattr(SessionStore, "session_tree", no_longer_available)
+    assert main(["--db-directory", str(db), "sessions", "tree", "--json",
+                 "--session", session.session_id]) == 2
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert diagnostic not in output.out
+    assert json.loads(output.out)["error"]["message"] == (
+        "The selected session could not be read in this project."
+    )
+
+
 def test_session_activity_finds_unicode_title_only_in_current_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -238,6 +238,10 @@ class _SessionRuntimeLease:
 class SessionResolutionError(ValueError):
     """A human session reference cannot be resolved unambiguously."""
 
+    def __init__(self, message: str, *, json_message: str | None = None) -> None:
+        super().__init__(message)
+        self.json_message = message if json_message is None else json_message
+
 
 class SessionForkConflictError(ValueError):
     """Durable source state does not permit a safe session fork."""
@@ -4749,7 +4753,8 @@ class SessionStore:
                 if elsewhere is not None:
                     raise SessionResolutionError(
                         "session belongs to a different project: "
-                        f"{elsewhere['project_path']}"
+                        f"{elsewhere['project_path']}",
+                        json_message="session belongs to a different project",
                     )
                 raise SessionResolutionError(
                     f"no session named or identified by {normalized_reference!r} "

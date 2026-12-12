@@ -229,6 +229,35 @@ def _report_cli_error(
     return error.exit_code
 
 
+def _report_session_selection_error(
+    exc: KeyError | ValueError, *, json_output: bool
+) -> int:
+    if not json_output:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    from ash.core.session import SessionResolutionError
+    from ash.exceptions import AshError, ErrorCategory
+
+    message = (
+        exc.json_message
+        if isinstance(exc, SessionResolutionError)
+        else "The selected session could not be read in this project."
+    )
+    return _report_cli_error(
+        AshError(
+            message,
+            category=ErrorCategory.SESSION,
+            remedy=(
+                "Run `ash sessions list` from the same project to find a saved "
+                "session, keeping the same profile and database directory."
+            ),
+            exit_code=2,
+        ),
+        json_output=True,
+    )
+
+
 def _config_overrides_from_args(args: argparse.Namespace) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if getattr(args, "openai_server_side_compaction", None) is not None:
@@ -4778,8 +4807,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                         raise SessionResolutionError("no sessions found in this project")
                     tree = store.session_tree(selected_summary.session_id)
                 except (KeyError, SessionResolutionError) as exc:
-                    print(f"Error: {exc}", file=sys.stderr)
-                    return 2
+                    return _report_session_selection_error(exc, json_output=args.json)
                 print(render_session_tree(tree, json_output=args.json))
                 return 0
             if args.sessions_action == "recovery":
@@ -4797,8 +4825,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                         selected_summary.session_id
                     )
                 except (KeyError, SessionResolutionError) as exc:
-                    print(f"Error: {exc}", file=sys.stderr)
-                    return 2
+                    return _report_session_selection_error(exc, json_output=args.json)
                 print(render_recovery_reports(reports, json_output=args.json))
                 return 0
             if args.sessions_action == "activity":
@@ -4831,8 +4858,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                         limit=args.limit + 1,
                     )
                 except (KeyError, SessionResolutionError) as exc:
-                    print(f"Error: {exc}", file=sys.stderr)
-                    return 2
+                    return _report_session_selection_error(exc, json_output=args.json)
                 print(
                     render_session_activity(
                         selected_summary.session_id,
