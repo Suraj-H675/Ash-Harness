@@ -6,6 +6,7 @@ import errno
 import os
 import secrets
 import stat
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_PATH = getattr(os, "O_PATH", 0) if sys.platform == "linux" else 0
 _FCHMOD = getattr(os, "fchmod", None)
 _FLOCK = getattr(fcntl, "flock", None) if fcntl is not None else None
 _LOCK_EX = getattr(fcntl, "LOCK_EX", None) if fcntl is not None else None
@@ -154,14 +156,15 @@ class AnchoredDirectory:
         try:
             root_descriptor = os.open(
                 Path(absolute.anchor or os.sep),
-                _directory_flags(),
+                _directory_flags(traversal_only=True),
             )
             current_descriptor = root_descriptor
-            for component in components:
+            for index, component in enumerate(components, start=1):
                 next_descriptor = _open_or_create_directory(
                     current_descriptor,
                     component,
                     create=create,
+                    traversal_only=index < len(components),
                 )
                 if current_descriptor != root_descriptor:
                     os.close(current_descriptor)
@@ -711,6 +714,7 @@ def _open_or_create_directory(
     *,
     create: bool,
     expected: os.stat_result | None = None,
+    traversal_only: bool = False,
 ) -> int:
     _validate_name(name)
     observed = expected
@@ -734,13 +738,17 @@ def _open_or_create_directory(
                 dir_fd=parent_descriptor,
                 follow_symlinks=False,
             )
-    return _open_existing_directory(parent_descriptor, name, observed)
+    return _open_existing_directory(
+        parent_descriptor, name, observed, traversal_only=traversal_only
+    )
 
 
 def _open_existing_directory(
     parent_descriptor: int,
     name: str,
     expected: os.stat_result,
+    *,
+    traversal_only: bool,
 ) -> int:
     if stat.S_ISLNK(expected.st_mode):
         raise AnchoredFilesystemError("cannot traverse a link in the anchored path")
@@ -748,7 +756,9 @@ def _open_existing_directory(
         raise NotADirectoryError(name)
     descriptor = -1
     try:
-        descriptor = os.open(name, _directory_flags(), dir_fd=parent_descriptor)
+        descriptor = os.open(
+            name, _directory_flags(traversal_only=traversal_only), dir_fd=parent_descriptor
+        )
         opened = os.fstat(descriptor)
         _require_directory_identity(opened, expected, Path(name))
         return descriptor
@@ -815,8 +825,11 @@ def _path_components(path: Path) -> tuple[str, ...]:
     return components
 
 
-def _directory_flags() -> int:
-    return os.O_RDONLY | _directory_flag() | _nofollow_flag() | _close_on_exec_flag()
+def _directory_flags(*, traversal_only: bool = False) -> int:
+    # Ancestors are lookup anchors only. A returned directory still needs
+    # a normal descriptor for enumeration, mode changes and durable writes.
+    access = _O_PATH if traversal_only and _O_PATH else os.O_RDONLY
+    return access | _directory_flag() | _nofollow_flag() | _close_on_exec_flag()
 
 
 def _directory_flag() -> int:

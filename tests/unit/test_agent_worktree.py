@@ -139,6 +139,7 @@ def test_worktree_storage_creation_does_not_follow_parent_swap(
         *,
         create,
         expected=None,
+        traversal_only=False,
     ):
         nonlocal swapped
         if name == "worktrees" and not swapped:
@@ -150,6 +151,7 @@ def test_worktree_storage_creation_does_not_follow_parent_swap(
             name,
             create=create,
             expected=expected,
+            traversal_only=traversal_only,
         )
 
     monkeypatch.setattr(

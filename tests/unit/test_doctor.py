@@ -500,6 +500,7 @@ def test_storage_check_parent_swap_fails_without_writing_replacement(
         *,
         create,
         expected=None,
+        traversal_only=False,
     ):
         nonlocal swapped
         if name == "db" and not swapped:
@@ -511,6 +512,7 @@ def test_storage_check_parent_swap_fails_without_writing_replacement(
             name,
             create=create,
             expected=expected,
+            traversal_only=traversal_only,
         )
 
     monkeypatch.setattr(
