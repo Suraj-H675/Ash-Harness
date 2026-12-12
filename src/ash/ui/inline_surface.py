@@ -1058,11 +1058,16 @@ class InlinePromptSurface:
         @bindings.add("enter", filter=picker_active, eager=True)
         def picker_accept(event) -> None:
             del event
+            picker = self._picker
             future = self._picker_future
-            if self._picker is not None and future is not None and not future.done():
-                selected = self._picker.accept()
-                if selected is not None:
+            if picker is None or future is None or future.done():
+                return
+
+            def on_confirm(selected: str) -> None:
+                if self._picker is picker and self._picker_future is future and not future.done():
                     future.set_result(selected)
+
+            picker.confirm_embedded(on_confirm)
 
         @bindings.add("escape", filter=picker_active, eager=True)
         def picker_escape(event) -> None:

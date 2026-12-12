@@ -72,8 +72,9 @@ class SelectedRowsControl(UIControl):
         self._selected = selected
         self._render_row = render_row
         self._focusable = focusable
-        self._requested_value: str | None = None
-        self._redraw_pending = False
+        self._pending_confirmation: tuple[
+            Application[Any], Callable[[Application[Any]], None]
+        ] | None = None
 
     def is_focusable(self) -> bool:
         return self._focusable
@@ -85,22 +86,27 @@ class SelectedRowsControl(UIControl):
         return size.rows >= (3 if self._focusable else 4) and size.columns >= self._MIN_COLUMNS
 
     def cancel_selection(self) -> None:
-        self._requested_value = None
+        if self._pending_confirmation is not None:
+            app, callback = self._pending_confirmation
+            self._pending_confirmation = None
+            app.after_render -= callback
 
     def confirm_selection(
-        self, app: Application[Any], selected_value: Callable[[], str | None]
+        self,
+        app: Application[Any],
+        selected_value: Callable[[], str | None],
+        *,
+        on_confirm: Callable[[str], None] | None = None,
     ) -> None:
-        """Finish a standalone picker only after drawing the requested row."""
-        self._requested_value = selected_value() if self.has_room(app) else None
-        if self._requested_value is None or self._redraw_pending:
+        """Deliver the requested value only after its row has been drawn."""
+        self.cancel_selection()
+        value = selected_value() if self.has_room(app) else None
+        if value is None or app.is_done:
             return
 
         def after_render(rendered: Application[Any]) -> None:
-            rendered.after_render -= after_render
-            self._redraw_pending = False
-            value = self._requested_value
-            self._requested_value = None
-            if rendered.is_done or value is None or value != selected_value():
+            self.cancel_selection()
+            if rendered.is_done or value != selected_value():
                 return
             for window in rendered.layout.visible_windows:
                 info = window.render_info
@@ -111,11 +117,14 @@ class SelectedRowsControl(UIControl):
                     and info.window_width >= self._MIN_COLUMNS
                     and self._selected() in info.displayed_lines
                 ):
-                    rendered.exit(result=value)
+                    if on_confirm is None:
+                        rendered.exit(result=value)
+                    else:
+                        on_confirm(value)
                 return
 
         # Down and Enter can arrive in the same read, before the list scrolls.
-        self._redraw_pending = True
+        self._pending_confirmation = (app, after_render)
         app.after_render += after_render
         app.invalidate()
 
@@ -259,10 +268,16 @@ class FilterPicker:
         self._embedded = False
 
     def run(self) -> str | None | PickerInterrupted:
-        return self.application.run()
+        try:
+            return self.application.run()
+        finally:
+            self._list_control.cancel_selection()
 
     async def run_async(self) -> str | None | PickerInterrupted:
-        return await self.application.run_async()
+        try:
+            return await self.application.run_async()
+        finally:
+            self._list_control.cancel_selection()
 
     @property
     def focus_target(self) -> Buffer | UIControl:
@@ -281,6 +296,7 @@ class FilterPicker:
     def detach(self) -> None:
         """Restore the standalone application after an embedded selection."""
 
+        self._list_control.cancel_selection()
         self.application = self._standalone_application
         self._embedded = False
 
@@ -294,6 +310,11 @@ class FilterPicker:
     def accept(self) -> str | None:
         """Return the selected row, or None to keep an unmatched filter open."""
         return self._selected_option_value()
+
+    def confirm_embedded(self, on_confirm: Callable[[str], None]) -> None:
+        self._list_control.confirm_selection(
+            self.application, self.accept, on_confirm=on_confirm,
+        )
 
     def clear_filter(self) -> bool:
         if not self.filterable or not self.filter_buffer.text:
@@ -373,9 +394,9 @@ class FilterPicker:
         state = terminal_safe_text(
             option.state or ("current" if current else ""), single_line=True
         )
-        label = terminal_safe_text(option.label, single_line=True)
-        if not self._embedded:
-            label = visible_picker_label(label, "(unnamed)")
+        label = visible_picker_label(
+            terminal_safe_text(option.label, single_line=True), "(unnamed)"
+        )
         row_budget = max(0, columns - cell_len(marker))
         suffix = ""
         if state and row_budget >= 12:

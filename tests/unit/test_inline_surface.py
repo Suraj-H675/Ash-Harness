@@ -16,6 +16,7 @@ from ash.ui.inline_surface import (
     PromptChoice,
     format_context_bar,
 )
+from ash.ui.picker import FilterPicker, PickerInterrupted, PickerOption
 from ash.ui.theme import get_theme
 from ash.ui.transcript import Transcript
 
@@ -243,6 +244,93 @@ async def test_narrow_approval_discloses_clipping_and_keeps_keyboard_review(rows
         finally:
             await surface.aclose()
             await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filterable", [True, False])
+@pytest.mark.parametrize(("rows", "columns"), [(20, 6), (2, 40)])
+async def test_embedded_picker_does_not_accept_an_unseen_choice(
+    filterable: bool, rows: int, columns: int,
+) -> None:
+    output = SizedDummyOutput()
+    output.rows, output.columns = rows, columns
+    picker = FilterPicker(
+        "Select color",
+        tuple(PickerOption(str(index), f"Choice {index}") for index in range(8)),
+        filterable=filterable,
+        output=output,
+    )
+    with create_pipe_input() as pipe:
+        surface = InlinePromptSurface(
+            history=InMemoryHistory(), completer=None, status_provider=lambda: "model",
+            context_provider=lambda: (0, 100), input_mode="emacs", keybindings={},
+            theme=get_theme("dark"), no_color=True, input=pipe, output=output,
+        )
+        rendered: list[str] = []
+        ready = asyncio.Event()
+
+        def observe(app):
+            if surface._picker is not picker:
+                return
+            ready.set()
+            for window in app.layout.visible_windows:
+                if (
+                    window.content is picker._list_control
+                    and window.render_info is not None
+                    and window.render_info.window_width >= 8
+                    and picker._selected in window.render_info.displayed_lines
+                ):
+                    current = picker.accept()
+                    assert current is not None
+                    rendered.append(current)
+
+        surface.application.after_render += observe
+        task = asyncio.create_task(surface.pick(picker, show_composer=filterable))
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            pressed = asyncio.Event()
+
+            def after_key(_processor):
+                pressed.set()
+
+            processor = surface.application.key_processor
+            processor.after_key_press += after_key
+            try:
+                pipe.send_text("\r")
+                await asyncio.wait_for(pressed.wait(), 2)
+            finally:
+                processor.after_key_press -= after_key
+
+            # Observe a real post-Enter frame before sending the interrupt.
+            # Otherwise Ctrl-C could mask a later blind confirmation.
+            assert surface._picker_future is not None and not surface._picker_future.done()
+            ready.clear()
+            surface.invalidate()
+            await asyncio.wait_for(ready.wait(), 2)
+            assert surface._picker_future is not None and not surface._picker_future.done()
+            pipe.send_bytes(b"\x03")
+            assert isinstance(await asyncio.wait_for(task, 2), PickerInterrupted)
+
+            output.rows, output.columns = 8, 40
+            ready.clear()
+            task = asyncio.create_task(surface.pick(picker, show_composer=filterable))
+            await asyncio.wait_for(ready.wait(), 2)
+            assert rendered[-1:] == ["0"]
+            # Wrap to the final choice, outside the initial visible rows,
+            # and confirm in one input read.
+            pipe.send_text("\x10\r")
+            assert await asyncio.wait_for(task, 2) == "7"
+            assert rendered[-1:] == ["7"]
+
+            ready.clear()
+            task = asyncio.create_task(surface.pick(picker, show_composer=filterable))
+            await asyncio.wait_for(ready.wait(), 2)
+            pipe.send_text("\r\x03")
+            assert isinstance(await asyncio.wait_for(task, 2), PickerInterrupted)
+            assert picker._list_control._pending_confirmation is None
+        finally:
+            surface.application.after_render -= observe
+            await surface.aclose()
 
 
 def test_transcript_resize_preserves_the_detached_reading_anchor() -> None:

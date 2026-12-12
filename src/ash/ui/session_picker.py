@@ -164,6 +164,7 @@ class SessionPicker:
             return await self.application.run_async()
         finally:
             self._active = False
+            self._list_control.cancel_selection()
 
     def _on_query_changed(self, _: Buffer) -> None:
         self._list_control.cancel_selection()
