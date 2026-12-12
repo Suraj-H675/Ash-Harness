@@ -44,6 +44,66 @@ def test_storage_check_does_not_create_missing_database(tmp_path: Path) -> None:
     assert '"ok": false' in render_storage_check(check, json_output=True)
 
 
+@pytest.mark.parametrize("action", ["restore", "redact-turn-inputs"])
+@pytest.mark.parametrize("response", ["no", "eof", "interrupt"])
+def test_storage_confirmation_cancels_without_changing_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+    response: str,
+) -> None:
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    backup = backup_database(database, tmp_path / "backup.db")
+    store.start_turn(session.session_id, "retained-turn", "synthetic prompt")
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(
+            "UPDATE turn_journal SET user_input = ? WHERE turn_id = ?",
+            ("synthetic legacy input", "retained-turn"),
+        )
+    backup_bytes = backup.read_bytes()
+    args = (
+        [str(backup)]
+        if action == "restore"
+        else ["--session", session.session_id]
+    )
+
+    def read_confirmation(prompt: str) -> str:
+        assert "[y/N]" in prompt
+        if response == "eof":
+            raise EOFError
+        if response == "interrupt":
+            raise KeyboardInterrupt
+        return "no"
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", read_confirmation)
+    expected = 130 if response == "interrupt" else 1 if action == "restore" else 2
+    try:
+        status = main(["--db-directory", str(tmp_path), "storage", action, *args])
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C escaped the storage confirmation prompt")
+    assert status == expected
+    captured = capsys.readouterr()
+    if response == "interrupt":
+        assert "Interrupted" in captured.err
+        assert "No session data was changed" in captured.err
+    else:
+        assert "requires explicit confirmation" in captured.err
+    assert "Traceback" not in captured.out + captured.err
+
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute(
+            "SELECT user_input FROM turn_journal WHERE turn_id = 'retained-turn'"
+        ).fetchone() == ("synthetic legacy input",)
+    assert backup.read_bytes() == backup_bytes
+    assert not list(tmp_path.glob("*.pre-restore.*.raw"))
+
+
 def test_darwin_sqlite_path_canonicalizes_only_system_root_alias(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

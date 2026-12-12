@@ -4311,14 +4311,30 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 return _report_cli_error(exc)
             print(f"Backup created: {backup_path}")
             return 0
-        if args.storage_action == "redact-turn-inputs":
-            confirmed = args.yes
-            if not confirmed and not args.ci and sys.stdin.isatty():
-                confirmed = input(
+        is_redaction = args.storage_action == "redact-turn-inputs"
+        confirmed = args.yes
+        if not confirmed and not args.ci and sys.stdin.isatty():
+            prompt = (
+                (
                     "Stop other Ash processes first. This irreversibly replaces up "
                     "to 5000 logical journal values for this session; no backup is "
                     "created and old copies may remain. Continue? [y/N] "
-                ).strip().casefold() in {"y", "yes"}
+                )
+                if is_redaction
+                else "Stop other Ash processes and restore this session backup? [y/N] "
+            )
+            try:
+                confirmed = input(prompt).strip().casefold() in {"y", "yes"}
+            except EOFError:
+                # A closed input stream is not consent.
+                print()
+            except KeyboardInterrupt:
+                print(
+                    "\nInterrupted before confirmation. No session data was changed.",
+                    file=sys.stderr,
+                )
+                return 130
+        if is_redaction:
             if not confirmed:
                 print(
                     "Legacy turn-input redaction requires explicit confirmation "
@@ -4354,11 +4370,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 "untouched, and SQLite remnants may retain earlier bytes."
             )
             return 0
-        confirmed = args.yes
-        if not confirmed and not args.ci and sys.stdin.isatty():
-            confirmed = input(
-                "Stop other Ash processes and restore this session backup? [y/N] "
-            ).strip().casefold() in {"y", "yes"}
         try:
             restored, preserved = restore_database(
                 database, args.backup, confirmed=confirmed

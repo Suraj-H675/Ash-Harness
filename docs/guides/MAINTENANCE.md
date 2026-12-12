@@ -63,6 +63,9 @@ explicitly confirm the restore:
 
     ash storage restore /path/to/backup --yes
 
+If you omit `--yes`, the interactive confirmation defaults to no. Closing
+input or pressing Ctrl+C at that prompt leaves the session database unchanged.
+
 Ash prints where it preserved the previous database and any SQLite sidecar
 files. Keep those copies if they may contain newer work. Run
 `ash storage check` and `ash sessions list` again after restoring. Session
