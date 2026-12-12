@@ -5779,6 +5779,16 @@ def _main_impl(argv: list[str] | None = None) -> int:
     from ash.commands.setup import _has_provider_configured
 
     if not _has_provider_configured(config):
+        saved_session_hint = ""
+        if args.resume is not None or args.continue_session or args.session is not None:
+            saved_session_hint = (
+                " Run 'ash sessions list' from the same project to find saved "
+                "sessions without a configured provider."
+            )
+            if args.profile is not None or args.db_directory is not None:
+                saved_session_hint += (
+                    " Keep the same --profile or --db-directory options, if supplied."
+                )
         if (
             args.prompt is not None
             or not sys.stdin.isatty()
@@ -5787,12 +5797,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
             return _report_cli_error(
                 AshConfigError(
                     "Ash is not configured. Run 'ash setup' in an interactive terminal."
+                    + saved_session_hint
                 ),
                 event_output=runtime_event_output,
             )
         print(
             "Ash is not configured yet. "
-            "Run 'ash setup' to choose an inference provider and model.",
+            "Run 'ash setup' to choose an inference provider and model."
+            + saved_session_hint,
             flush=True,
         )
         try:

@@ -374,7 +374,10 @@ keys to select one, Ctrl-Space to preview it, Enter to resume or Esc to cancel.
 If history search fails, you can still select a matching recent session or
 edit the search text to retry. If the terminal is too small to show a choice,
 enlarge it before pressing Enter. To skip the picker, run `ash sessions list`
-and then `ash --resume SESSION_ID`.
+and then `ash --resume SESSION_ID`. You can list saved sessions without a
+configured provider, so you can find the right session before setting up
+inference again. Keep the same project, profile, and database settings when you
+list and resume.
 
 Recovery is conservative: completed work is retained, direct file edits are
 compensated only when hashes prove what happened, and non-file side effects

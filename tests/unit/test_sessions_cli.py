@@ -1059,3 +1059,31 @@ def test_continue_reports_empty_project(tmp_path: Path) -> None:
                 continue_session=True,
             )
         )
+
+
+@pytest.mark.parametrize("selection", [("--resume",), ("--continue",), ("--session", "saved")])
+def test_resume_without_provider_explains_offline_session_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    selection: tuple[str, ...],
+) -> None:
+    db_dir = tmp_path / "db"
+    store = SessionStore(db_dir / "sessions.db")
+    session = store.create_session(str(tmp_path))
+    store.rename_session(session.session_id, "Saved work")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("ash.commands.setup._has_provider_configured", lambda _: False)
+
+    assert main(["--db-directory", str(db_dir), *selection]) == 2
+    captured = capsys.readouterr()
+    assert "ash setup" in captured.err
+    assert "ash sessions list" in captured.err
+    assert "without a configured provider" in captured.err
+    assert "same project" in captured.err
+    assert "same --profile or --db-directory options" in captured.err
+    assert captured.out == ""
+
+    assert main(["--db-directory", str(db_dir), "sessions", "list"]) == 0
+    assert session.session_id in capsys.readouterr().out
