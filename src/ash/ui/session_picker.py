@@ -71,6 +71,7 @@ class SessionPicker:
         self._selected = 0
         self._query = ""
         self._search_generation = 0
+        self._search_failed = False
         self._search_task: asyncio.Task[None] | None = None
         self._active = False
         self._accept_task: asyncio.Task[None] | None = None
@@ -172,6 +173,7 @@ class SessionPicker:
             self._accept_task.cancel()
             self._accept_task = None
         self._content_matches = ()
+        self._search_failed = False
         self._apply_filter()
         self._clear_preview()
         self._ensure_search_task()
@@ -203,11 +205,12 @@ class SessionPicker:
                 try:
                     matches = await asyncio.to_thread(self._search_sessions, query)
                 except Exception:  # noqa: BLE001 - transcript search is best-effort
-                    matches = ()
+                    matches = None
                 if generation != self._search_generation:
                     continue
                 selected_id = self._selected_session_id()
-                self._content_matches = tuple(matches)
+                self._search_failed = matches is None
+                self._content_matches = () if matches is None else tuple(matches)
                 self._apply_filter(preferred_session_id=selected_id)
                 self.application.invalidate()
                 return
@@ -264,6 +267,9 @@ class SessionPicker:
 
     def _render_row(self, index: int, columns: int) -> StyleAndTextTuples:
         if not self._filtered:
+            if self._search_failed:
+                message = " Search failed · edit to retry" if columns >= 14 else " Failed"
+                return [("class:empty", _fit_cell_text(message, columns))]
             searching = self._search_task is not None and not self._search_task.done()
             message = " Searching history…" if searching else " No matching sessions"
             return [("class:empty", _fit_cell_text(message, columns))]
@@ -392,17 +398,30 @@ class SessionPicker:
         columns = app.output.get_size().columns if app is self.application else 80
         if columns < cell_len("Esc"):
             return FormattedText([])
-        hints = (
-            "↑/↓ navigate  Enter resume  Ctrl-Space preview  Esc cancel",
-            "↑/↓ move  Enter resume  Ctrl-Space preview  Esc",
-            "↑/↓ Enter  Ctrl-Space preview  Esc",
-            "↑↓ Enter Ctrl-Space Esc",
-            "↑/↓ Enter  ^Space  Esc",
-            "Enter  Esc",
-            "Esc",
-        )
-        hint = next((item for item in hints if cell_len(item) <= columns), hints[-1])
-        return FormattedText([("", _fit_cell_text(hint, columns))])
+        hints: tuple[str, ...]
+        if self._search_failed and self._filtered:
+            hints = (
+                "Recent only · history search failed · edit to retry  Enter resume  Esc",
+                "Recent only · search failed · edit to retry  Esc",
+                "Recent only · edit to retry  Esc",
+                "Recent only  Esc",
+                "Partial Esc",
+                "Fail Esc",
+                "! Esc",
+                "Esc",
+            )
+        else:
+            hints = (
+                "↑/↓ navigate  Enter resume  Ctrl-Space preview  Esc cancel",
+                "↑/↓ move  Enter resume  Ctrl-Space preview  Esc",
+                "↑/↓ Enter  Ctrl-Space preview  Esc",
+                "↑↓ Enter Ctrl-Space Esc",
+                "↑/↓ Enter  ^Space  Esc",
+                "Enter  Esc",
+                "Esc",
+            )
+        hint = next(item for item in hints if cell_len(item) <= columns)
+        return FormattedText([("", hint)])
 
     def _key_bindings(self) -> KeyBindings:
         bindings = KeyBindings()

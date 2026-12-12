@@ -369,6 +369,13 @@ versioned SQLite storage. Ash supports:
   activity [--session SESSION] [--limit 100] [--json]`, with event-sequence
   pagination for longer sessions and no provider request or raw transcript export.
 
+Run `ash --resume` in your project to search saved sessions. Use the arrow
+keys to select one, Ctrl-Space to preview it, Enter to resume or Esc to cancel.
+If history search fails, you can still select a matching recent session or
+edit the search text to retry. If the terminal is too small to show a choice,
+enlarge it before pressing Enter. To skip the picker, run `ash sessions list`
+and then `ash --resume SESSION_ID`.
+
 Recovery is conservative: completed work is retained, direct file edits are
 compensated only when hashes prove what happened, and non-file side effects
 are never guessed or silently replayed.

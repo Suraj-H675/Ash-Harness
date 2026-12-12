@@ -211,6 +211,43 @@ async def test_session_picker_transcript_search_failure_keeps_metadata_search_av
     await picker._search_latest_query()
 
     assert picker._selected_session_id() == "second-id"
+    footer = _plain(picker._render_footer())
+    assert "Recent only" in footer and "search failed" in footer and "retry" in footer
+    assert "backend" not in footer
+
+    picker.search_buffer.text = ""
+    assert "Recent only" not in _plain(picker._render_footer())
+
+
+@pytest.mark.asyncio
+async def test_history_failure_is_not_an_empty_result_and_editing_retries() -> None:
+    def search_sessions(query: str) -> tuple[SessionSummary, ...]:
+        if query == "arch":
+            raise OSError("private storage details")
+        if query == "archive":
+            return (_summary("older-id", "Archive"),)
+        return ()
+
+    picker = SessionPicker(
+        [_summary("recent-id", "Recent")],
+        search_sessions=search_sessions,
+        output=DummyOutput(),
+    )
+    picker.search_buffer.text = "arch"
+    await picker._search_latest_query()
+    row = _plain(picker._render_row(0, 80))
+    assert "Search failed" in row and "retry" in row
+    assert "private storage details" not in row
+    assert picker._selected_session_id() is None
+
+    picker.search_buffer.text = "archive"
+    await picker._search_latest_query()
+    assert picker._selected_session_id() == "older-id"
+    assert "Recent only" not in _plain(picker._render_footer())
+
+    picker.search_buffer.text = "absent"
+    await picker._search_latest_query()
+    assert "No matching sessions" in _plain(picker._render_row(0, 80))
 
 
 @pytest.mark.asyncio
@@ -604,7 +641,8 @@ async def test_session_picker_discards_stale_preview_after_selection_moves() -> 
 
 
 @pytest.mark.asyncio
-async def test_session_picker_discards_stale_search_results() -> None:
+@pytest.mark.parametrize("old_failed", [False, True])
+async def test_session_picker_discards_stale_search_results(old_failed) -> None:
     old_started = threading.Event()
     old_finished = threading.Event()
     release_old = threading.Event()
@@ -614,6 +652,8 @@ async def test_session_picker_discards_stale_search_results() -> None:
             old_started.set()
             release_old.wait(timeout=2)
             old_finished.set()
+            if old_failed:
+                raise OSError("stale search error")
             return (_summary("stale-id", "Stale"),)
         if query == "new":
             return (_summary("fresh-id", "Fresh"),)
@@ -642,6 +682,7 @@ async def test_session_picker_discards_stale_search_results() -> None:
                 await asyncio.sleep(0.01)
 
             assert [item.session_id for item in picker._filtered] == ["fresh-id"]
+            assert "Recent only" not in _plain(picker._render_footer())
             pipe.send_bytes(b"\x03")
             assert await pending is None
         finally:
@@ -649,14 +690,20 @@ async def test_session_picker_discards_stale_search_results() -> None:
 
 
 @pytest.mark.parametrize("columns", [1, 4, 8, 12, 20, 34, 80])
-def test_session_picker_footer_fits_terminal_width(monkeypatch, columns) -> None:
+@pytest.mark.parametrize("failed", [False, True])
+def test_session_picker_footer_fits_terminal_width(monkeypatch, columns, failed) -> None:
     picker = SessionPicker(
         [_summary("first-id", "Frontend")],
         output=SizedDummyOutput(columns=columns),
     )
     monkeypatch.setattr("ash.ui.session_picker.get_app_or_none", lambda: picker.application)
 
+    picker._search_failed = failed
     footer = _plain(picker._render_footer())
     assert cell_len(footer) <= columns
     if columns < 3:
         assert footer == ""
+    else:
+        assert "Esc" in footer
+    if failed and columns >= 8:
+        assert any(tag in footer for tag in ("Recent only", "Partial", "Fail"))
