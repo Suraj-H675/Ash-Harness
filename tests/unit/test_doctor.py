@@ -32,6 +32,41 @@ from ash.providers.readiness import (
 from .provider_test_helpers import patch_catalog_client
 
 
+@pytest.mark.parametrize("override_broken", [False, True])
+def test_doctor_checks_the_selected_database_directory(
+    tmp_path, monkeypatch, capsys, override_broken
+):
+    from ash.cli import main
+
+    selected = tmp_path / "selected"
+    inherited = tmp_path / "inherited"
+    selected.mkdir()
+    inherited.mkdir()
+    bad = (selected if override_broken else inherited) / "automation.db"
+    bad.write_bytes(b"not a database")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_DB_DIRECTORY", str(inherited))
+    monkeypatch.setenv("ASH_AUTOMATION_ENABLED", "true")
+    monkeypatch.setenv("ASH_MODEL", "ollama/test-model")
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.delenv("ASH_PROFILE", raising=False)
+    monkeypatch.delenv("ASH_WORKSPACE_ROOT", raising=False)
+
+    status = main(["--db-directory", str(selected), "doctor", "--json"])
+    captured = capsys.readouterr()
+    checks = {check["name"]: check for check in json.loads(captured.out)["checks"]}
+    assert "connectivity" not in checks
+    assert bad.read_bytes() == b"not a database"
+    assert not list(tmp_path.rglob(".doctor-*"))
+    assert checks["storage"]["status"] == "pass"
+    assert checks["storage"]["message"] == str(selected.resolve())
+    assert checks["automation"]["status"] == ("fail" if override_broken else "pass")
+    assert status == int(override_broken)
+    if override_broken:
+        assert "Cannot validate automation database" in checks["automation"]["message"]
+
+
 def test_render_doctor_json_has_stable_schema() -> None:
     rendered = render_doctor([DoctorCheck("config", "pass", "valid")], json_output=True)
     payload = json.loads(rendered)
@@ -354,6 +389,7 @@ def test_storage_check_reports_sqlite_open_failures(
     assert check.status == "fail"
     assert "unable to open database file" in check.message
     assert "ash storage check" in check.remedy
+    assert "--db-directory" in check.remedy
 
 
 def test_workspace_check_failure_has_direct_remedy(tmp_path) -> None:

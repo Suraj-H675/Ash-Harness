@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from ash.config import AshConfig
@@ -275,7 +276,7 @@ def _check_storage(config: AshConfig) -> DoctorCheck:
             "fail",
             f"Database directory is not writable: {exc}",
             "Run ash storage check; repair the directory permissions or choose "
-            "a writable ASH_DB_DIRECTORY before retrying.",
+            "a writable --db-directory or ASH_DB_DIRECTORY before retrying.",
         )
 
     cleanup_errors: list[str] = []
@@ -630,7 +631,9 @@ async def _check_connectivity(config: AshConfig) -> DoctorCheck:
     )
 
 
-async def run_doctor(*, connect: bool = False) -> list[DoctorCheck]:
+async def run_doctor(
+    *, connect: bool = False, db_directory: Path | None = None
+) -> list[DoctorCheck]:
     platform_error = platform_support_error()
     checks: list[DoctorCheck] = [
         DoctorCheck(
@@ -655,7 +658,14 @@ async def run_doctor(*, connect: bool = False) -> list[DoctorCheck]:
         )
     ]
     try:
-        config = AshConfig.load()
+        if db_directory is None:
+            config = AshConfig.load()
+        else:
+            config = AshConfig.load(
+                _override_source="cli",
+                _override_detail="command-line option",
+                db_directory=db_directory,
+            )
     except Exception as exc:  # noqa: BLE001
         checks.append(
             DoctorCheck(

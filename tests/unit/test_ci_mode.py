@@ -49,7 +49,8 @@ def test_ci_mode_reconfigures_real_log_emission_without_ansi(
     monkeypatch: pytest.MonkeyPatch,
     capsys,
 ) -> None:
-    async def no_checks(*, connect: bool):
+    async def no_checks(*, connect: bool, db_directory):
+        assert db_directory is None
         del connect
         return []
 

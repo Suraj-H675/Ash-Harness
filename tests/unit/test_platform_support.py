@@ -69,7 +69,8 @@ def test_cli_allows_doctor_to_report_unsupported_platform(
         lambda: "Native Windows is not currently supported by Ash. Use WSL2.",
     )
 
-    async def fake_doctor(*, connect: bool = False):
+    async def fake_doctor(*, connect: bool = False, db_directory=None):
+        assert db_directory is None
         assert connect is False
         return [
             DoctorCheck(
