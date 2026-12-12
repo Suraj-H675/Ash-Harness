@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -142,6 +143,37 @@ def test_permissions_cli_clear_requires_confirmation(
     payload = json.loads(capsys.readouterr().out)
     assert payload["persistent_grants"] == []
     assert load_tool_grants(workspace) == set()
+
+
+@pytest.mark.parametrize("response", [EOFError, KeyboardInterrupt])
+def test_permissions_cli_clear_handles_closed_input_and_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    response: type[BaseException],
+) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.chdir(workspace)
+    set_tool_grant(workspace, "read_file", True)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+
+    def cancelled(prompt: str) -> str:
+        assert prompt == f"Clear persistent grants for {workspace.resolve()}? [y/N] "
+        raise response
+
+    monkeypatch.setattr("builtins.input", cancelled)
+    try:
+        code = main(["permissions", "clear"])
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl+C escaped the confirmation prompt")
+    assert code == (130 if response is KeyboardInterrupt else 2)
+    output = capsys.readouterr()
+    assert "Permission grant clear cancelled." in output.err
+    assert "Traceback" not in output.out + output.err
+    assert load_tool_grants(workspace) == {"read_file"}
 
 
 def test_permissions_cli_rejects_invalid_tool_name(

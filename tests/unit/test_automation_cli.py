@@ -4,6 +4,7 @@ import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -115,6 +116,44 @@ def test_cron_cli_json_lifecycle_and_removal_confirmation(
     assert error == {"error": f"automation not found: {created['job_id']}"}
     assert main(_cron(db_directory, "history", created["job_id"], "--json")) == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+@pytest.mark.parametrize("response", [EOFError, KeyboardInterrupt])
+def test_cron_cli_remove_handles_closed_input_and_interrupt(
+    cron_environment: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    response: type[BaseException],
+) -> None:
+    workspace, db_directory = cron_environment
+    set_workspace_trusted(workspace, True)
+    assert main(_add_interval_job(db_directory)) == 0
+    job = json.loads(capsys.readouterr().out)
+    job_id = job["job_id"]
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+
+    def cancelled(prompt: str) -> str:
+        assert prompt == f"Remove automation {job_id}? [y/N] "
+        raise response
+
+    monkeypatch.setattr("builtins.input", cancelled)
+    try:
+        code = main(_cron(db_directory, "remove", job_id))
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl+C escaped the confirmation prompt")
+    assert code == (
+        130 if response is KeyboardInterrupt else 2
+    )
+    output = capsys.readouterr()
+    expected = (
+        "Interrupted."
+        if response is KeyboardInterrupt
+        else "automation removal cancelled; pass --yes"
+    )
+    assert expected in output.err
+    assert "Traceback" not in output.out + output.err
+    assert main(_cron(db_directory, "show", job_id, "--json")) == 0
+    assert json.loads(capsys.readouterr().out) == job
 
 
 def test_cron_cli_requires_trust_and_reports_machine_readable_errors(

@@ -192,6 +192,15 @@ def _print_classified_error(exc: BaseException) -> None:
     print(format_error(classify_exception(exc)), file=sys.stderr, flush=True)
 
 
+def _read_default_no_confirmation(prompt: str) -> bool:
+    """Read a confirmation from a terminal; a closed input is not consent."""
+    try:
+        return input(prompt).strip().casefold() in {"y", "yes"}
+    except EOFError:
+        print(file=sys.stderr)
+        return False
+
+
 def _report_cli_error(
     exc: BaseException,
     *,
@@ -4203,9 +4212,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 if args.all
                 else "the selected default-profile Ash state"
             )
-            confirmed = input(
-                f"Remove {scope}? [y/N] "
-            ).strip().casefold() in {"y", "yes"}
+            try:
+                confirmed = _read_default_no_confirmation(f"Remove {scope}? [y/N] ")
+            except KeyboardInterrupt:
+                print(
+                    "\nInterrupted before confirmation. Reset cancelled.",
+                    file=sys.stderr,
+                )
+                return 130
         if not confirmed:
             print("Reset cancelled.", file=sys.stderr)
             return 2
@@ -4592,9 +4606,9 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 if args.cron_action == "remove":
                     confirmed = args.yes
                     if not confirmed and not args.ci and sys.stdin.isatty():
-                        confirmed = input(
+                        confirmed = _read_default_no_confirmation(
                             f"Remove automation {args.job}? [y/N] "
-                        ).strip().casefold() in {"y", "yes"}
+                        )
                     if not confirmed:
                         raise AutomationError(
                             "automation removal cancelled; pass --yes"
@@ -4993,9 +5007,16 @@ def _main_impl(argv: list[str] | None = None) -> int:
             elif action == "clear":
                 confirmed = args.yes
                 if not confirmed and not args.ci and sys.stdin.isatty():
-                    confirmed = input(
-                        f"Clear persistent grants for {workspace.resolve()}? [y/N] "
-                    ).strip().casefold() in {"y", "yes"}
+                    try:
+                        confirmed = _read_default_no_confirmation(
+                            f"Clear persistent grants for {workspace.resolve()}? [y/N] "
+                        )
+                    except KeyboardInterrupt:
+                        print(
+                            "\nInterrupted before confirmation. Permission grant clear cancelled.",
+                            file=sys.stderr,
+                        )
+                        return 130
                 if not confirmed:
                     print("Permission grant clear cancelled.", file=sys.stderr)
                     return 2

@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,6 +91,36 @@ def test_reset_rejects_state_root_swapped_after_initial_validation(
 
     assert swapped is True
     assert sentinel.read_text(encoding="utf-8") == "DO NOT DELETE\n"
+
+
+@pytest.mark.parametrize("response", [EOFError, KeyboardInterrupt])
+def test_reset_cli_handles_closed_input_and_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    response: type[BaseException],
+) -> None:
+    home = tmp_path / "home"
+    sentinel = home / ".ash" / "cache" / "fixture.txt"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_bytes(b"synthetic cache")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+
+    def cancelled(prompt: str) -> str:
+        assert prompt == "Remove the selected default-profile Ash state? [y/N] "
+        raise response
+
+    monkeypatch.setattr("builtins.input", cancelled)
+    try:
+        code = main(["reset", "--cache"])
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl+C escaped the confirmation prompt")
+    assert code == (130 if response is KeyboardInterrupt else 2)
+    output = capsys.readouterr()
+    assert "Reset cancelled." in output.err
+    assert "Traceback" not in output.out + output.err
+    assert sentinel.read_bytes() == b"synthetic cache"
 
 
 def test_reset_cli_reports_symlinked_state_without_traceback(
