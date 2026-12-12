@@ -58,12 +58,16 @@ Create a consistent backup:
 
     ash storage backup
 
-Restore only after inspecting the backup and explicitly confirming:
+Stop all Ash processes using that session database. Inspect the backup, then
+explicitly confirm the restore:
 
     ash storage restore /path/to/backup --yes
 
-Backups cover the session database. They are not a replacement for backing up
-all of ~/.ash when you need a complete user-state archive.
+Ash prints where it preserved the previous database and any SQLite sidecar
+files. Keep those copies if they may contain newer work. Run
+`ash storage check` and `ash sessions list` again after restoring. Session
+database backups and pre-restore copies may contain transcripts and other
+private state; store them privately. They do not back up all of `~/.ash`.
 
 ### Turn-journal prompt privacy and older data
 

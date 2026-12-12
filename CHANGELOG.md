@@ -6,6 +6,16 @@ All notable changes to Ash are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Show the selected setup or resume choice before accepting it in a small
+  terminal.
+- Distinguish a failed history search from an empty result. Recent matches
+  remain selectable, and editing the search retries history lookup.
+
+### Development tooling
+- Smoke-test backup, refusal of invalid or unconfirmed restores, and the
+  preservation of newer session data through the installed CLI.
+
 ## [0.6.1] - 2026-11-24
 
 ### Changed

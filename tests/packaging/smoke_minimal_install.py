@@ -7,11 +7,13 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -485,6 +487,78 @@ def verify_installed_subagent_subprocess(*, workspace: Path, root: Path) -> None
         worker.join(timeout=5)
 
 
+def verify_installed_storage_recovery(
+    *, workspace: Path, root: Path, env: dict[str, str]
+) -> None:
+    """Verify the shipped maintenance commands on disposable session data."""
+
+    from ash.core.session import Message, SessionStore
+
+    database = root / "restore-db" / "sessions.db"
+    backup = root / "restore-backup.db"
+    invalid_backup = root / "invalid-backup.db"
+    invalid_backup.write_text("not a SQLite database", encoding="utf-8")
+
+    def cli(*args: str, expected: int = 0) -> subprocess.CompletedProcess[str]:
+        return run_ash(
+            "--ci",
+            "--db-directory",
+            str(database.parent),
+            *args,
+            cwd=workspace,
+            env=env,
+            expected=expected,
+        )
+
+    def seed(title: str, content: str) -> tuple[str, str]:
+        store = SessionStore(database)
+        session = store.create_session(str(workspace))
+        store.rename_session(session.session_id, title)
+        store.save_message(
+            session.session_id,
+            Message(role="user", content=content, timestamp=datetime.now(timezone.utc)),
+        )
+        return session.session_id, content
+
+    def read_transcripts(path: Path) -> list[tuple[str, str]]:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            return db.execute(
+                "SELECT session_id, content FROM messages ORDER BY session_id"
+            ).fetchall()
+
+    assert json.loads(cli("storage", "check", "--json", expected=1).stdout)["exists"] is False
+    assert not database.exists()
+    original = seed("Initial session", "original fixture transcript")
+    cli("storage", "backup", str(backup))
+    assert read_transcripts(backup) == [original]
+    original_backup = backup.read_bytes()
+    later = seed("Newer session", "newer fixture transcript")
+
+    missing_confirmation = cli("storage", "restore", str(backup), expected=1)
+    assert "requires explicit confirmation" in missing_confirmation.stderr
+    assert read_transcripts(database) == sorted((original, later))
+    invalid = cli("storage", "restore", str(invalid_backup), "--yes", expected=1)
+    assert "unhealthy backup" in invalid.stderr
+    assert read_transcripts(database) == sorted((original, later))
+    assert not list(database.parent.glob("*.pre-restore.*.raw"))
+
+    restored = cli("storage", "restore", str(backup), "--yes")
+    assert "Preserved previous data:" in restored.stdout
+    assert json.loads(cli("storage", "check", "--json").stdout)["ok"] is True
+    assert read_transcripts(database) == [original]
+    assert backup.read_bytes() == original_backup
+    preserved, = database.parent.glob("sessions.db.pre-restore.*.raw")
+    assert read_transcripts(preserved) == sorted((original, later))
+    if os.name == "posix":
+        assert not preserved.stat().st_mode & 0o077
+
+    sessions = json.loads(cli("sessions", "list", "--json").stdout)["sessions"]
+    assert [(item["session_id"], item["title"]) for item in sessions] == [
+        (original[0], "Initial session"),
+    ]
+
+
 def main() -> None:
     import ash
     from ash.agents.shared_state import SharedState
@@ -571,6 +645,7 @@ def main() -> None:
         )
         verify_installed_openai_first_turn(workspace=workspace, env=env)
         verify_installed_coding_turn(workspace=workspace, root=root, env=env)
+        verify_installed_storage_recovery(workspace=workspace, root=root, env=env)
 
         class InstalledNativeProvider(ProviderABC):
             model_name = "installed-native-smoke"
