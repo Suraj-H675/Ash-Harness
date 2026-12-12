@@ -46,8 +46,19 @@ class PickerInterrupted:
     """Distinguish Ctrl-C from picker actions that return no selection."""
 
 
+def visible_picker_label(label: str, fallback: str) -> str:
+    """Start a compact label at its first visible cell, even for zero-width text."""
+    for index, char in enumerate(label):
+        if not char.isspace() and cell_len(char):
+            return label[index:]
+    return fallback
+
+
 class SelectedRowsControl(UIControl):
     """Render selectable rows lazily; terminal geometry keeps selection visible."""
+
+    # Search and Filter need seven label cells plus the input cursor.
+    _MIN_COLUMNS = 8
 
     def __init__(
         self,
@@ -61,9 +72,52 @@ class SelectedRowsControl(UIControl):
         self._selected = selected
         self._render_row = render_row
         self._focusable = focusable
+        self._requested_value: str | None = None
+        self._redraw_pending = False
 
     def is_focusable(self) -> bool:
         return self._focusable
+
+    def has_room(self, app: Application[Any]) -> bool:
+        """Allow a title, optional filter, one choice, and a footer."""
+        size = app.output.get_size()
+        # Only pickers without a separate filter focus the list directly.
+        return size.rows >= (3 if self._focusable else 4) and size.columns >= self._MIN_COLUMNS
+
+    def cancel_selection(self) -> None:
+        self._requested_value = None
+
+    def confirm_selection(
+        self, app: Application[Any], selected_value: Callable[[], str | None]
+    ) -> None:
+        """Finish a standalone picker only after drawing the requested row."""
+        self._requested_value = selected_value() if self.has_room(app) else None
+        if self._requested_value is None or self._redraw_pending:
+            return
+
+        def after_render(rendered: Application[Any]) -> None:
+            rendered.after_render -= after_render
+            self._redraw_pending = False
+            value = self._requested_value
+            self._requested_value = None
+            if rendered.is_done or value is None or value != selected_value():
+                return
+            for window in rendered.layout.visible_windows:
+                info = window.render_info
+                if window.content is not self or info is None:
+                    continue
+                if (
+                    self.has_room(rendered)
+                    and info.window_width >= self._MIN_COLUMNS
+                    and self._selected() in info.displayed_lines
+                ):
+                    rendered.exit(result=value)
+                return
+
+        # Down and Enter can arrive in the same read, before the list scrolls.
+        self._redraw_pending = True
+        app.after_render += after_render
+        app.invalidate()
 
     def preferred_height(
         self, width: int, max_available_height: int, wrap_lines: bool,
@@ -149,19 +203,25 @@ class FilterPicker:
             wrap_lines=False,
             always_hide_cursor=True,
         )
+        list_window = Window(
+            self._list_control,
+            height=Dimension(min=1),
+            wrap_lines=False,
+            always_hide_cursor=True,
+        )
+        footer_row = Window(self._footer_control, height=1, style="class:footer")
         root = HSplit(
             [
                 title_row,
                 filter_container,
                 Window(height=1, char="─", style="class:separator"),
-                Window(self._list_control, wrap_lines=False, always_hide_cursor=True),
+                list_window,
                 Window(self._detail_control, height=2, wrap_lines=True, style="class:detail"),
-                Window(
-                    self._footer_control,
-                    height=1,
-                    style="class:footer",
-                ),
-            ]
+                footer_row,
+            ],
+            # Keep the same focus and scroll position when a split terminal
+            # can fit the list but not its separator and description.
+            window_too_small=HSplit([title_row, filter_container, list_window, footer_row]),
         )
         self.embedded_container = HSplit(
             [
@@ -227,6 +287,7 @@ class FilterPicker:
     def move(self, offset: int) -> None:
         if not self._filtered:
             return
+        self._list_control.cancel_selection()
         self._selected = (self._selected + offset) % len(self._filtered)
         self.application.invalidate()
 
@@ -279,6 +340,7 @@ class FilterPicker:
         self._refilter(preferred_value=self._selected_option_value())
 
     def _refilter(self, *, preferred_value: str | None = None) -> None:
+        self._list_control.cancel_selection()
         terms = self.filter_buffer.text.casefold().split()
         self._filtered = [
             option
@@ -312,6 +374,8 @@ class FilterPicker:
             option.state or ("current" if current else ""), single_line=True
         )
         label = terminal_safe_text(option.label, single_line=True)
+        if not self._embedded:
+            label = visible_picker_label(label, "(unnamed)")
         row_budget = max(0, columns - cell_len(marker))
         suffix = ""
         if state and row_budget >= 12:
@@ -404,9 +468,7 @@ class FilterPicker:
 
         @bindings.add("enter", eager=True)
         def accept(event: Any) -> None:
-            selected = self.accept()
-            if selected is not None:
-                event.app.exit(result=selected)
+            self._list_control.confirm_selection(event.app, self.accept)
 
         @bindings.add("escape", eager=True)
         def escape(event: Any) -> None:

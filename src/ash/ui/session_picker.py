@@ -27,7 +27,7 @@ from prompt_toolkit.output.base import Output
 from rich.cells import cell_len, set_cell_size
 from ash.core.session import SessionPreviewMessage, SessionSummary
 from ash.core.redaction import redact_text
-from ash.ui.picker import SelectedRowsControl
+from ash.ui.picker import SelectedRowsControl, visible_picker_label
 from ash.ui.safe_text import terminal_safe_text
 from ash.ui.theme import get_theme, overlay_styles, prompt_style
 
@@ -165,6 +165,7 @@ class SessionPicker:
             self._active = False
 
     def _on_query_changed(self, _: Buffer) -> None:
+        self._list_control.cancel_selection()
         self._query = " ".join(self.search_buffer.text.casefold().split())
         self._search_generation += 1
         if self._accept_task is not None:
@@ -269,8 +270,8 @@ class SessionPicker:
         session = self._filtered[index]
         style = "class:selected" if index == self._selected else ""
         marker = ("> " if index == self._selected else "  ")[:columns]
-        title = terminal_safe_text(
-            redact_text(session.title or "(untitled)"), single_line=True
+        title = visible_picker_label(
+            terminal_safe_text(redact_text(session.title), single_line=True), "(untitled)"
         )
         model = terminal_safe_text(
             redact_text(session.model or "unknown model"), single_line=True
@@ -381,6 +382,7 @@ class SessionPicker:
     def _move(self, offset: int) -> None:
         if not self._filtered:
             return
+        self._list_control.cancel_selection()
         self._selected = (self._selected + offset) % len(self._filtered)
         self._clear_preview()
         self.application.invalidate()
@@ -419,11 +421,11 @@ class SessionPicker:
         def accept(event: Any) -> None:
             if event.app.is_done or self._accept_task is not None:
                 return
-            selected = self._selected_session_id()
+            if not self._list_control.has_room(event.app):
+                return
             search_task = self._search_task
             if search_task is None or search_task.done() or self._selected_session_matches_metadata():
-                if selected is not None:
-                    event.app.exit(result=selected)
+                self._list_control.confirm_selection(event.app, self._selected_session_id)
                 return
 
             generation = self._search_generation
@@ -436,9 +438,7 @@ class SessionPicker:
                     await asyncio.shield(search_task)
                     if generation != self._search_generation or event.app.is_done:
                         return
-                    selected_id = self._selected_session_id()
-                    if selected_id is not None:
-                        event.app.exit(result=selected_id)
+                    self._list_control.confirm_selection(event.app, self._selected_session_id)
                 finally:
                     if self._accept_task is current_task:
                         self._accept_task = None

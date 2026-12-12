@@ -83,6 +83,56 @@ async def test_session_picker_navigates_and_selects() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("rows", "columns"), [(3, 42), (10, 2), (10, 4), (4, 8)])
+async def test_session_picker_cannot_resume_a_hidden_session(rows: int, columns: int) -> None:
+    with create_pipe_input() as pipe:
+        picker = SessionPicker(
+            [_summary("first-id", "日本語")],
+            input=pipe,
+            output=SizedDummyOutput(columns=columns, rows=rows),
+        )
+        keys = iter((b"\r", b"\x03"))
+        picker.application.after_render += lambda app: pipe.send_bytes(next(keys, b""))
+        result = await asyncio.wait_for(picker.run(), 2)
+        assert result == ("first-id" if (rows, columns) == (4, 8) else None)
+
+
+def test_session_picker_displays_a_placeholder_for_zero_width_titles() -> None:
+    picker = SessionPicker([_summary("first-id", "\u200b")], output=DummyOutput())
+    assert "> (untitled)" in _plain(picker._render_row(0, 42))
+
+
+@pytest.mark.asyncio
+async def test_pending_resume_rechecks_size_when_transcript_search_finishes() -> None:
+    output = SizedDummyOutput(columns=42, rows=6)
+
+    def search_sessions(_query: str) -> tuple[SessionSummary, ...]:
+        output.rows = 3  # split shrank after Enter, before the match arrived
+        return (_summary("archived-id", "Archived"),)
+
+    with create_pipe_input() as pipe:
+        picker = SessionPicker(
+            [_summary("recent-id", "Recent")],
+            search_sessions=search_sessions,
+            input=pipe,
+            output=output,
+        )
+
+        def cancel_after_search(app) -> None:
+            if (
+                not app.is_done
+                and picker._selected_session_id() == "archived-id"
+                and picker._accept_task is None
+            ):
+                pipe.send_bytes(b"\x03")
+
+        picker.application.after_render += cancel_after_search
+        pipe.send_text("needle\r")
+        assert await asyncio.wait_for(picker.run(), 2) is None
+        assert picker._selected_session_id() == "archived-id"
+
+
+@pytest.mark.asyncio
 async def test_session_picker_filters_without_loading_transcripts() -> None:
     loaded: list[str] = []
 
