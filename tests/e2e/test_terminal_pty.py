@@ -1535,10 +1535,10 @@ async def main():
     ui.bind_prompt_surface(prompt.invalidate, prompt.write_terminal)
     ui.record_user_input("123456789012345678901234567890🙂\nsecond line")
     snapshots = []
+    surface = prompt._surface
+    assert surface is not None
 
     def capture(name):
-        surface = prompt._surface
-        assert surface is not None
         screen = surface.application.renderer._last_screen
         assert screen is not None
         rows = []
@@ -1547,36 +1547,46 @@ async def main():
             rows.append("".join(cell.char for _x, cell in sorted(cells.items())).rstrip())
         snapshots.append({"name": name, "rows": rows})
 
+    async def next_frame(name=None):
+        # Redraws are throttled. Observe the next actual paint without
+        # forcing a refresh or waiting for the expected text to appear.
+        painted = asyncio.Event()
+
+        def on_render(_app):
+            painted.set()
+
+        surface.application.after_render += on_render
+        try:
+            await asyncio.wait_for(painted.wait(), timeout=1)
+        finally:
+            surface.application.after_render -= on_render
+        if name is not None:
+            capture(name)
+
     with ui.begin_turn():
         pending = asyncio.create_task(prompt.read("steer> "))
-        await asyncio.sleep(0.1)
+        await next_frame()
         ui.emit_event({"type": "turn.started"})
         ui.emit_event({"type": "model.request.started", "operation_id": "r1"})
-        await asyncio.sleep(0.05)
-        capture("thinking-a")
+        await next_frame("thinking-a")
+        # Keep sampling the animation on the clock, with no new events.
         await asyncio.sleep(0.5)
         capture("thinking-b")
         await asyncio.sleep(0.5)
         capture("thinking-c")
         ui.print_thought("checking the narrow terminal layout")
-        await asyncio.sleep(0.05)
-        capture("reasoning-with-activity")
+        await next_frame("reasoning-with-activity")
         ui.emit_event({"type": "model.request.completed", "operation_id": "r1"})
-        await asyncio.sleep(0.05)
-        capture("reasoning-only")
+        await next_frame("reasoning-only")
         ui.emit_event({"type": "tool.requested", "tool": "read_file", "call_id": "f1"})
         ui.emit_event({"type": "tool.started", "tool": "read_file", "call_id": "f1"})
-        await asyncio.sleep(0.05)
-        capture("inspecting")
+        await next_frame("inspecting")
         ui.emit_event({"type": "tool.output", "tool": "read_file", "call_id": "f1", "delta": "tool output\n"})
-        await asyncio.sleep(0.05)
-        capture("tool-output-still-active")
+        await next_frame("tool-output-still-active")
         ui.emit_event({"type": "tool.completed", "tool": "read_file", "call_id": "f1", "success": True})
-        await asyncio.sleep(0.05)
-        capture("tool-completed")
+        await next_frame("tool-completed")
         ui.emit_event({"type": "turn.completed"})
-        await asyncio.sleep(0.05)
-        capture("idle")
+        await next_frame("idle")
         Path("__READY__").write_text("ready", encoding="utf-8")
         value = await pending
     ui.finalize_turn()
