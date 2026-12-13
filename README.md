@@ -371,6 +371,8 @@ versioned SQLite storage. Ash supports:
 
 Run `ash --resume` in your project to search saved sessions. Use the arrow
 keys to select one, Ctrl-Space to preview it, Enter to resume or Esc to cancel.
+The picker searches the model field only for recent sessions. To find an older
+session, try part of its title, its session ID, or a word from its transcript.
 If history search fails, you can still select a matching recent session or
 edit the search text to retry. If the terminal is too small to show a choice,
 enlarge it before pressing Enter. To skip the picker, run `ash sessions list`
