@@ -621,34 +621,39 @@ def explain_config(config: Any) -> list[ConfigExplanation]:
     fields = getattr(type(config), "model_fields", {})
     field_values = {field: getattr(config, field) for field in fields}
     secret_values = _collect_secret_values(field_values)
-    toml_values = _load_raw_toml_config()
-    dotenv_values = load_env()
-    env_path = get_env_path()
-    config_path = get_config_path()
+    fallback = None
     explanations: list[ConfigExplanation] = []
 
     for field in sorted(fields):
-        env_key = f"ASH_{field.upper()}"
-        source = "default"
-        detail = "Ash built-in default"
         recorded = getattr(config, "config_source", lambda _field: None)(field)
         if recorded is not None:
             source, detail = recorded
-        elif field == "model" and (
-            model_source := _env_or_dotenv_source("ASH_MODEL", dotenv_values, env_path)
-        ):
-            source, detail = model_source
-        elif field == "model" and (
-            legacy_model_source := _env_or_dotenv_source(
-                "ASH_MODEL_NAME", dotenv_values, env_path
-            )
-        ):
-            source, detail = legacy_model_source
-        elif env_source := _env_or_dotenv_source(env_key, dotenv_values, env_path):
-            source, detail = env_source
-        elif field in toml_values:
-            source = "toml"
-            detail = str(config_path)
+        else:
+            # AshConfig.load records every field. Consult current files only
+            # for config objects without provenance for a field.
+            if fallback is None:
+                fallback = (
+                    _load_raw_toml_config(), load_env(), get_env_path(), get_config_path()
+                )
+            toml_values, dotenv_values, env_path, config_path = fallback
+            env_key = f"ASH_{field.upper()}"
+            source = "default"
+            detail = "Ash built-in default"
+            if field == "model" and (
+                model_source := _env_or_dotenv_source("ASH_MODEL", dotenv_values, env_path)
+            ):
+                source, detail = model_source
+            elif field == "model" and (
+                legacy_model_source := _env_or_dotenv_source(
+                    "ASH_MODEL_NAME", dotenv_values, env_path
+                )
+            ):
+                source, detail = legacy_model_source
+            elif env_source := _env_or_dotenv_source(env_key, dotenv_values, env_path):
+                source, detail = env_source
+            elif field in toml_values:
+                source = "toml"
+                detail = str(config_path)
         explanations.append(
             ConfigExplanation(
                 field=field,

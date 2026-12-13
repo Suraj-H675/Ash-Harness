@@ -1690,9 +1690,11 @@ def test_runtime_capabilities_render_dynamic_and_static_sources() -> None:
     assert "source: dynamic manifest" in nested_rendered
 
 
+@pytest.mark.parametrize("record_model_source", [False, True], ids=["direct", "partial"])
 def test_explain_config_reports_sources_and_masks_secrets(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    record_model_source: bool,
 ) -> None:
     from ash.commands import config as cli_config
     from ash.config import AshConfig
@@ -1719,10 +1721,14 @@ def test_explain_config_reports_sources_and_masks_secrets(
         openai_api_key="sk-secret-value",
         custom_providers={"local": {"api_key": "local-secret-value"}},
     )
+    if record_model_source:
+        config._config_sources = {"model": ("cli", "command-line option")}
     entries = {entry.field: entry for entry in cli_config.explain_config(config)}
 
-    assert entries["model"].source == "env"
-    assert entries["model"].detail == "ASH_MODEL"
+    expected_model_source = (
+        ("cli", "command-line option") if record_model_source else ("env", "ASH_MODEL")
+    )
+    assert (entries["model"].source, entries["model"].detail) == expected_model_source
     assert entries["safety_tier"].source == "dotenv"
     assert entries["max_context_tokens"].source == "toml"
     assert entries["max_context_tokens"].value == 64000
@@ -1783,6 +1789,56 @@ def test_render_config_explain_json_is_machine_readable() -> None:
             }
         ]
     }
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["human", "json"])
+def test_config_explain_cli_uses_validated_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    json_output: bool,
+) -> None:
+    from ash.cli import main
+    from ash.config import AshConfig
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("ASH_SHOW_TOKEN_METER", raising=False)
+    monkeypatch.delenv("ASH_NO_COLOR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / ".ash"
+    state.mkdir(mode=0o700)
+    (state / "ash.toml").write_text("no_color = false\n", encoding="utf-8")
+    dotenv = state / ".env"
+    dotenv.write_text("ASH_SHOW_TOKEN_METER=true\n", encoding="utf-8")
+    argv = ["config", "explain", *(["--json"] if json_output else [])]
+
+    assert main(argv) == 0
+    intact = capsys.readouterr()
+    assert "show_token_meter" in intact.out
+    load_config = AshConfig.load
+
+    # Change only the disposable file after the effective values and sources
+    # have already been loaded. The renderer should not read it again.
+    def load_then_replace_dotenv(_cls, **overrides) -> AshConfig:
+        config = load_config(**overrides)
+        dotenv.write_bytes(b"\xff\n")
+        return config
+
+    with monkeypatch.context() as patched:
+        patched.setattr(AshConfig, "load", classmethod(load_then_replace_dotenv))
+        assert main(argv) == 0
+    assert capsys.readouterr() == intact
+    assert dotenv.read_bytes() == b"\xff\n"
+
+    # A new invocation must still reject malformed input at initial load.
+    assert main(argv) == 1
+    fresh = capsys.readouterr()
+    if json_output:
+        assert "utf-8" in json.loads(fresh.out)["error"]["message"]
+    else:
+        assert fresh.out == ""
+        assert "utf-8" in fresh.err
 
 
 def test_config_explain_cli_json_smoke(
