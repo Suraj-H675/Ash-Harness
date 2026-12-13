@@ -5880,7 +5880,23 @@ def _main_impl(argv: list[str] | None = None) -> int:
             print()
             return 0
         if answer in {"y", "yes"}:
-            set_workspace_trusted(config.workspace_root, True)
+            try:
+                set_workspace_trusted(config.workspace_root, True)
+            except (OSError, ValueError) as exc:
+                from ash.exceptions import AshError, ErrorCategory
+
+                return _report_cli_error(
+                    AshError(
+                        f"Could not confirm that workspace trust was saved: {exc}",
+                        category=ErrorCategory.CONFIG,
+                        remedy=(
+                            "Run `ash trust status` from the project root to check "
+                            "the recorded decision, then fix the Ash state directory "
+                            "before retrying."
+                        ),
+                        exit_code=2,
+                    )
+                )
             workspace_trusted = True
             loaded_config, config_exit_code = _load_config_or_report(
                 event_output=runtime_event_output,

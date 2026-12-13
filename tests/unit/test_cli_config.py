@@ -2201,6 +2201,82 @@ def test_update_apply_refuses_editable_invocation_before_network(
     assert "editable/source checkout" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "failure", [PermissionError, ValueError, None], ids=["io", "invalid-state", "saved"],
+)
+def test_startup_only_enables_trust_after_save_is_confirmed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: type[Exception] | None,
+) -> None:
+    from ash.cli import main
+    from ash.config import AshConfig
+
+    class TtyStream(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    project = tmp_path / "project"
+    project.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    config = AshConfig(
+        model="lmstudio/local-fixture", workspace_root=project,
+        db_directory=tmp_path / "db", memory_backend="off",
+    )
+    loads: list[object] = []
+    saves: list[tuple[Path, bool]] = []
+    activated: list[bool] = []
+
+    def fake_load(**kwargs):
+        loads.append(kwargs.get("_workspace_trust_override"))
+        return config, 0
+
+    def fake_save(path: Path, trusted: bool) -> bool:
+        saves.append((path, trusted))
+        if failure is not None:
+            raise failure("fixture state directory unavailable")
+        # False can mean there was no change, not that persistence failed.
+        return False
+
+    class RuntimeReached(RuntimeError):
+        pass
+
+    def stop_before_runtime(_config, _ui, *, workspace_trusted: bool, **_kwargs):
+        activated.append(workspace_trusted)
+        raise RuntimeReached
+
+    monkeypatch.setattr("ash.cli._load_config_or_report", fake_load)
+    monkeypatch.setattr("ash.safety.trust.workspace_trust_state", lambda _path: "unknown")
+    monkeypatch.setattr("ash.safety.trust.set_workspace_trusted", fake_save)
+    monkeypatch.setattr("ash.commands.setup._has_provider_configured", lambda _config: True)
+    monkeypatch.setattr("ash.runtime.build_runtime", stop_before_runtime)
+    monkeypatch.setattr("ash.ui.terminal.TerminalUI", lambda **_kwargs: object())
+    monkeypatch.setattr("builtins.input", lambda _prompt: "yes")
+    monkeypatch.setattr(sys, "stdin", TtyStream())
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    if failure is None:
+        with pytest.raises(RuntimeReached):
+            main([])
+        assert loads == [None, False, True]
+        assert activated == [True]
+    else:
+        assert main([]) == 2
+        diagnostic = capsys.readouterr().err
+        assert "Could not confirm that workspace trust was saved" in diagnostic
+        assert "fixture state directory unavailable" in diagnostic
+        assert "ash trust status" in diagnostic
+        assert loads == [None, False]
+        assert activated == []
+        assert not config.db_directory.exists()
+    assert saves == [(project, True)]
+
+
 def test_startup_denial_uses_one_untrusted_snapshot_even_if_persistence_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
