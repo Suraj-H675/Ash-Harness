@@ -105,7 +105,7 @@ def export_audit_log(
     session_id: str,
     output: str | Path,
 ) -> Path:
-    """Write a versioned JSON audit bundle with verification status."""
+    """Write a versioned audit bundle, refusing recognized backing database targets."""
 
     output_path = Path(os.path.abspath(Path(output).expanduser()))
     try:
@@ -136,6 +136,27 @@ def export_audit_log(
             pin_path=True,
         ) as directory:
             existing = directory.stat(output_path.name)
+            parent_device, parent_inode, database_device, database_inode = (
+                store.database_identity
+            )
+            destination_parent = os.fstat(directory.descriptor)
+            same_database_parent = (destination_parent.st_dev, destination_parent.st_ino) == (
+                parent_device, parent_inode,
+            )
+            database_name = Path(store.db_path).name.casefold()
+            reserved_names = {
+                database_name + suffix for suffix in ("", "-wal", "-shm", "-journal")
+            }
+            if (
+                same_database_parent and output_path.name.casefold() in reserved_names
+            ) or (
+                existing is not None
+                and (existing.st_dev, existing.st_ino) == (database_device, database_inode)
+            ):
+                raise OSError(
+                    "Refusing to export over the backing session database or its SQLite "
+                    "sidecars; choose a separate export path."
+                )
             if existing is not None:
                 if stat.S_ISLNK(existing.st_mode):
                     raise OSError(

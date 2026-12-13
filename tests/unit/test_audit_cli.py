@@ -178,6 +178,87 @@ def test_audit_export_writes_verifiable_bundle(
     assert payload["records"][0]["target_resource"] == "pytest"
 
 
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+def test_audit_export_declines_backing_database_and_sidecar_names(
+    tmp_path: Path, suffix: str,
+) -> None:
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    destination = database.with_name(database.name + suffix)
+    before_database = database.read_bytes()
+    before_destination = destination.read_bytes() if destination.exists() else None
+
+    diagnostic = ""
+    try:
+        export_audit_log(store, session.session_id, destination)
+    except OSError as exc:
+        diagnostic = str(exc)
+    after_destination = destination.read_bytes() if destination.exists() else None
+    assert {
+        "protected": "backing session database" in diagnostic,
+        "database_preserved": database.read_bytes() == before_database,
+        "destination_preserved": after_destination == before_destination,
+    } == {
+        "protected": True,
+        "database_preserved": True,
+        "destination_preserved": True,
+    }
+
+def test_audit_export_refuses_a_hard_link_to_the_backing_database(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    alias = tmp_path / "audit.json"
+    try:
+        os.link(database, alias)
+    except OSError as exc:
+        pytest.skip(f"hard links are unavailable: {exc}")
+    before = database.read_bytes()
+    with pytest.raises(OSError, match="backing session database"):
+        export_audit_log(store, session.session_id, alias)
+    assert database.read_bytes() == alias.read_bytes() == before
+
+
+def test_audit_export_can_replace_a_regular_output_in_another_directory(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    destination = exports / database.name
+    destination.write_text("existing export", encoding="utf-8")
+    before = database.read_bytes()
+
+    assert export_audit_log(store, session.session_id, destination) == destination
+    assert json.loads(destination.read_text(encoding="utf-8"))["session_id"] == session.session_id
+    assert database.read_bytes() == before
+
+def test_audit_export_cli_preserves_its_backing_database(tmp_path: Path, capsys) -> None:
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    before = database.read_bytes()
+
+    status = main([
+        "--db-directory", str(tmp_path), "audit", "export",
+        "--session", session.session_id, "--output", str(database),
+    ])
+    output = capsys.readouterr()
+    assert {
+        "status": status,
+        "unchanged": database.read_bytes() == before,
+        "reported_error": "backing session database" in output.err,
+        "no_success_claim": not output.out,
+    } == {"status": 1, "unchanged": True, "reported_error": True, "no_success_claim": True}
+    assert store.load_session(session.session_id).session_id == session.session_id
+
 @pytest.mark.parametrize("link_parent", [False, True])
 def test_audit_export_rejects_symlinked_destination(
     tmp_path: Path,
