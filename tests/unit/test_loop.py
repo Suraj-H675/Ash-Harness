@@ -5816,6 +5816,90 @@ async def test_completed_turn_does_not_leak_turn_id_into_later_runtime_events(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("goal_chain", [False, True])
+async def test_late_cancel_does_not_relabel_completed_turn_or_repeat_end_hook(
+    tmp_path: Path,
+    goal_chain: bool,
+) -> None:
+    entered = asyncio.Event()
+    end_calls: list[tuple[str, str]] = []
+
+    async def observe_end(payload: dict[str, Any]) -> None:
+        end_calls.append((payload["turn_id"], payload["status"]))
+        if payload["status"] == "completed" and len(end_calls) == 1:
+            entered.set()
+            await asyncio.Event().wait()
+
+    hooks = HookRegistry()
+    hooks.register_lifecycle(LifecycleHook("turn_end", observe_end))
+    ui = EventUI()
+    store = SessionStore(tmp_path / "post-completion-cancel.db")
+    loop = AshLoop(
+        store, NativePlainTextProvider(), SafetyGuard(tmp_path), ui, tmp_path,
+        hooks=hooks,
+    )
+    session = await loop.start_session()
+    if goal_chain:
+        loop.create_goal("Finish with the ordinary session intact")
+    turn = asyncio.create_task(loop.run_turn("finish before observer cancellation"))
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+        turn_id = end_calls[0][0]
+        assert store.turn_journal_status(session.session_id, turn_id) == "completed"
+        assert loop.queue_steering("discard this unsent follow-up") == 1
+
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+
+        boundary_types = {
+            "turn.completed", "goal.step.completed", "turn.cancelled", "turn.error",
+        }
+        expected_event = "goal.step.completed" if goal_chain else "turn.completed"
+        actual = {
+            "ui": [
+                event["type"] for event in ui.events
+                if event["type"] in boundary_types and event["turn_id"] == turn_id
+            ],
+            "durable": [
+                item.event["type"] for item in store.list_runtime_events(session.session_id)
+                if item.event["type"] in boundary_types and item.event["turn_id"] == turn_id
+            ],
+            "hooks": end_calls,
+        }
+        assert actual == {
+            "ui": [expected_event],
+            "durable": [expected_event],
+            "hooks": [(turn_id, "completed")],
+        }
+        assert store.turn_journal_status(session.session_id, turn_id) == "completed"
+        assert not loop.is_turn_running
+        assert loop.pending_steering_count == 0
+        cancellations = [
+            event for event in ui.events if event["type"] == "turn.cancelled"
+        ]
+        if goal_chain:
+            goal = loop.current_goal
+            assert goal is not None and goal.state.value == "paused"
+            assert len(cancellations) == 1 and cancellations[0]["turn_id"] is None
+            # The store redacts payload fields; event identity/scope must agree.
+            assert [
+                (item.event["event_id"], item.event["turn_id"], item.event["stop_reason"])
+                for item in store.list_runtime_events(session.session_id)
+                if item.event["type"] == "turn.cancelled"
+            ] == [(cancellations[0]["event_id"], None, "cancelled")]
+        else:
+            assert cancellations == []
+        assert await loop.run_turn("a fresh follow-up")
+        assert end_calls[-1][0] != turn_id
+    finally:
+        if not turn.done():
+            turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+        await loop.aclose()
+
+@pytest.mark.asyncio
 async def test_turn_running_state_resets_after_cancellation(tmp_path):
     provider = SteeringProvider()
     ui = EventUI()

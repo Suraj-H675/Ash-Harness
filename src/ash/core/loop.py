@@ -2051,6 +2051,7 @@ class AshLoop:
         self.enable_memory_recall = enable_memory_recall and not self.exclude_discovered_skills
         self.hooks = hooks
         self.turn_context = turn_context
+        self._last_committed_model_turn: tuple[str, bool] | None = None
         self._last_provider_tool_calls: tuple[str, set[str]] | None = None
         self.memory_nudge_interval = memory_nudge_interval
         self._turns_since_nudge = 0
@@ -3056,6 +3057,7 @@ class AshLoop:
         self.recovery_summary = None
 
     def _reset_last_turn_state(self) -> None:
+        self._last_committed_model_turn = None
         self._last_interrupted_edit_files = 0
         self._last_turn_prompt_tokens = 0
         self._last_turn_completion_tokens = 0
@@ -4204,6 +4206,23 @@ class AshLoop:
             }
         )
 
+    async def _finalize_model_turn(self, response: str, *, terminal: bool) -> None:
+        assert self.turn_context is not None
+        turn = self.turn_context
+        self.session_store.complete_turn(turn.turn_id)
+        self._last_committed_model_turn = (turn.turn_id, terminal)
+        self._emit_turn_completion(response, terminal=terminal)
+        await self._fire_hook_lifecycle(
+            "turn_end",
+            {
+                "session_id": turn.session_id,
+                "turn_id": turn.turn_id,
+                "status": "completed",
+                "response": redact_text(response),
+                "usage": self.last_turn_usage,
+            },
+        )
+
     def _apply_goal_usage_aggregate(
         self,
         usage_steps: Sequence[dict[str, int | float | str | bool]],
@@ -4489,12 +4508,21 @@ class AshLoop:
         except asyncio.CancelledError:
             self._pause_goal_nonfatal()
             current_turn_id = self.turn_context.turn_id if self.turn_context else None
-            self._last_interrupted_edit_files = (
-                len(self._turn_modified_paths)
-                if current_turn_id is not None and current_turn_id != previous_turn_id
-                else 0
-            )
-            self._recover_cancelled_turn(current_turn_id, previous_turn_id)
+            committed = self._last_committed_model_turn
+            if committed is not None and committed[0] != current_turn_id:
+                committed = None
+            if committed is not None and committed[1]:
+                # The caller is cancelled, but its turn already published a
+                # terminal result. Don't relabel it or repeat the end observer.
+                self._steering_messages.clear()
+                raise
+            if committed is None:
+                self._last_interrupted_edit_files = (
+                    len(self._turn_modified_paths)
+                    if current_turn_id is not None and current_turn_id != previous_turn_id
+                    else 0
+                )
+                self._recover_cancelled_turn(current_turn_id, previous_turn_id)
             deadline_expired = (
                 self._turn_wall_timeout is not None
                 and self._turn_wall_timeout.expired()
@@ -4504,6 +4532,9 @@ class AshLoop:
             self._emit_event(
                 {
                     "type": "turn.cancelled",
+                    # Terminate an unfinished Goal operation without attaching its
+                    # cancellation to the just-completed journal step.
+                    **({"turn_id": None} if committed is not None else {}),
                     "stop_reason": "wall_time_budget" if deadline_expired else "cancelled",
                     "discarded_steering": discarded,
                     "usage": self.last_turn_usage,
@@ -4513,6 +4544,8 @@ class AshLoop:
                     "edited_files": self._last_interrupted_edit_files,
                 }
             )
+            if committed is not None:
+                raise
             await self._fire_hook_lifecycle(
                 "turn_end",
                 {
@@ -4776,25 +4809,11 @@ class AshLoop:
                     self._last_cost_known = planning_cost_known
                     self._last_turn_budget_exhausted = False
                     self._persist_turn_usage()
-                    self.session_store.complete_turn(self.turn_context.turn_id)
                     response = (
                         f"Plan rejected. Sprint {execution.contract.contract_id[:8]} aborted; "
                         "no further actions taken."
                     )
-                    self._emit_turn_completion(
-                        response,
-                        terminal=emit_terminal_event,
-                    )
-                    await self._fire_hook_lifecycle(
-                        "turn_end",
-                        {
-                            "session_id": session.session_id,
-                            "turn_id": self.turn_context.turn_id,
-                            "status": "completed",
-                            "response": response,
-                            "usage": self.last_turn_usage,
-                        },
-                    )
+                    await self._finalize_model_turn(response, terminal=emit_terminal_event)
                     return response
                 execution.start()
                 self.session_store.save_sprint(session.session_id, execution)
@@ -5676,18 +5695,7 @@ class AshLoop:
                     self.ui.console.print(f"auto_commit failed: {commit_result.error}")
 
         _log.info(f"turn complete, {len(final_text)} chars returned")
-        self.session_store.complete_turn(self.turn_context.turn_id)
-        self._emit_turn_completion(final_text, terminal=emit_terminal_event)
-        await self._fire_hook_lifecycle(
-            "turn_end",
-            {
-                "session_id": session.session_id,
-                "turn_id": self.turn_context.turn_id,
-                "status": "completed",
-                "response": redact_text(final_text),
-                "usage": self.last_turn_usage,
-            },
-        )
+        await self._finalize_model_turn(final_text, terminal=emit_terminal_event)
         if continue_follow_up:
             self._continuous_turns += 1
             return await self._run_turn(

@@ -311,6 +311,72 @@ async def test_sdk_goal_stream_has_one_terminal_event_and_aggregate_usage(
 
 
 @pytest.mark.asyncio
+async def test_sdk_stream_finishes_when_cancelled_after_a_committed_goal_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ash.hooks.registry import HookRegistry, LifecycleHook
+
+    config = AshConfig(
+        model="ollama/sdk-model",
+        workspace_root=tmp_path,
+        db_directory=tmp_path / "db",
+        memory_backend="off",
+        repo_map_enabled=False,
+    )
+    async with await AshClient.create(config=config, provider=SDKProvider()) as client:
+        entered = asyncio.Event()
+        producer: asyncio.Task | None = None
+        run_turn = client.loop.run_turn
+
+        async def observe_producer(*args, **kwargs):
+            nonlocal producer
+            producer = asyncio.current_task()
+            return await run_turn(*args, **kwargs)
+
+        async def observe_end(payload):
+            if payload["status"] == "completed":
+                entered.set()
+                await asyncio.Event().wait()
+
+        hooks = HookRegistry()
+        hooks.register_lifecycle(LifecycleHook("turn_end", observe_end))
+        client.loop.hooks = hooks
+        monkeypatch.setattr(client.loop, "run_turn", observe_producer)
+        client.loop.create_goal("Keep the finished step and pause the Goal")
+
+        async def collect():
+            return [event async for event in client.stream_prompt("Start the Goal")]
+
+        consumer = asyncio.create_task(collect())
+        try:
+            async with asyncio.timeout(3):
+                await entered.wait()
+                assert producer is not None
+                producer.cancel()
+                events = await consumer
+        finally:
+            if not consumer.done():
+                consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+
+        step = next(event for event in events if event.type == "goal.step.completed")
+        assert step.session_id and step.turn_id
+        terminal_types = {"turn.completed", "turn.cancelled", "turn.error"}
+        assert [event.type for event in events if event.type in terminal_types] == [
+            "turn.cancelled"
+        ]
+        assert events[-1].type == "turn.cancelled"
+        assert events[-1].turn_id is None
+        assert events[-1].session_id == step.session_id
+        assert client.loop.session_store.turn_journal_status(
+            step.session_id, step.turn_id
+        ) == "completed"
+        paused = client.current_goal()
+        assert paused is not None and paused.state is GoalState.PAUSED
+
+
+@pytest.mark.asyncio
 async def test_sdk_goal_pauses_when_a_step_exhausts_its_iteration_limit(tmp_path) -> None:
     (tmp_path / "goal.txt").write_text("evidence\n", encoding="utf-8")
     provider = GoalStreamingSDKProvider()
