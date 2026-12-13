@@ -1132,6 +1132,99 @@ async def test_effort_subprompt_interrupt_dismisses_only_the_prompt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True], ids=["native", "fallback"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "sessions.db",
+        "sessions.db-wal",
+        "sessions.db-shm",
+        "sessions.db-journal",
+        "SESSIONS.DB-WAL",
+        "exports/alias.jsonl",
+    ],
+)
+async def test_transcript_export_preserves_backing_database_and_sidecars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fallback: bool,
+    target: str,
+) -> None:
+    if fallback:
+        monkeypatch.setattr("ash.safety.scoped_io._supports_anchored_io", lambda: False)
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    store.save_message(
+        session.session_id,
+        Message(
+            role="user",
+            content="synthetic retained turn",
+            timestamp=datetime.now(timezone.utc),
+        ),
+    )
+    destination = tmp_path / target
+    alias = destination.name == "alias.jsonl"
+    if alias:
+        destination.parent.mkdir()
+        destination.hardlink_to(database)
+    before_database = database.read_bytes()
+    before_destination = destination.read_bytes() if destination.exists() else None
+
+    status = await _run_repl(
+        tmp_path,
+        monkeypatch,
+        iter((f"/export jsonl {target}", "/exit")),
+        session_store=store,
+        current_session=session,
+    )
+    output = capsys.readouterr()
+    after_destination = destination.read_bytes() if destination.exists() else None
+    assert status == 0
+    assert "backing session database" in output.err
+    assert "Exported to" not in output.out
+    assert database.read_bytes() == before_database
+    assert after_destination == before_destination
+    assert not list(destination.parent.glob(f".{destination.name}.*.tmp"))
+    if alias:
+        assert destination.samefile(database)
+        destination.unlink()
+    assert store.load_session(session.session_id).messages[-1].content == "synthetic retained turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True], ids=["native", "fallback"])
+async def test_transcript_export_still_replaces_regular_target_in_other_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fallback: bool,
+) -> None:
+    if fallback:
+        monkeypatch.setattr("ash.safety.scoped_io._supports_anchored_io", lambda: False)
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    target = tmp_path / "exports" / database.name
+    target.parent.mkdir()
+    target.write_text("old output", encoding="utf-8")
+    before = database.read_bytes()
+
+    assert await _run_repl(
+        tmp_path,
+        monkeypatch,
+        iter(("/export jsonl exports/sessions.db", "/exit")),
+        session_store=store,
+        current_session=session,
+    ) == 0
+    output = capsys.readouterr()
+    assert "Exported to" in output.out and not output.err
+    assert session.session_id in target.read_text(encoding="utf-8")
+    assert database.read_bytes() == before
+
+
+@pytest.mark.asyncio
 async def test_diff_is_local_read_only_and_reports_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
 ) -> None:

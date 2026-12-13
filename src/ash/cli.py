@@ -2522,6 +2522,7 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                         ),
                         loop.safety_guard,
                         overwrite=True,
+                        check_destination=loop.session_store.validate_export_destination,
                     )
                 except (OSError, ValueError) as exc:
                     _print_classified_error(exc)

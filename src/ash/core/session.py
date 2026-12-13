@@ -1889,6 +1889,34 @@ class SessionStore:
             database.file_inode,
         )
 
+    def validate_export_destination(
+        self,
+        name: str,
+        parent: os.stat_result,
+        existing: os.stat_result | None,
+    ) -> None:
+        """Refuse recognized backing database targets before staging an export."""
+
+        parent_device, parent_inode, database_device, database_inode = (
+            self.database_identity
+        )
+        same_database_parent = (parent.st_dev, parent.st_ino) == (
+            parent_device,
+            parent_inode,
+        )
+        database_name = self._database.path.name.casefold()
+        reserved_names = {
+            database_name + suffix for suffix in ("", "-wal", "-shm", "-journal")
+        }
+        if (same_database_parent and name.casefold() in reserved_names) or (
+            existing is not None
+            and (existing.st_dev, existing.st_ino) == (database_device, database_inode)
+        ):
+            raise OSError(
+                "Refusing to export over the backing session database or its SQLite "
+                "sidecars; choose a separate export path."
+            )
+
     def acquire_session_runtime_lease(self, session_id: str) -> _SessionRuntimeLease:
         """Fail fast when another process is actively mutating this session."""
 

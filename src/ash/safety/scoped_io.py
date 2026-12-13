@@ -12,7 +12,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
 from ash.safety.guard import SafetyGuard, SafetyViolation
@@ -28,6 +28,9 @@ class ScopedFileChanged(ScopedIOError):
 
 class ScopedEffectUncertain(ScopedIOError):
     """An effect was published, but post-publication completion is uncertain."""
+
+
+_DestinationCheck = Callable[[str, os.stat_result, os.stat_result | None], None]
 
 
 _MUTATION_STATE_GUARD = threading.Lock()
@@ -318,6 +321,7 @@ def atomic_write_scoped_text_chunks(
     *,
     overwrite: bool,
     expected_sha256: str | None = None,
+    check_destination: _DestinationCheck | None = None,
 ) -> Path:
     """Atomically write streamed UTF-8 text with the same scoped guarantees."""
 
@@ -327,6 +331,7 @@ def atomic_write_scoped_text_chunks(
         guard,
         overwrite=overwrite,
         expected_sha256=expected_sha256,
+        check_destination=check_destination,
     )
 
 
@@ -371,8 +376,9 @@ def atomic_write_scoped_chunks(
     expected_mode: int | None = None,
     expected_uid: int | None = None,
     expected_device: int | None = None,
+    check_destination: _DestinationCheck | None = None,
 ) -> Path:
-    """Atomically write byte chunks while retaining a workspace directory anchor."""
+    """Write chunks atomically, optionally checking the destination before staging."""
 
     target = guard.validate_mutation_path(path)
     with workspace_mutation_lock():
@@ -388,6 +394,7 @@ def atomic_write_scoped_chunks(
                 expected_mode=expected_mode,
                 expected_uid=expected_uid,
                 expected_device=expected_device,
+                check_destination=check_destination,
             )
         else:
             _fallback_atomic_write_chunks(
@@ -401,6 +408,7 @@ def atomic_write_scoped_chunks(
                 expected_mode=expected_mode,
                 expected_uid=expected_uid,
                 expected_device=expected_device,
+                check_destination=check_destination,
             )
     return target
 
@@ -598,6 +606,7 @@ def _anchored_atomic_write_chunks(
     expected_mode: int | None,
     expected_uid: int | None,
     expected_device: int | None,
+    check_destination: _DestinationCheck | None,
 ) -> None:
     if expected_sha256 == "missing" and overwrite:
         raise ValueError("an absent-file precondition requires overwrite=False")
@@ -613,6 +622,8 @@ def _anchored_atomic_write_chunks(
             expected_device=expected_device,
         )
         existing = _stat_entry(parent_fd, name)
+        if check_destination is not None:
+            check_destination(name, parent_metadata, existing)
         if existing is not None and not stat.S_ISREG(existing.st_mode):
             raise ScopedIOError(f"destination is not a regular file: {target}")
         if existing is not None:
@@ -965,6 +976,7 @@ def _fallback_atomic_write_chunks(
     expected_mode: int | None,
     expected_uid: int | None,
     expected_device: int | None,
+    check_destination: _DestinationCheck | None,
 ) -> None:
     guard.validate_mutation_path(target)
     if expected_sha256 == "missing" and overwrite:
@@ -981,6 +993,8 @@ def _fallback_atomic_write_chunks(
         expected_uid=expected_uid,
         expected_device=expected_device,
     )
+    if check_destination is not None:
+        check_destination(target.name, parent_metadata, existing)
     if existing is not None:
         _require_effect_identity(
             existing,
