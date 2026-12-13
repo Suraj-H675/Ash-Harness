@@ -19,7 +19,7 @@ import re
 import sys
 import webbrowser
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ash.core.redaction import redact_text
 from ash.safe_io import read_bounded_bytes, read_bounded_text, strict_json_loads
@@ -943,8 +943,8 @@ async def _interactive_model_picker(
     write_output: Any,
     *,
     discovered: list[str] | None = None,
-) -> None:
-    """Switch models within the active provider without exposing irrelevant routes."""
+) -> Literal["input-closed"] | None:
+    """Switch within the active provider, reporting EOF on the linear chooser."""
     active_provider, _active_model = _parse_model_string(config.model)
     catalog = [
         model
@@ -1019,7 +1019,7 @@ async def _interactive_model_picker(
                 except asyncio.CancelledError:
                     pass
         if model_str is None or isinstance(model_str, PickerInterrupted):
-            return
+            return None
     else:
         lines = [f"Available {active_provider} models:"]
         for index, model in enumerate(catalog, 1):
@@ -1030,9 +1030,13 @@ async def _interactive_model_picker(
                 f"{marker}"
             )
         write_output("\n".join(lines))
-        choice = (await prompt_input.read("Pick a number (or 'c' to cancel)> ")).strip()
+        try:
+            entered = await prompt_input.read("Pick a number (or 'c' to cancel)> ")
+        except EOFError:
+            return "input-closed"
+        choice = entered.strip()
         if choice.lower() == "c":
-            return
+            return None
         try:
             number = int(choice)
             if not 1 <= number <= len(catalog):
@@ -1040,7 +1044,7 @@ async def _interactive_model_picker(
             model_str = catalog[number - 1]
         except ValueError:
             write_output("Invalid selection.", file=sys.stderr)
-            return
+            return None
 
     was_current = model_str == config.model
     try:
@@ -1060,6 +1064,7 @@ async def _interactive_model_picker(
         from ash.exceptions import classify_exception, format_error
 
         write_output(format_error(classify_exception(exc)), file=sys.stderr)
+    return None
 
 
 def _render_browser_runtime_status(status: dict[str, Any]) -> str:
@@ -3532,13 +3537,16 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                 for models in live_model_catalogs.values()
                 for model in models
             ]
-            await _interactive_model_picker(
+            picker_outcome = await _interactive_model_picker(
                 config,
                 loop,
                 prompt_input,
                 print,
                 discovered=cached_live_models,
             )
+            if picker_outcome == "input-closed":
+                print()
+                return 0
             continue
 
         # /model provider/model → switch to full string

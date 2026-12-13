@@ -1157,6 +1157,102 @@ async def test_settings_shows_runtime_terminal_and_safety_preferences(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("screen_reader", [False, True], ids=["redirected", "screen-reader"])
+async def test_model_number_choice_reads_real_empty_fallback_without_switching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    screen_reader: bool,
+) -> None:
+    from io import StringIO
+
+    from ash.cli import _interactive_model_picker
+    from ash.ui.prompt import PromptInput
+
+    class EmptyInput(StringIO):
+        def isatty(self) -> bool:
+            return screen_reader
+
+    config = _config(tmp_path, screen_reader_mode=screen_reader)
+    monkeypatch.setattr("ash.cli._model_catalog", lambda config, *_: [config.model])
+    prompt = PromptInput(input_stream=EmptyInput(), screen_reader_mode=screen_reader)
+    assert prompt.linear_mode is screen_reader
+    assert not prompt.supports_full_screen_ui
+
+    def switch_model(ignored):
+        pytest.fail("EOF must not call switch_model")
+
+    output: list[str] = []
+    result = await _interactive_model_picker(
+        config, SimpleNamespace(switch_model=switch_model), prompt, output.append,
+    )
+    assert result == "input-closed"
+    assert output == ["Available ollama models:\n  [1] test-model (current)"]
+    assert config.model == "ollama/test-model"
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.asyncio
+async def test_model_number_choice_switch_eof_is_not_closed_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ash.cli import _interactive_model_picker
+
+    config = _config(tmp_path)
+    monkeypatch.setattr("ash.cli._model_catalog", lambda config, *_: [config.model])
+
+    class EnterCurrent:
+        async def read(self, _prompt: str) -> str:
+            return "1"
+
+    def switch_model(ignored):
+        raise EOFError("synthetic route startup ended")
+
+    errors: list[str] = []
+
+    def write_output(message, *, file=None):
+        if file is not None:
+            errors.append(message)
+
+    result = await _interactive_model_picker(
+        config, SimpleNamespace(switch_model=switch_model), EnterCurrent(), write_output,
+    )
+    assert result is None
+    assert len(errors) == 1 and "synthetic route startup ended" in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_repl_model_selection_eof_exits_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("ash.cli._model_catalog", lambda config, *_: [config.model])
+    assert await _run_repl(
+        tmp_path, monkeypatch, iter(("/model", EOFError())),
+        config_overrides={"screen_reader_mode": True},
+    ) == 0
+    result = capsys.readouterr()
+    assert result.err == ""
+    assert "Available ollama models:" in result.out
+    assert "Switched to" not in result.out
+
+
+@pytest.mark.asyncio
+async def test_repl_model_selection_cancel_keeps_current_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("ash.cli._model_catalog", lambda config, *_: [config.model])
+    assert await _run_repl(
+        tmp_path, monkeypatch, iter(("/model", "c", "/settings", "/exit")),
+        config_overrides={"screen_reader_mode": True},
+    ) == 0
+    result = capsys.readouterr()
+    assert result.err == ""
+    assert "Available ollama models:" in result.out
+    assert "Model: ollama/test-model" in result.out
+    assert "Switched to" not in result.out
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("choice_ui", [False, True], ids=["linear", "cursor"])
 async def test_effort_subprompt_eof_exits_cleanly_without_changing_effort(
     tmp_path: Path,
