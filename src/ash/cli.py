@@ -4765,8 +4765,50 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 _override_detail="command-line option",
                 **_config_overrides_from_args(args),
             )
+            action = args.sessions_action
+            if args.handoff is not None and action != "restart-context":
+                raise ValueError("--handoff requires sessions restart-context")
+            argument_error = None
+            if action == "activity":
+                if args.all_projects:
+                    argument_error = "session activity is scoped to the current project"
+                elif not 1 <= args.limit <= MAX_TIMELINE_EVENTS or args.after_sequence < 0:
+                    argument_error = (
+                        f"activity requires --limit 1..{MAX_TIMELINE_EVENTS} and "
+                        "--after-sequence >= 0"
+                    )
+            elif action == "search":
+                if args.all_projects:
+                    argument_error = "transcript search is scoped to the current project"
+                elif not args.query.strip():
+                    argument_error = "sessions search requires --query TEXT"
+            elif action == "list":
+                if args.session:
+                    argument_error = (
+                        "--session requires 'sessions tree' or 'sessions recovery' "
+                        "or 'sessions activity'"
+                    )
+                elif args.limit < 1:
+                    argument_error = "limit must be positive"
+            if argument_error is not None:
+                if not args.json:
+                    print(f"Error: {argument_error}", file=sys.stderr)
+                    return 2
+
+                from ash.exceptions import AshError, ErrorCategory
+
+                return _report_cli_error(
+                    AshError(
+                        argument_error,
+                        category=ErrorCategory.SESSION,
+                        remedy="Run `ash sessions --help` for supported options.",
+                        exit_code=2,
+                    ),
+                    json_output=True,
+                )
+
             store = SessionStore(sessions_config.db_directory / "sessions.db")
-            if args.sessions_action == "restart-context":
+            if action == "restart-context":
                 from ash.core.context_continuation import restart_context_with_handoff
                 from ash.safety.guard import SafetyGuard
 
@@ -4792,9 +4834,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                         f"Resume it with `ash --resume {child.session_id}`."
                     )
                 return 0
-            if args.handoff is not None:
-                raise ValueError("--handoff requires sessions restart-context")
-            if args.sessions_action == "tree":
+            if action == "tree":
                 try:
                     selected_summary = (
                         store.resolve_session(
@@ -4810,7 +4850,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     return _report_session_selection_error(exc, json_output=args.json)
                 print(render_session_tree(tree, json_output=args.json))
                 return 0
-            if args.sessions_action == "recovery":
+            if action == "recovery":
                 try:
                     selected_summary = (
                         store.resolve_session(
@@ -4828,20 +4868,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     return _report_session_selection_error(exc, json_output=args.json)
                 print(render_recovery_reports(reports, json_output=args.json))
                 return 0
-            if args.sessions_action == "activity":
-                if args.all_projects:
-                    print(
-                        "Error: session activity is scoped to the current project",
-                        file=sys.stderr,
-                    )
-                    return 2
-                if not 1 <= args.limit <= MAX_TIMELINE_EVENTS or args.after_sequence < 0:
-                    print(
-                        "Error: activity requires --limit 1..300 and "
-                        "--after-sequence >= 0",
-                        file=sys.stderr,
-                    )
-                    return 2
+            if action == "activity":
                 try:
                     selected_summary = (
                         store.resolve_session(
@@ -4872,19 +4899,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     )
                 )
                 return 0
-            if args.sessions_action == "search":
-                if args.all_projects:
-                    print(
-                        "Error: transcript search is scoped to the current project",
-                        file=sys.stderr,
-                    )
-                    return 2
-                if not args.query.strip():
-                    print(
-                        "Error: sessions search requires --query TEXT",
-                        file=sys.stderr,
-                    )
-                    return 2
+            if action == "search":
                 hits = store.search_session_messages(
                     project_path=sessions_config.workspace_root,
                     query=args.query,
@@ -4892,16 +4907,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 )
                 print(render_session_search_hits(hits, json_output=args.json))
                 return 0
-            if args.session:
-                print(
-                    "Error: --session requires 'sessions tree' or 'sessions recovery' "
-                    "or 'sessions activity'",
-                    file=sys.stderr,
-                )
-                return 2
-            if args.limit < 1:
-                print("Error: limit must be positive", file=sys.stderr)
-                return 2
             sessions = list_session_summaries(
                 store,
                 project_path=str(sessions_config.workspace_root),

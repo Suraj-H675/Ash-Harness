@@ -631,6 +631,75 @@ def test_sessions_cli_renders_persisted_recovery_report(
     ]
 
 
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["activity", "--limit", "0"], "activity requires --limit"),
+        (["activity", "--limit", "301"], "activity requires --limit"),
+        (["activity", "--after-sequence", "-1"], "activity requires --limit"),
+        (["activity", "--all-projects"], "session activity is scoped to the current project"),
+        (["search", "--query", " "], "sessions search requires --query TEXT"),
+        (
+            ["search", "--query", "needle", "--all-projects"],
+            "transcript search is scoped to the current project",
+        ),
+        (["list", "--limit", "0"], "limit must be positive"),
+        (["list", "--session", "unused"], "--session requires 'sessions tree'"),
+    ],
+)
+@pytest.mark.parametrize("machine", [False, True])
+def test_invalid_session_query_options_do_not_open_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    message: str,
+    machine: bool,
+) -> None:
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    db = tmp_path / "absent"
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
+    command = ["--db-directory", str(db), "sessions", *flags]
+    if machine:
+        command.append("--json")
+
+    assert main(command) == 2
+    assert not db.exists()
+    output = capsys.readouterr()
+    if machine:
+        assert output.err == ""
+        payload = json.loads(output.out)
+        assert set(payload) == {"error"}
+        error = payload["error"]
+        assert error["category"] == "session"
+        assert error["exit_code"] == 2
+        assert error["retriable"] is False
+        assert message in error["message"]
+        assert "ash sessions --help" in error["remedy"]
+    else:
+        assert output.out == ""
+        assert output.err.startswith(f"Error: {message}")
+
+def test_misplaced_session_handoff_keeps_existing_error_without_opening_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    db = tmp_path / "absent"
+    assert main([
+        "--db-directory", str(db), "sessions", "list", "--handoff", "fixture", "--json",
+    ]) == 1
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out)["error"]["message"] == (
+        "--handoff requires sessions restart-context"
+    )
+    assert not db.exists()
+
 def test_sessions_cli_rejects_invalid_limit(tmp_path: Path, capsys) -> None:
     db_dir = tmp_path / "db"
     SessionStore(db_dir / "sessions.db")
