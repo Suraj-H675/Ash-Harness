@@ -1865,6 +1865,63 @@ def test_fresh_setup_status_does_not_present_default_model_as_user_choice(
     assert "Web search" not in output
 
 
+@pytest.mark.parametrize("machine", [False, True])
+@pytest.mark.parametrize("with_legacy", [False, True])
+@pytest.mark.parametrize("tty", [False, True])
+def test_setup_status_reports_without_entering_wizard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    machine: bool,
+    with_legacy: bool,
+    tty: bool,
+) -> None:
+    from ash.cli import main
+
+    project = tmp_path / "project"
+    project.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    legacy = project / "ash.toml"
+    legacy_bytes = b'provider = "ollama"\nmodel_name = "old-fixture-model"\n'
+    if with_legacy:
+        legacy.write_bytes(legacy_bytes)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(project))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/status-fixture")
+    monkeypatch.setattr("ash.commands.setup.is_interactive_stdin", lambda: tty)
+    monkeypatch.setattr("ash.commands.setup.is_workspace_trusted", lambda root: root == project)
+    prompts: list[str] = []
+
+    def unexpected_prompt(prompt: str = "") -> str:
+        prompts.append(prompt)
+        raise AssertionError("status cannot prompt to migrate")
+
+    monkeypatch.setattr("builtins.input", unexpected_prompt)
+    args = ["setup", "status"]
+    if machine:
+        args.append("--json")
+    status = main(args)
+    output = capsys.readouterr()
+    assert {
+        "status": status,
+        "prompts": prompts,
+        "banner_or_saved": "Before you begin" in output.out or "Setup saved." in output.out,
+        "stderr_empty": not output.err,
+    } == {"status": 0, "prompts": [], "banner_or_saved": False, "stderr_empty": True}
+    if machine:
+        payload = json.loads(output.out)
+        assert payload["model"] == "lmstudio/status-fixture"
+        assert payload["provider"]["id"] == "lmstudio"
+    else:
+        assert "Current setup" in output.out
+        assert "status-fixture" in output.out
+    if with_legacy:
+        assert legacy.read_bytes() == legacy_bytes
+    assert not (home / ".ash" / ".env").exists()
+    assert not (home / ".ash" / "ash.toml").exists()
+
 def test_fresh_setup_status_payload_hides_unconfigured_builtin_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

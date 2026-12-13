@@ -489,10 +489,12 @@ def run_setup_wizard(args) -> SetupOutcome:
 
     config = AshConfig.load()
 
+    # Status is informational, including when run from an interactive terminal.
+    if section == "status":
+        _render_setup_status(config, json_output=getattr(args, "json", False) is True)
+        return SetupOutcome.SUCCESS
+
     if non_interactive or not is_interactive_stdin():
-        if section == "status":
-            _render_setup_status(config, json_output=getattr(args, "json", False) is True)
-            return SetupOutcome.SUCCESS
         if section == "browser":
             if _browser_is_installed():
                 print("Playwright Chromium is installed.")
