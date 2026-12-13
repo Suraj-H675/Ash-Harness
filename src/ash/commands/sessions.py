@@ -135,10 +135,11 @@ async def select_startup_session(
     screen_reader_mode: bool = False,
     limited_terminal_mode: bool = False,
     picker: Callable[[], Awaitable[str | None]] | None = None,
+    on_picker_selection: Callable[[str], None] | None = None,
     theme: str = "dark",
     no_color: bool = False,
 ) -> StartupSessionSelection:
-    """Resolve startup continuation flags before provider initialization."""
+    """Resolve startup continuation flags, notifying a picker choice before any fork."""
 
     session_id = legacy_session_id
     if continue_session:
@@ -179,6 +180,8 @@ async def select_startup_session(
             if selected is None:
                 return StartupSessionSelection(None, cancelled=True)
             session_id = selected
+            if on_picker_selection is not None:
+                on_picker_selection(session_id)
 
     if fork_session:
         if session_id is None:

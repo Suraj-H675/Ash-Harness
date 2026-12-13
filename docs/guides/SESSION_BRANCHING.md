@@ -30,6 +30,9 @@ failure rolls back the entire child.
 
 Retention is tree-aware. Ash deletes a tree only when every node is older than
 the retention cutoff, preventing active descendants from becoming orphaned.
+In the interactive `ash --resume` picker, Ash waits for a selection before
+running automatic retention and protects the chosen tree, just like an
+explicit `ash --resume SESSION`. Cancelling the picker skips that cleanup.
 Exported JSONL session headers include lineage metadata for auditability;
 imports intentionally create detached roots rather than references to sessions
 that may not exist in the destination database.

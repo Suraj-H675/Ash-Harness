@@ -889,6 +889,90 @@ def test_startup_retention_preserves_explicit_target_tree_only(
     assert store.load_session(foreign.session_id).session_id == foreign.session_id
 
 
+@pytest.mark.parametrize("choice", ["cancel", "accept", "fork", "stale", "busy"])
+def test_bare_resume_protects_picker_choice_before_retention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    choice: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db_dir = tmp_path / "db"
+    store = SessionStore(db_dir / "sessions.db")
+    target = store.create_session(str(workspace), model="lmstudio/status-fixture")
+    store.rename_session(target.session_id, "Expired synthetic target")
+    branch = store.fork_session(target.session_id, branch_name="Expired synthetic branch")
+    unrelated = store.create_session(str(workspace))
+    foreign = store.create_session(str(tmp_path / "foreign"))
+    with get_db_connection(store.db_path) as conn, conn:
+        conn.execute("UPDATE sessions SET updated_at = ?", ("2000-01-01T00:00:00+00:00",))
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/status-fixture")
+    monkeypatch.setenv("ASH_SESSION_RETENTION_DAYS", "1")
+    monkeypatch.setattr("ash.ui.prompt.terminal_supports_cursor_ui", lambda: True)
+    visible: set[str] = set()
+
+    async def pick(
+        picker_store: SessionStore, *, project_path: str, **_kwargs: object,
+    ) -> str | None:
+        visible.update(
+            item.session_id for item in picker_store.list_sessions(project_path=project_path)
+        )
+        if choice == "stale":
+            return "missing-fixture-session"
+        if choice in {"accept", "fork", "busy"} and target.session_id in visible:
+            return target.session_id
+        return None
+
+    monkeypatch.setattr("ash.commands.sessions.pick_session", pick)
+
+    class RuntimeReached(RuntimeError):
+        pass
+
+    def stop_before_runtime(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeReached
+
+    monkeypatch.setattr("ash.runtime.build_runtime", stop_before_runtime)
+    args = ["--db-directory", str(db_dir), "--resume"]
+    if choice == "fork":
+        args.append("--fork-session")
+    lease = (
+        store.acquire_session_runtime_lease(target.session_id) if choice == "busy" else None
+    )
+    result: int | str
+    try:
+        result = main(args)
+    except RuntimeReached:
+        result = "selected"
+    finally:
+        if lease is not None:
+            lease.close()
+
+    expected = {"cancel": 0, "accept": "selected", "fork": "selected", "stale": 1, "busy": 1}
+    expected_project = {target.session_id, branch.session_id, unrelated.session_id}
+    assert {
+        "result": result,
+        "picker_shows_project": visible == expected_project,
+        "target": store.session_exists(target.session_id),
+        "branch": store.session_exists(branch.session_id),
+        "unrelated": store.session_exists(unrelated.session_id),
+        "foreign": store.session_exists(foreign.session_id),
+    } == {
+        "result": expected[choice],
+        "picker_shows_project": True,
+        "target": True,
+        "branch": True,
+        "unrelated": choice in {"cancel", "stale", "busy"},
+        "foreign": True,
+    }
+    tree = store.session_tree(target.session_id)
+    assert len(tree) == (3 if choice == "fork" else 2)
+    if choice == "fork":
+        assert sum(node.parent_session_id == target.session_id for node in tree) == 2
+
 @pytest.mark.parametrize(
     "selection_args",
     [
