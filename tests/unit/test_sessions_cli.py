@@ -1055,6 +1055,60 @@ def test_startup_retention_preserves_explicit_target_tree_only(
     assert store.load_session(foreign.session_id).session_id == foreign.session_id
 
 
+@pytest.mark.parametrize("with_store", [False, True], ids=["absent", "expired-session"])
+@pytest.mark.parametrize("event_output", [False, True], ids=["human", "ci"])
+def test_startup_fork_requires_source_before_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    with_store: bool,
+    event_output: bool,
+) -> None:
+    from io import StringIO
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(project))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    monkeypatch.setenv("ASH_SESSION_RETENTION_DAYS", "1")
+    monkeypatch.setattr("sys.stdin", StringIO(""))
+    database = tmp_path / "state" / "sessions.db"
+    if with_store:
+        store = SessionStore(database)
+        expired = store.create_session(str(project))
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute(
+                "UPDATE sessions SET updated_at = ? WHERE session_id = ?",
+                ("2000-01-01T00:00:00+00:00", expired.session_id),
+            )
+
+    def unexpected_runtime(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("invalid fork started the runtime")
+
+    monkeypatch.setattr("ash.runtime.build_runtime", unexpected_runtime)
+    args = ["--db-directory", str(database.parent), "--fork-session"]
+    if event_output:
+        args.extend(["--ci", "--prompt", "fixture only"])
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    message = "--fork-session requires --continue, --resume, or --session"
+    if event_output:
+        assert captured.err == ""
+        event = json.loads(captured.out)
+        assert event["type"] == "error"
+        assert event["error"]["category"] == "session"
+        assert event["error"]["message"] == message
+        assert event["error"]["exit_code"] == 1
+    else:
+        assert captured.out == ""
+        assert f"Error [session]: {message}" in captured.err
+    if with_store:
+        assert store.session_exists(expired.session_id)
+    else:
+        assert not database.parent.exists()
+
+
 @pytest.mark.parametrize("selector", ["--resume", "--continue", "--session"])
 def test_context_continuations_rejects_saved_session_before_fork(
     tmp_path: Path,

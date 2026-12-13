@@ -23,6 +23,9 @@ from ash.core.session import (
 from ash.ui.safe_text import terminal_safe_text
 
 
+FORK_SESSION_SOURCE_REQUIRED = "--fork-session requires --continue, --resume, or --session"
+
+
 @dataclass(frozen=True)
 class StartupSessionSelection:
     session_id: str | None
@@ -185,9 +188,7 @@ async def select_startup_session(
 
     if fork_session:
         if session_id is None:
-            raise ValueError(
-                "--fork-session requires --continue, --resume, or --session"
-            )
+            raise ValueError(FORK_SESSION_SOURCE_REQUIRED)
         session_id = store.fork_session(
             session_id, expected_project_path=project_path
         ).session_id
