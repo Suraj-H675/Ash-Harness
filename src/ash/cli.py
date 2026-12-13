@@ -6121,7 +6121,7 @@ async def _with_sigterm_cleanup(
     except (NotImplementedError, RuntimeError):
         pass
     try:
-        return await operation()
+        result_code = await operation()
     except asyncio.CancelledError:
         # Settle worker cleanup while the event loop can still process its
         # callbacks, before asyncio.run() performs its final shutdown.
@@ -6129,6 +6129,10 @@ async def _with_sigterm_cleanup(
         if terminated:
             return 143
         raise
+    else:
+        # A prompt task may consume cancellation while shutting down. The
+        # signal still determines the process outcome even if cleanup returned.
+        return 143 if terminated else result_code
     finally:
         if installed:
             event_loop.remove_signal_handler(signal.SIGTERM)
@@ -6145,6 +6149,7 @@ async def _bootstrap_and_repl(
     from ash.logging import get_logger
 
     primary_error: BaseException | None = None
+    terminal_cancellation: asyncio.CancelledError | None = None
     result_code = 0
     try:
         await loop.start_session(session_id)
@@ -6169,7 +6174,9 @@ async def _bootstrap_and_repl(
                     cleanup_error,
                 )
             elif isinstance(cleanup_error, asyncio.CancelledError):
-                raise
+                # Runtime resources still need cleanup before cancellation
+                # can leave the interactive entry point.
+                primary_error = terminal_cancellation = cleanup_error
             else:
                 error = classify_exception(cleanup_error)
                 print(format_error(error), file=sys.stderr)
@@ -6188,6 +6195,8 @@ async def _bootstrap_and_repl(
                 error = classify_exception(cleanup_error)
                 print(format_error(error), file=sys.stderr)
                 result_code = error.exit_code
+        if terminal_cancellation is not None:
+            raise terminal_cancellation
     return result_code
 
 

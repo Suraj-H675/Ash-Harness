@@ -1,10 +1,16 @@
+import asyncio
 import io
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from ash.cli import _bootstrap_and_headless, _bootstrap_and_repl, validate_structured_output
+from ash.cli import (
+    _bootstrap_and_headless,
+    _bootstrap_and_repl,
+    _with_sigterm_cleanup,
+    validate_structured_output,
+)
 from ash.config import AshConfig
 from ash.context.history import ContextBudgetExceededError
 from ash.core.planner import PlannerError
@@ -454,6 +460,96 @@ async def test_repl_bootstrap_classifies_cleanup_failure_after_success(
     stderr = capsys.readouterr().err
     assert "Error [internal]: runtime close failure" in stderr
     assert "Run `ash doctor`" in stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_late_repl_cancellation_settles_runtime_before_propagating(
+    monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool,
+) -> None:
+    terminal_closing = asyncio.Event()
+    runtime_closed = []
+
+    async def close_terminal():
+        terminal_closing.set()
+        await asyncio.Event().wait()
+
+    class ClosingLoop:
+        ui = SimpleNamespace(aclose_prompt_surface=close_terminal)
+
+        async def start_session(self, session_id=None):
+            return None
+
+        async def aclose(self):
+            runtime_closed.append("closed")
+            if cleanup_fails:
+                raise RuntimeError("secondary runtime cleanup failure")
+
+    async def quit_repl(*_args):
+        return 0
+
+    monkeypatch.setattr("ash.cli._repl", quit_repl)
+    task = asyncio.create_task(_bootstrap_and_repl(
+        ClosingLoop(), SimpleNamespace(), SimpleNamespace(), session_id=None,
+    ))
+    await asyncio.wait_for(terminal_closing.wait(), timeout=2)
+    task.cancel("interrupted while restoring terminal")
+    with pytest.raises(asyncio.CancelledError, match="interrupted while restoring terminal"):
+        await task
+    assert runtime_closed == ["closed"]
+
+
+@pytest.mark.asyncio
+async def test_sigterm_remains_nonzero_if_prompt_shutdown_consumes_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+
+    events = []
+    terminal_closing = asyncio.Event()
+    signal_handlers = {}
+
+    def add_handler(sig, callback):
+        signal_handlers[sig] = callback
+
+    def remove_handler(sig):
+        del signal_handlers[sig]
+        return True
+
+    async def close_terminal():
+        terminal_closing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # The prompt surface tolerates cancellation of the task it stops.
+            events.append("terminal closed")
+
+    class ClosingLoop:
+        ui = SimpleNamespace(aclose_prompt_surface=close_terminal)
+
+        async def start_session(self, session_id=None):
+            return None
+
+        async def aclose(self):
+            events.append("runtime closed")
+
+    async def quit_repl(*_args):
+        return 0
+
+    event_loop = asyncio.get_running_loop()
+    monkeypatch.setattr(event_loop, "add_signal_handler", add_handler)
+    monkeypatch.setattr(event_loop, "remove_signal_handler", remove_handler)
+    monkeypatch.setattr("ash.cli._repl", quit_repl)
+    task = asyncio.create_task(_with_sigterm_cleanup(lambda: _bootstrap_and_repl(
+        ClosingLoop(), SimpleNamespace(), SimpleNamespace(), session_id=None,
+    )))
+    await asyncio.wait_for(terminal_closing.wait(), timeout=2)
+    signal_handlers[signal.SIGTERM]()
+    code = await task
+
+    assert events == ["terminal closed", "runtime closed"]
+    assert not signal_handlers
+    assert code == 143
 
 
 @pytest.mark.asyncio
