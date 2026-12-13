@@ -4787,7 +4787,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
 
     if args.command == "sessions":
         from ash.core.activity import MAX_TIMELINE_EVENTS
-        from ash.core.session import SessionResolutionError
+        from ash.core.session import (
+            SessionResolutionError,
+            prepare_session_message_search,
+            validate_session_list_limit,
+        )
         from ash.commands.sessions import (
             list_session_summaries,
             render_recovery_reports,
@@ -4851,6 +4855,12 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     ),
                     json_output=True,
                 )
+
+            # Validate query bounds before construction can create or upgrade storage.
+            if action == "list":
+                validate_session_list_limit(args.limit)
+            elif action == "search":
+                prepare_session_message_search(args.query, args.limit)
 
             store = SessionStore(sessions_config.db_directory / "sessions.db")
             if action == "restart-context":

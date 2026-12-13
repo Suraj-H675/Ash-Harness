@@ -1444,6 +1444,24 @@ def _session_search_match_query(normalized: str) -> str:
     return " AND ".join('"' + term.replace('"', '""') + '"' for term in terms)
 
 
+def prepare_session_message_search(query: str, limit: int) -> str:
+    """Validate literal transcript search arguments and produce a quoted FTS query."""
+
+    normalized = _normalize_session_search_query(query)
+    if not 1 <= limit <= MAX_SESSION_SEARCH_LIMIT:
+        raise ValueError(
+            f"session search limit must be between 1 and {MAX_SESSION_SEARCH_LIMIT}"
+        )
+    return _session_search_match_query(normalized)
+
+
+def validate_session_list_limit(limit: int) -> None:
+    """Validate the bounded session listing limit without opening storage."""
+
+    if not 1 <= limit <= MAX_SESSION_LIST_LIMIT:
+        raise ValueError(f"limit must be between 1 and {MAX_SESSION_LIST_LIMIT}")
+
+
 def _tool_result_message_exists(rows: list[sqlite3.Row], call_id: str) -> bool:
     for row in rows:
         try:
@@ -4449,10 +4467,7 @@ class SessionStore:
     ) -> list[SessionSummary]:
         """List recent sessions, optionally preferring retained work over idle opens."""
 
-        if not 1 <= limit <= MAX_SESSION_LIST_LIMIT:
-            raise ValueError(
-                f"limit must be between 1 and {MAX_SESSION_LIST_LIMIT}"
-            )
+        validate_session_list_limit(limit)
         clauses: list[str] = []
         params: list[Any] = []
         if project_path is not None:
@@ -4544,12 +4559,7 @@ class SessionStore:
     ) -> list[SessionSearchHit]:
         """Search user/assistant text in durable sessions for one project."""
 
-        normalized = _normalize_session_search_query(query)
-        if not 1 <= limit <= MAX_SESSION_SEARCH_LIMIT:
-            raise ValueError(
-                f"session search limit must be between 1 and {MAX_SESSION_SEARCH_LIMIT}"
-            )
-        match_query = _session_search_match_query(normalized)
+        match_query = prepare_session_message_search(query, limit)
         project_key = normalize_project_path(project_path)
         with closing(self._connect()) as conn:
             rows = conn.execute(

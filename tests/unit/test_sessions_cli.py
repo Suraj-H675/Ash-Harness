@@ -700,6 +700,81 @@ def test_misplaced_session_handoff_keeps_existing_error_without_opening_storage(
     )
     assert not db.exists()
 
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["list", "--limit", "1001"], "limit must be between 1 and 1000"),
+        (
+            ["search", "--query", "fixture", "--limit", "0"],
+            "session search limit must be between 1 and 100",
+        ),
+        (
+            ["search", "--query", "fixture", "--limit", "101"],
+            "session search limit must be between 1 and 100",
+        ),
+        (
+            ["search", "--query", "a" * 501, "--limit", "101"],
+            "session search query exceeds 500 characters",
+        ),
+        (
+            ["search", "--query", " ".join(["term"] * 21)],
+            "session search query exceeds 20 terms",
+        ),
+        (
+            ["search", "--query", " ".join(["term"] * 21), "--limit", "101"],
+            "session search limit must be between 1 and 100",
+        ),
+    ],
+    ids=[
+        "list-limit", "search-zero", "search-limit", "length-first", "terms",
+        "limit-before-terms",
+    ],
+)
+@pytest.mark.parametrize("store_exists", [False, True], ids=["absent-db", "v23-db"])
+@pytest.mark.parametrize("machine", [False, True], ids=["human", "json"])
+def test_invalid_session_query_bounds_leave_storage_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    message: str,
+    store_exists: bool,
+    machine: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    database = tmp_path / "state" / "sessions.db"
+    original = b""
+    if store_exists:
+        SessionStore(database).create_session(str(tmp_path))
+        # Match the supported v23 fixture used by the restart-context regression.
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("ALTER TABLE sessions DROP COLUMN exclude_discovered_skills")
+            conn.execute("DELETE FROM schema_migrations WHERE version = 24")
+            conn.execute("PRAGMA user_version = 23")
+        original = database.read_bytes()
+
+    args = ["--db-directory", str(database.parent), "sessions", *flags]
+    if machine:
+        args.append("--json")
+    assert main(args) == 1
+    output = capsys.readouterr()
+    if machine:
+        assert output.err == ""
+        error = json.loads(output.out)["error"]
+        assert error["message"] == message
+        assert error["exit_code"] == 1
+    else:
+        assert output.out == ""
+        assert message in output.err
+    if store_exists:
+        assert database.read_bytes() == original
+        assert not list(database.parent.glob("sessions.db.before-v*-migration.*.backup"))
+    else:
+        assert not database.parent.exists()
+
+
 @pytest.mark.parametrize(
     "flags",
     [
