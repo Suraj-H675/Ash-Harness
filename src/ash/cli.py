@@ -1795,25 +1795,28 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                             for level in support.supported
                         ),
                     )
-                    if prompt_input.supports_choice_ui:
-                        try:
+                    try:
+                        if prompt_input.supports_choice_ui:
                             selected = await prompt_input.choose(
                                 "Reasoning effort",
                                 options,
                                 default_value=loop.reasoning_effort or "default",
                             )
-                        except PromptInterrupted:
-                            selected = None
-                    else:
-                        print(
-                            "Reasoning effort choices: "
-                            + ", ".join(("default", *support.supported)),
-                            flush=True,
-                        )
-                        entered = (
-                            await prompt_input.read("Effort (blank or c to cancel)> ")
-                        ).strip().casefold()
-                        selected = entered if entered and entered != "c" else None
+                        else:
+                            print(
+                                "Reasoning effort choices: "
+                                + ", ".join(("default", *support.supported)),
+                                flush=True,
+                            )
+                            entered = (
+                                await prompt_input.read("Effort (blank or c to cancel)> ")
+                            ).strip().casefold()
+                            selected = entered if entered and entered != "c" else None
+                    except EOFError:
+                        print()
+                        return 0
+                    except PromptInterrupted:
+                        selected = None
 
                 if selected is not None:
                     try:

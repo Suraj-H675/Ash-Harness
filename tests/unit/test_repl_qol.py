@@ -29,6 +29,7 @@ def _install_frontend(
     turn_inputs: list[str] | None = None,
     turn_metadata: list[dict | None] | None = None,
     session_loads: list | None = None,
+    choice_ui: bool = True,
 ):
     class FakeTerminalUI:
         transcript = None
@@ -60,11 +61,20 @@ def _install_frontend(
 
         def __init__(self, *args, **kwargs) -> None:
             del args, kwargs
-            self.supports_choice_ui = True
+            self.supports_choice_ui = choice_ui
+
+        def _next_input(self) -> str:
+            answer = next(commands)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
 
         async def read(self, prompt: str) -> str:
             del prompt
-            return next(commands)
+            return self._next_input()
+
+        async def choose(self, _title, _options, **_kwargs) -> str:
+            return self._next_input()
 
         def set_extra_commands(self, commands) -> None:
             del commands
@@ -164,6 +174,8 @@ async def _run_repl(
     session_loads: list | None = None,
     session_starts: list[str | None] | None = None,
     recovery_on_resume: RecoverySummary | None = None,
+    choice_ui: bool = True,
+    effort_updates: list[str | None] | None = None,
 ) -> int:
     ui_type = _install_frontend(
         monkeypatch,
@@ -171,6 +183,7 @@ async def _run_repl(
         turn_inputs=turn_inputs,
         turn_metadata=turn_metadata,
         session_loads=session_loads,
+        choice_ui=choice_ui,
     )
     monkeypatch.setattr("ash.safety.trust.is_workspace_trusted", lambda root: False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -251,6 +264,19 @@ async def _run_repl(
         return resolved
 
     loop.set_permission_mode = set_permission_mode
+    if effort_updates is not None:
+        loop.reasoning_effort = "medium"
+        loop.reasoning_effort_label = "effort medium"
+        loop.provider.capabilities.reasoning_effort = SimpleNamespace(
+            default="medium", supported=("low", "medium", "high", "xhigh"),
+        )
+
+        def set_reasoning_effort(value: str | None) -> None:
+            effort_updates.append(value)
+            loop.reasoning_effort = value
+            loop.reasoning_effort_label = f"effort {value or 'medium'}"
+
+        loop.set_reasoning_effort = set_reasoning_effort
     return await _repl(loop, config, SimpleNamespace())
 
 
@@ -1050,6 +1076,60 @@ async def test_settings_shows_runtime_terminal_and_safety_preferences(
         "Run `ash config explain`",
     ):
         assert expected in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice_ui", [False, True], ids=["linear", "cursor"])
+async def test_effort_subprompt_eof_exits_cleanly_without_changing_effort(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    choice_ui: bool,
+) -> None:
+    changes: list[str | None] = []
+    turns: list[str] = []
+    assert await _run_repl(
+        tmp_path,
+        monkeypatch,
+        iter(("/effort", EOFError())),
+        choice_ui=choice_ui,
+        effort_updates=changes,
+        turn_inputs=turns,
+        config_overrides={"screen_reader_mode": not choice_ui},
+    ) == 0
+    assert changes == [] and turns == []
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "Reasoning effort set to" not in output.out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice_ui", [False, True], ids=["linear", "cursor"])
+async def test_effort_subprompt_interrupt_dismisses_only_the_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    choice_ui: bool,
+) -> None:
+    from ash.ui.input_signals import PromptInterrupted
+
+    changes: list[str | None] = []
+    turns: list[str] = []
+    assert await _run_repl(
+        tmp_path,
+        monkeypatch,
+        iter(("/effort", PromptInterrupted(), "/effort xhigh", "/exit")),
+        choice_ui=choice_ui,
+        effort_updates=changes,
+        turn_inputs=turns,
+        config_overrides={"screen_reader_mode": not choice_ui},
+    ) == 0
+    assert changes == ["xhigh"]
+    assert turns == []
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert output.out.count("Reasoning effort set to effort xhigh for this runtime.") == 1
+
 
 @pytest.mark.asyncio
 async def test_diff_is_local_read_only_and_reports_scope(
