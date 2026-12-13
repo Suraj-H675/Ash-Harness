@@ -1922,6 +1922,77 @@ def test_setup_status_reports_without_entering_wizard(
     assert not (home / ".ash" / ".env").exists()
     assert not (home / ".ash" / "ash.toml").exists()
 
+
+@pytest.mark.parametrize("output_mode", ["tty", "pipe", "json"])
+@pytest.mark.parametrize(
+    "preference",
+    ["default", "profile-no-color", "screen-reader", "ci", "no-color-environment"],
+)
+def test_setup_status_respects_plain_output_preferences(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preference: str,
+    output_mode: str,
+) -> None:
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    from ash.cli import main
+
+    class StatusOutput(StringIO):
+        def isatty(self) -> bool:
+            return output_mode != "pipe"
+
+    home = tmp_path / "home"
+    state = home / ".ash"
+    state.mkdir(parents=True, mode=0o700)
+    config_lines = ['model = "lmstudio/status-fixture"']
+    if preference == "profile-no-color":
+        config_lines.append("no_color = true")
+    elif preference == "screen-reader":
+        config_lines.append("screen_reader_mode = true")
+    (state / "ash.toml").write_text("\n".join(config_lines) + "\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLUMNS", "100")
+    for name in (
+        "FORCE_COLOR",
+        "NO_COLOR",
+        "ASH_NO_COLOR",
+        "ASH_SCREEN_READER_MODE",
+        "ASH_MODEL",
+        "TTY_COMPATIBLE",
+        "TTY_INTERACTIVE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if preference == "no-color-environment":
+        monkeypatch.setenv("NO_COLOR", "")
+    monkeypatch.setattr("ash.commands.setup._browser_is_installed", lambda: False)
+
+    args = ["--ci"] if preference == "ci" else []
+    args.extend(["setup", "status"])
+    if output_mode == "json":
+        args.append("--json")
+    stream = StatusOutput()
+    with redirect_stdout(stream):
+        assert main(args) == 0
+
+    rendered = stream.getvalue()
+    if output_mode == "json":
+        payload = json.loads(rendered)
+        assert payload["model"] == "lmstudio/status-fixture"
+        assert payload["provider"]["id"] == "lmstudio"
+    else:
+        assert "Current setup" in rendered
+        assert "status-fixture" in rendered
+    if output_mode == "tty" and preference == "default":
+        assert "\x1b[90m" in rendered
+    else:
+        assert "\x1b[" not in rendered
+
+
 def test_fresh_setup_status_payload_hides_unconfigured_builtin_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

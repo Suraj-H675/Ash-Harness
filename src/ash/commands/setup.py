@@ -364,6 +364,7 @@ def _render_setup_status(
     title: str = "Current setup",
     json_output: bool = False,
     show_capabilities: bool = True,
+    plain_terminal_output: bool = False,
 ) -> None:
     """Render a bounded, secret-free setup summary."""
 
@@ -372,7 +373,12 @@ def _render_setup_status(
         print(json.dumps(payload, indent=2, sort_keys=True))
         return
 
-    console = _setup_console()
+    # Rich's no_color alone can still emit style escapes (e.g. bold).
+    console = (
+        Console(color_system=None, soft_wrap=False)
+        if plain_terminal_output
+        else _setup_console()
+    )
     profile = str(payload["profile"])
     model = str(payload["model"] or "not selected")
     provider = payload["provider"]
@@ -491,7 +497,15 @@ def run_setup_wizard(args) -> SetupOutcome:
 
     # Status is informational, including when run from an interactive terminal.
     if section == "status":
-        _render_setup_status(config, json_output=getattr(args, "json", False) is True)
+        _render_setup_status(
+            config,
+            json_output=getattr(args, "json", False) is True,
+            plain_terminal_output=(
+                bool(getattr(config, "no_color", False))
+                or getattr(args, "ci", False) is True
+                or "NO_COLOR" in os.environ
+            ),
+        )
         return SetupOutcome.SUCCESS
 
     if non_interactive or not is_interactive_stdin():
