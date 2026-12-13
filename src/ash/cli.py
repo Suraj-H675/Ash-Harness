@@ -3854,6 +3854,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
             or len(args.require_check_command) > 4096
         ):
             parser.error("--require-check-command must be 1–4096 characters")
+    if args.command is None and args.context_continuations and (
+        args.session is not None or args.continue_session or args.resume is not None
+    ):
+        # Reject this before startup can open, prune or fork session storage.
+        parser.error("--context-continuations requires a new one-shot session")
 
     if args.command == "crew":
         from ash.commands.crew import run_crew_command
@@ -6085,8 +6090,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
         if startup_selection.cancelled:
             return 0
         startup_session_id = startup_selection.session_id
-    if args.context_continuations and startup_session_id is not None:
-        parser.error("--context-continuations requires a new one-shot session")
     if args.report_after_command is not None and startup_session_id is not None:
         parser.error("--report-after-command requires a fresh one-shot session")
     if args.require_check_command is not None and startup_session_id is not None:

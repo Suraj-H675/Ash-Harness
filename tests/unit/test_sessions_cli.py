@@ -1055,6 +1055,94 @@ def test_startup_retention_preserves_explicit_target_tree_only(
     assert store.load_session(foreign.session_id).session_id == foreign.session_id
 
 
+@pytest.mark.parametrize("selector", ["--resume", "--continue", "--session"])
+def test_context_continuations_rejects_saved_session_before_fork(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    selector: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    database = tmp_path / "sessions" / "sessions.db"
+    store = SessionStore(database)
+    source = store.create_session(str(tmp_path), model="lmstudio/local-fixture")
+    store.rename_session(source.session_id, "Fixture draft")
+
+    def unexpected_runtime(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("invalid option combination started a runtime")
+
+    monkeypatch.setattr("ash.runtime.build_runtime", unexpected_runtime)
+    selection = [selector]
+    if selector != "--continue":
+        selection.append(source.session_id)
+    with pytest.raises(SystemExit) as error:
+        main([
+            "--db-directory", str(database.parent), "--prompt", "fixture only",
+            "--context-continuations", "1", "--fork-session", *selection,
+        ])
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--context-continuations requires a new one-shot session" in captured.err
+    remaining = store.list_sessions(project_path=str(tmp_path))
+    assert [session.session_id for session in remaining] == [source.session_id]
+
+
+def test_conflicting_context_window_options_do_not_create_session_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    database_directory = tmp_path / "absent"
+
+    with pytest.raises(SystemExit) as error:
+        main([
+            "--db-directory", str(database_directory), "--prompt", "fixture only",
+            "--context-continuations", "1", "--resume", "missing-fixture-session",
+        ])
+    assert error.value.code == 2
+    assert "--context-continuations requires a new one-shot session" in capsys.readouterr().err
+    assert not database_directory.exists()
+
+
+@pytest.mark.parametrize("fork_enabled", [False, True], ids=["new-window", "fork"])
+def test_valid_context_window_options_reach_runtime_without_inference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fork_enabled: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    database = tmp_path / "sessions" / "sessions.db"
+    args = ["--db-directory", str(database.parent), "--prompt", "fixture only"]
+    if fork_enabled:
+        store = SessionStore(database)
+        source = store.create_session(str(tmp_path), model="lmstudio/local-fixture")
+        args.extend(["--context-continuations", "0", "--resume", source.session_id, "--fork-session"])
+    else:
+        args.extend(["--context-continuations", "1"])
+
+    class RuntimeReached(RuntimeError):
+        pass
+
+    def stop_before_runtime(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeReached
+
+    monkeypatch.setattr("ash.runtime.build_runtime", stop_before_runtime)
+    with pytest.raises(RuntimeReached):
+        main(args)
+    if fork_enabled:
+        rows = store.list_sessions(project_path=str(tmp_path))
+        assert len(rows) == 2
+        assert any(session.parent_session_id == source.session_id for session in rows)
+
+
 @pytest.mark.parametrize("choice", ["cancel", "accept", "fork", "stale", "busy"])
 def test_bare_resume_protects_picker_choice_before_retention(
     tmp_path: Path,
