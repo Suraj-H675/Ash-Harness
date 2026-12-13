@@ -231,7 +231,9 @@ async def _run_repl(
         },
     )
 
-    async def start_session(session_id: str | None = None):
+    async def start_session(
+        session_id: str | None = None, *, _report_closed_candidate_rejection: bool = False,
+    ):
         if session_starts is not None:
             session_starts.append(session_id)
         session = (
@@ -523,6 +525,178 @@ async def test_resume_accepts_multiword_session_title_without_quoting(
     output = capsys.readouterr()
     assert "Usage: /resume" not in output.err
     assert output.out.count("Resumed chat.") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX session model lease")
+@pytest.mark.parametrize(
+    "route_outcome",
+    [
+        "rejected-default",
+        "available-default",
+        "late-tool-error",
+        "active-route-error",
+        "aliased-active",
+        "close-error",
+        "unopted",
+    ],
+)
+async def test_new_chat_prepares_default_route_before_leaving_current_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    route_outcome: str,
+) -> None:
+    import asyncio
+
+    from ash.config import AshConfig
+    from ash.core.loop import AshLoop
+    from ash.providers.base import ProviderABC, ProviderCapabilityError
+
+    class Route(ProviderABC):
+        provider_family = "ollama"
+
+        def __init__(self, model: str, *, reject: bool = False, close_error: bool = False) -> None:
+            self._model_name = model
+            self.reject = reject
+            self.close_error = close_error
+            self.closed = asyncio.Event()
+
+        @property
+        def model_name(self) -> str:
+            return self._model_name
+
+        def count_tokens(self, text) -> int:
+            return len(text)
+
+        async def detect_capabilities(self, *, refresh=False):
+            if self.reject:
+                raise ProviderCapabilityError("fixture default route cannot negotiate")
+            return self.capabilities
+
+        async def stream_chat(self, *args, **kwargs):
+            pytest.fail("no model may receive a fixture request")
+            yield
+
+        async def aclose(self) -> None:
+            if self.close_error:
+                raise ProviderCapabilityError("fixture rejected candidate close failed")
+            self.closed.set()
+
+    loaded: list[tuple[str, list[str]]] = []
+    frontend = _install_frontend(
+        monkeypatch, iter(("/new", "/rename after new", "/exit")), session_loads=loaded,
+    )
+
+    class UI(frontend):
+        def emit_event(self, _event) -> None:
+            pass
+
+    monkeypatch.setattr("ash.safety.trust.is_workspace_trusted", lambda root: False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config = AshConfig(
+        model="ollama/default",
+        workspace_root=tmp_path,
+        db_directory=tmp_path / "db",
+        memory_backend="off",
+    )
+    store = SessionStore(config.db_directory / "sessions.db")
+    original = Route("default")
+    candidates: list[Route] = []
+
+    def factory(next_config):
+        model = next_config.model.partition("/")[2]
+        if model == "default" and route_outcome == "aliased-active":
+            candidates[-1].reject = True
+            return candidates[-1]
+        replacement = Route(
+            model,
+            reject=model == "default" and route_outcome in {"rejected-default", "close-error", "unopted"},
+            close_error=model == "default" and route_outcome == "close-error",
+        )
+        candidates.append(replacement)
+        return replacement
+
+    loop = AshLoop(
+        store, original, SafetyGuard(tmp_path), UI(), tmp_path,
+        provider_factory=factory, config=config,
+    )
+    try:
+        source = await loop.start_session()
+        if route_outcome == "active-route-error":
+            original.reject = True
+            with pytest.raises(ProviderCapabilityError, match="fixture default route cannot negotiate"):
+                await _repl(loop, config, SimpleNamespace())
+            assert not candidates
+            assert "Renamed session" not in capsys.readouterr().out
+            return
+
+        loop.switch_model("ollama/temporary")
+        await asyncio.wait_for(original.closed.wait(), timeout=2)
+        temporary = loop.provider
+        assert loop.active_model_id == "ollama/temporary"
+
+        if route_outcome == "aliased-active":
+            with pytest.raises(ProviderCapabilityError, match="fixture default route cannot negotiate"):
+                await _repl(loop, config, SimpleNamespace())
+            assert "Renamed session" not in capsys.readouterr().out
+            assert loop.current_session is source and loop.provider is temporary
+            assert not temporary.closed.is_set()
+            return
+
+        if route_outcome == "unopted":
+            with pytest.raises(ProviderCapabilityError, match="fixture default route cannot negotiate") as failure:
+                await loop.start_session()
+            assert type(failure.value) is ProviderCapabilityError
+            assert candidates[-1].closed.is_set()
+            return
+
+        if route_outcome == "close-error":
+            with pytest.raises(ProviderCapabilityError, match="fixture rejected candidate close failed"):
+                await _repl(loop, config, SimpleNamespace())
+            assert loop.current_session is source and loop.provider is temporary
+            assert "Renamed session" not in capsys.readouterr().out
+            return
+
+        if route_outcome == "late-tool-error":
+            async def fail_after_publication():
+                assert loop.current_session is not source
+                assert loop.active_model_id == "ollama/default"
+                raise ProviderCapabilityError("fixture tool startup after publishing")
+
+            monkeypatch.setattr(loop, "_start_runtime_tools", fail_after_publication)
+            with pytest.raises(ProviderCapabilityError, match="fixture tool startup after publishing"):
+                await _repl(loop, config, SimpleNamespace())
+            assert "Renamed session" not in capsys.readouterr().out
+            assert loaded == [(source.session_id, [])]
+            assert store.load_session(source.session_id).title == source.title
+            return
+
+        assert await _repl(loop, config, SimpleNamespace()) == 0
+        output = capsys.readouterr()
+        assert loop.current_session is not None
+        assert len(candidates) == 2 and candidates[-1].model_name == "default"
+        assert "Renamed session to after new" in output.out
+        if route_outcome == "available-default":
+            assert output.err == ""
+            assert loop.current_session is not source
+            assert loop.active_model_id == "ollama/default"
+            assert len(loaded) == 2
+            assert store.load_session(source.session_id).title == source.title
+        else:
+            assert "fixture default route cannot negotiate" in output.err
+            assert "New chat started." not in output.out
+            assert loop.current_session is source
+            assert loop.provider is temporary
+            assert not temporary.closed.is_set()
+            assert candidates[-1].closed.is_set()
+            assert loaded == [(source.session_id, [])]
+            assert store.load_session(source.session_id).title == "after new"
+            assert [
+                item.session_id for item in store.list_sessions(project_path=str(tmp_path))
+            ] == [source.session_id]
+    finally:
+        await loop.aclose()
 
 
 @pytest.mark.asyncio

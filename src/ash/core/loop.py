@@ -96,6 +96,7 @@ from ash.providers.base import (
     CompletionOutcome,
     CompletionStopCategory,
     ProviderABC,
+    ClosedProviderCandidateRejection,
     ProviderCapabilityError,
     ProviderCompletionError,
     ProviderIncompleteStreamError,
@@ -2759,7 +2760,12 @@ class AshLoop:
         self._additional_instructions = refreshed
         self._replace_base_system_prompt(self._compose_base_system_prompt())
 
-    async def start_session(self, session_id: str | None = None) -> Session:
+    async def start_session(
+        self,
+        session_id: str | None = None,
+        *,
+        _report_closed_candidate_rejection: bool = False,
+    ) -> Session:
         """Create or restore one session without overlapping session mutation."""
 
         if self._turn_running:
@@ -2767,9 +2773,17 @@ class AshLoop:
         if self._session_lifecycle_lock.locked():
             raise RuntimeError("session mutation is already in progress")
         async with self._session_lifecycle_lock:
-            return await self._start_session_impl(session_id)
+            return await self._start_session_impl(
+                session_id,
+                report_closed_candidate_rejection=_report_closed_candidate_rejection,
+            )
 
-    async def _start_session_impl(self, session_id: str | None = None) -> Session:
+    async def _start_session_impl(
+        self,
+        session_id: str | None = None,
+        *,
+        report_closed_candidate_rejection: bool = False,
+    ) -> Session:
         """Create a new session or restore one by id."""
 
         if self._closing or self._closed:
@@ -2823,7 +2837,10 @@ class AshLoop:
             )
         if self._mcp_configs and self._mcp_runtime is None:
             await self._start_mcp_runtime()
-        prepared_provider = await self._prepare_session_model(target_model)
+        prepared_provider = await self._prepare_session_model(
+            target_model,
+            report_closed_candidate_rejection=report_closed_candidate_rejection,
+        )
         if prepared_provider is None:
             await self._negotiate_provider_capabilities()
         from ash.core.checkpoints import RecoverySummary, recover_interrupted_turns
@@ -11577,7 +11594,7 @@ class AshLoop:
 
     async def _close_prepared_provider(
         self, provider: ProviderABC, primary_error: BaseException
-    ) -> None:
+    ) -> bool:
         close_task = asyncio.create_task(
             provider.aclose(), name="ash-session-provider-candidate-cleanup"
         )
@@ -11593,9 +11610,13 @@ class AshLoop:
                 "session provider preparation failed before cleanup was cancelled"
             )
             raise cancellation from primary_error
+        return cleanup_error is None and not cleanup_cancelled
 
     async def _prepare_session_model(
-        self, model: str
+        self,
+        model: str,
+        *,
+        report_closed_candidate_rejection: bool = False,
     ) -> tuple["AshConfig", ProviderABC] | None:
         """Build and capability-check a session route before activating it."""
 
@@ -11617,6 +11638,7 @@ class AshLoop:
                 "provider cleanup is still in progress; retry the switch after "
                 "the previous provider has closed"
             )
+        active_provider = self.provider
         replacement = self._provider_factory(new_config)
         try:
             detect = getattr(replacement, "detect_capabilities", None)
@@ -11633,7 +11655,16 @@ class AshLoop:
             # malformed provider adapter cannot fail after activation.
             _ = replacement.capabilities
         except BaseException as primary_error:
-            await self._close_prepared_provider(replacement, primary_error)
+            # A factory may supply the active adapter rather than an unused one.
+            if replacement is active_provider or replacement is self.provider:
+                raise
+            closed = await self._close_prepared_provider(replacement, primary_error)
+            if (
+                report_closed_candidate_rejection
+                and closed
+                and isinstance(primary_error, ProviderCapabilityError)
+            ):
+                raise ClosedProviderCandidateRejection(primary_error) from primary_error
             raise
         return new_config, replacement
 

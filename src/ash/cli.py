@@ -1207,6 +1207,7 @@ async def _handle_browser_command(
 
 async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
     from ash.core.session import SessionStorageError
+    from ash.providers.base import ClosedProviderCandidateRejection
     from ash.ui.terminal import TerminalUI
     from ash.commands.custom_commands import CommandSource, CustomCommandCatalog
     from ash.commands.slash import COMMANDS, SlashCommand, parse_slash_command, render_help
@@ -1990,7 +1991,19 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     continue
                 continue
             if command.name == "new":
-                session = await loop.start_session()
+                prior_session = loop.current_session
+                prior_provider = loop.provider
+                try:
+                    session = await loop.start_session(_report_closed_candidate_rejection=True)
+                except ClosedProviderCandidateRejection as exc:
+                    # Only the unchanged session can keep its transcript.
+                    if (
+                        loop.current_session is not prior_session
+                        or loop.provider is not prior_provider
+                    ):
+                        raise
+                    _print_classified_error(exc.failure)
+                    continue
                 _sync_repl_model_config(config, loop)
                 loop.ui.load_session_transcript(session)
                 if not has_live_surface:

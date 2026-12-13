@@ -374,6 +374,14 @@ class ProviderCapabilityError(RuntimeError):
     """Raised when runtime capability negotiation cannot preserve protocol safety."""
 
 
+class ClosedProviderCandidateRejection(ProviderCapabilityError):
+    """An unpublished replacement rejected negotiation and closed successfully."""
+
+    def __init__(self, failure: ProviderCapabilityError) -> None:
+        self.failure = failure
+        super().__init__(str(failure))
+
+
 class ProviderABC(ABC):
     """Common contract every LLM provider adapter must implement.
 
