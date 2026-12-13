@@ -884,7 +884,10 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
     )
     sessions_parser.add_argument(
         "--session",
-        help="Session ID or exact title",
+        help=(
+            "Select a session by ID or exact title for tree, recovery, activity, "
+            "or restart-context. Use --query to filter list results."
+        ),
     )
     sessions_parser.add_argument(
         "--handoff", help="User-authored handoff text for sessions restart-context",
