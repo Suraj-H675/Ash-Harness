@@ -251,6 +251,133 @@ async def test_one_shot_stream_json_has_one_authoritative_completion(tmp_path) -
     assert events[-1]["model_id"] == "openai/plain-test"
 
 
+@pytest.mark.parametrize("bad_schema", ["{", "[]", '{"type": 7}', '{"$schema": false}'])
+def test_invalid_json_schema_does_not_start_one_shot_runtime(
+    tmp_path, monkeypatch, capsys, bad_schema,
+) -> None:
+    from ash.cli import main
+
+    project = tmp_path / "project"
+    project.mkdir()
+    db = tmp_path / "db"
+    schema = project / "fixture.schema.json"
+    schema.write_text(bad_schema, encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(project))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/schema-fixture")
+    runtime_calls = []
+
+    def refuse_runtime(*_args, **_kwargs):
+        runtime_calls.append("build")
+        raise OSError("fixture prevented any real runtime")
+
+    monkeypatch.setattr("ash.runtime.build_runtime", refuse_runtime)
+    result = main([
+        "--ci", "--db-directory", str(db), "-p", "synthetic",
+        "--output-format", "stream-json", "--json-schema", str(schema),
+    ])
+    output = capsys.readouterr()
+    events = [json.loads(line) for line in output.out.splitlines()]
+    assert result == 1
+    assert {
+        "db_created": db.exists(),
+        "runtime_calls": runtime_calls,
+        "events": [event["type"] for event in events],
+        "error_category": events[0]["error"]["category"],
+        "schema_error": "JSON Schema" in events[0]["error"]["message"],
+        "stderr": output.err,
+    } == {
+        "db_created": False,
+        "runtime_calls": [],
+        "events": ["error"],
+        "error_category": "output",
+        "schema_error": True,
+        "stderr": "",
+    }
+
+
+@pytest.mark.parametrize("failure", [RecursionError, ImportError, DeprecationWarning])
+def test_json_schema_preflight_keeps_stable_error_boundary(
+    tmp_path, monkeypatch, capsys, failure,
+) -> None:
+    from ash.cli import main
+
+    db = tmp_path / "db"
+
+    def fail_schema(_path):
+        raise failure("synthetic schema loader failure")
+
+    def refuse_runtime(*_args, **_kwargs):
+        pytest.fail("schema preflight failure must not reach runtime setup")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ash.cli._load_json_schema", fail_schema)
+    monkeypatch.setattr("ash.runtime.build_runtime", refuse_runtime)
+    assert main([
+        "--ci", "--db-directory", str(db), "-p", "synthetic",
+        "--output-format", "stream-json", "--json-schema", "fixture.schema.json",
+    ]) == 1
+    output = capsys.readouterr()
+    assert output.err == "" and not db.exists()
+    event = json.loads(output.out)
+    assert event["type"] == "error"
+    assert event["error"]["message"] == "synthetic schema loader failure"
+
+
+def test_valid_json_schema_snapshot_survives_later_file_changes(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    from ash.cli import main
+
+    project = tmp_path / "project"
+    project.mkdir()
+    schema_file = project / "fixture.schema.json"
+    schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }
+    schema_file.write_text(json.dumps(schema), encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(project))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/schema-fixture")
+    prompts = []
+
+    async def start(_session_id):
+        return SimpleNamespace(session_id="fixture")
+
+    async def turn(prompt):
+        prompts.append(prompt)
+        return '{"ok": true}'
+
+    async def close():
+        return None
+
+    def build_runtime(*_args, **_kwargs):
+        # Admission has already read the schema; neither prompting nor result
+        # validation may observe a subsequent change to the operator's file.
+        schema_file.write_text('{"type": "string"}', encoding="utf-8")
+        loop = SimpleNamespace(
+            start_session=start, run_turn=turn, aclose=close, active_model_id="fixture",
+            recovered_turns=0,
+            _last_context_tokens=0, last_turn_usage={}, _last_turn_stop_reason="completed",
+        )
+        return SimpleNamespace(loop=loop, sandbox_manager=None)
+
+    monkeypatch.setattr("ash.runtime.build_runtime", build_runtime)
+    assert main([
+        "--ci", "--db-directory", str(tmp_path / "db"), "-p", "synthetic",
+        "--output-format", "stream-json", "--json-schema", str(schema_file),
+    ]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert len(prompts) == 1
+    assert json.loads(prompts[0].split("matching this schema:\n", 1)[1]) == schema
+    events = [json.loads(line) for line in output.out.splitlines()]
+    assert [event["type"] for event in events] == ["turn.completed"]
+    assert events[0]["structured_output"] == {"ok": True}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("response", "expected_code", "terminal_type"),
@@ -259,7 +386,7 @@ async def test_one_shot_stream_json_has_one_authoritative_completion(tmp_path) -
 async def test_stream_json_schema_has_one_validated_terminal_event(
     tmp_path, response, expected_code, terminal_type
 ) -> None:
-    from ash.cli import _bootstrap_and_headless
+    from ash.cli import _bootstrap_and_headless, _load_json_schema
     from ash.config import AshConfig
     from ash.core.loop import AshLoop
     from ash.core.session import SessionStore
@@ -302,7 +429,7 @@ async def test_stream_json_schema_has_one_validated_terminal_event(
         prompt="structured",
         session_id=None,
         ui=ui,
-        json_schema_path=schema_path,
+        schema=_load_json_schema(schema_path),
     )
 
     assert code == expected_code

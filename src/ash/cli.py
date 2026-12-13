@@ -5766,6 +5766,23 @@ def _main_impl(argv: list[str] | None = None) -> int:
         args.prompt is not None
         and args.output_format in {"json", "stream-json"}
     )
+    structured_schema: dict[str, Any] | None = None
+    if args.json_schema is not None:
+        try:
+            structured_schema = _load_json_schema(args.json_schema)
+        except ValueError as exc:
+            from ash.exceptions import AshError, ErrorCategory
+
+            return _report_cli_error(
+                AshError(
+                    str(exc),
+                    category=ErrorCategory.OUTPUT,
+                    remedy="Supply a valid JSON Schema document with --json-schema.",
+                ),
+                event_output=runtime_event_output,
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve the CLI error boundary
+            return _report_cli_error(exc, event_output=runtime_event_output)
     loaded_config, config_exit_code = _load_config_or_report(
         event_output=runtime_event_output,
         **runtime_overrides,
@@ -6068,7 +6085,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     prompt=args.prompt,
                     session_id=startup_session_id,
                     ui=ui,
-                    json_schema_path=args.json_schema,
+                    schema=structured_schema,
                     reasoning_effort=args.reasoning_effort,
                     context_continuations=args.context_continuations,
                     turn_time_budget=args.turn_time_budget,
@@ -6102,7 +6119,7 @@ async def _headless_with_sigterm_cleanup(
     prompt: str,
     session_id: str | None,
     ui: Any,
-    json_schema_path: Path | None = None,
+    schema: dict[str, Any] | None = None,
     reasoning_effort: str | None = None,
     context_continuations: int = 0,
     turn_time_budget: int | None = None,
@@ -6116,7 +6133,7 @@ async def _headless_with_sigterm_cleanup(
             prompt=prompt,
             session_id=session_id,
             ui=ui,
-            json_schema_path=json_schema_path,
+            schema=schema,
             reasoning_effort=reasoning_effort,
             context_continuations=context_continuations,
             turn_time_budget=turn_time_budget,
@@ -6234,7 +6251,7 @@ async def _bootstrap_and_headless(
     prompt: str,
     session_id: str | None,
     ui: Any,
-    json_schema_path: Path | None = None,
+    schema: dict[str, Any] | None = None,
     reasoning_effort: str | None = None,
     context_continuations: int = 0,
     turn_time_budget: int | None = None,
@@ -6316,9 +6333,7 @@ async def _bootstrap_and_headless(
             else PreparedAttachments(prompt)
         )
         prompt = prepared.prompt
-        schema = None
-        if json_schema_path is not None:
-            schema = _load_json_schema(json_schema_path)
+        if schema is not None:
             defer_completion = getattr(ui, "set_defer_runtime_completion", None)
             if callable(defer_completion):
                 defer_completion(True)
@@ -6349,7 +6364,7 @@ async def _bootstrap_and_headless(
             async with budget_scope:
                 if context_continuations:
                     if (
-                        json_schema_path is not None
+                        schema is not None
                         or user_metadata is not None
                         or prompt != original_user_prompt
                     ):
@@ -6522,6 +6537,15 @@ def _load_json_schema(path: Path) -> dict[str, Any]:
         raise ValueError(f"Invalid JSON Schema file: {exc}") from exc
     if not isinstance(schema, dict):
         raise ValueError("JSON Schema root must be an object")
+    if "$schema" in schema and not isinstance(schema["$schema"], str):
+        raise ValueError("Invalid JSON Schema: $schema must be a string")
+
+    import jsonschema  # type: ignore[import-untyped]
+
+    try:
+        jsonschema.validators.validator_for(schema).check_schema(schema)
+    except jsonschema.SchemaError as exc:
+        raise ValueError("JSON Schema does not conform to its draft") from exc
     return schema
 
 
