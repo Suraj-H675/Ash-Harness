@@ -1993,6 +1993,92 @@ def test_setup_status_respects_plain_output_preferences(
         assert "\x1b[" not in rendered
 
 
+@pytest.mark.parametrize(
+    "failure", ["toml", "invalid-value", "missing-profile", "renderer"],
+)
+@pytest.mark.parametrize("machine", [False, True], ids=["human", "json"])
+def test_setup_status_failure_keeps_requested_output_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    machine: bool,
+) -> None:
+    from ash.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("ASH_PROFILE", raising=False)
+    monkeypatch.delenv("ASH_THEME", raising=False)
+    state = tmp_path / ".ash"
+    state.mkdir(mode=0o700)
+    config_path = state / "ash.toml"
+    marker = "private-fixture-input"
+    args: list[str] = []
+    config_text = 'model = "lmstudio/status-fixture"\n'
+    if failure == "toml":
+        config_text = 'no_color = [\n'
+    elif failure == "invalid-value":
+        config_text = f'theme = "{marker}"\n'
+    elif failure == "missing-profile":
+        args.extend(["--profile", marker])
+    else:
+        monkeypatch.setattr(
+            "ash.commands.setup._setup_status_payload",
+            MagicMock(side_effect=RuntimeError(marker)),
+        )
+    config_path.write_text(config_text, encoding="utf-8")
+    args.extend(["setup", "status"])
+    if machine:
+        args.append("--json")
+
+    assert main(args) == 2
+    captured = capsys.readouterr()
+    if machine:
+        assert captured.err == ""
+        assert marker not in captured.out
+        assert str(tmp_path) not in captured.out
+        payload = json.loads(captured.out)
+        category = "internal" if failure == "renderer" else "config"
+        assert payload == {
+            "error": {
+                "category": category,
+                "message": (
+                    "Could not render setup status." if failure == "renderer"
+                    else "Could not load the selected Ash configuration."
+                ),
+                "remedy": "Rerun the same command without --json for more detail.",
+                "exit_code": 2,
+                "retriable": False,
+            },
+        }
+    else:
+        assert captured.out == ""
+        assert captured.err.startswith("Setup failed: ")
+    assert config_path.read_text(encoding="utf-8") == config_text
+
+
+@pytest.mark.parametrize("exception", [EOFError, KeyboardInterrupt])
+def test_setup_status_does_not_turn_cancellation_into_json_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exception: type[BaseException],
+) -> None:
+    from ash.cli import main
+    from ash.config import AshConfig
+
+    def cancel_load(_cls):
+        raise exception
+
+    monkeypatch.setattr(AshConfig, "load", classmethod(cancel_load))
+
+    assert main(["setup", "status", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == "Setup cancelled."
+
+
 def test_fresh_setup_status_payload_hides_unconfigured_builtin_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

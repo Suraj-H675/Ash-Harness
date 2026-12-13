@@ -473,6 +473,31 @@ def _render_setup_status(
 # ---------------------------------------------------------------------------
 
 
+def _setup_status_json_requested(args) -> bool:
+    return (
+        getattr(args, "section", None) == "status"
+        and getattr(args, "json", False) is True
+    )
+
+
+def _report_setup_status_json_failure(*, config_load_failed: bool) -> SetupOutcome:
+    from ash.exceptions import ErrorCategory, ErrorInfo
+
+    # The machine-readable status must not include raw config or exception details.
+    error = ErrorInfo(
+        category=ErrorCategory.CONFIG if config_load_failed else ErrorCategory.INTERNAL,
+        message=(
+            "Could not load the selected Ash configuration."
+            if config_load_failed
+            else "Could not render setup status."
+        ),
+        remedy="Rerun the same command without --json for more detail.",
+        exit_code=int(SetupOutcome.ERROR),
+    )
+    print(json.dumps({"error": error.to_dict()}, sort_keys=True))
+    return SetupOutcome.ERROR
+
+
 def cmd_setup(args) -> int:
     """Entry point for the ``ash setup`` command. Returns exit code."""
     try:
@@ -481,6 +506,8 @@ def cmd_setup(args) -> int:
         print("\nSetup cancelled.", file=sys.stderr)
         return int(SetupOutcome.CANCELLED)
     except Exception as exc:  # noqa: BLE001 - CLI boundary returns a stable status
+        if _setup_status_json_requested(args):
+            return int(_report_setup_status_json_failure(config_load_failed=False))
         print(f"Setup failed: {exc}", file=sys.stderr)
         return int(SetupOutcome.ERROR)
 
@@ -493,13 +520,21 @@ def run_setup_wizard(args) -> SetupOutcome:
 
     from ash.config import AshConfig
 
-    config = AshConfig.load()
+    status_json = _setup_status_json_requested(args)
+    try:
+        config = AshConfig.load()
+    except (EOFError, SetupCancelled):
+        raise
+    except Exception:  # noqa: BLE001 - preserve the status JSON failure contract
+        if not status_json:
+            raise
+        return _report_setup_status_json_failure(config_load_failed=True)
 
     # Status is informational, including when run from an interactive terminal.
     if section == "status":
         _render_setup_status(
             config,
-            json_output=getattr(args, "json", False) is True,
+            json_output=status_json,
             plain_terminal_output=(
                 bool(getattr(config, "no_color", False))
                 or getattr(args, "ci", False) is True
