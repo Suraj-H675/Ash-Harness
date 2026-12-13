@@ -700,6 +700,97 @@ def test_misplaced_session_handoff_keeps_existing_error_without_opening_storage(
     )
     assert not db.exists()
 
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--handoff", "synthetic handoff"],
+        ["--session", "fixture-source"],
+        ["--all-projects", "--session", "fixture-source", "--handoff", "synthetic handoff"],
+    ],
+)
+@pytest.mark.parametrize("machine", [False, True])
+def test_invalid_restart_context_arguments_do_not_create_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    machine: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    database_directory = tmp_path / "not-created"
+    command = ["--db-directory", str(database_directory), "sessions", "restart-context", *flags]
+    if machine:
+        command.append("--json")
+
+    assert main(command) == 1
+    output = capsys.readouterr()
+    message = (
+        "sessions restart-context requires --session ID and "
+        "--handoff TEXT in the source workspace"
+    )
+    if machine:
+        assert output.err == ""
+        assert json.loads(output.out)["error"]["message"] == message
+    else:
+        assert output.out == ""
+        assert message in output.err
+    assert not database_directory.exists()
+
+
+def test_invalid_restart_context_leaves_older_storage_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    database = tmp_path / "state" / "sessions.db"
+    store = SessionStore(database)
+    source = store.create_session(str(tmp_path))
+    # Use the same synthetic v23 shape as the storage migration regression.
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("ALTER TABLE sessions DROP COLUMN exclude_discovered_skills")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 24")
+        conn.execute("PRAGMA user_version = 23")
+    original = database.read_bytes()
+
+    assert main([
+        "--db-directory", str(database.parent), "sessions", "restart-context",
+        "--session", source.session_id, "--json",
+    ]) == 1
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "requires --session ID and --handoff TEXT" in json.loads(output.out)["error"]["message"]
+    with closing(sqlite3.connect(database)) as conn:
+        version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+    backups = list(database.parent.glob("sessions.db.before-v*-migration.*.backup"))
+    assert (version, database.read_bytes() == original, len(backups)) == (23, True, 0)
+
+
+def test_valid_restart_context_creates_child_with_explicit_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    pytest.importorskip("fcntl")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    database = tmp_path / "state" / "sessions.db"
+    store = SessionStore(database)
+    source = store.create_session(str(tmp_path))
+    handoff = "Inspect this synthetic workspace."
+
+    assert main([
+        "--db-directory", str(database.parent), "sessions", "restart-context",
+        "--session", source.session_id, "--handoff", handoff, "--json",
+    ]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    payload = json.loads(output.out)
+    assert payload["parent_session_id"] == source.session_id
+    child = store.load_session(payload["session_id"])
+    assert child.parent_session_id == source.session_id
+    assert len(child.messages) == 1 and child.messages[0].content.endswith(handoff)
+    assert store.load_session(source.session_id).messages == []
+
+
 def test_sessions_cli_rejects_invalid_limit(tmp_path: Path, capsys) -> None:
     db_dir = tmp_path / "db"
     SessionStore(db_dir / "sessions.db")

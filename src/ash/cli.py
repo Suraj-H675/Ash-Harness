@@ -4785,6 +4785,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
             action = args.sessions_action
             if args.handoff is not None and action != "restart-context":
                 raise ValueError("--handoff requires sessions restart-context")
+            if action == "restart-context" and (
+                not args.session or args.handoff is None or args.all_projects
+            ):
+                raise ValueError(
+                    "sessions restart-context requires --session ID and "
+                    "--handoff TEXT in the source workspace"
+                )
             argument_error = None
             if action == "activity":
                 if args.all_projects:
@@ -4829,11 +4836,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 from ash.core.context_continuation import restart_context_with_handoff
                 from ash.safety.guard import SafetyGuard
 
-                if not args.session or args.handoff is None or args.all_projects:
-                    raise ValueError(
-                        "sessions restart-context requires --session ID and "
-                        "--handoff TEXT in the source workspace"
-                    )
                 guard = SafetyGuard(sessions_config.workspace_root)
                 source = store.resolve_session(args.session, str(guard.project_root))
                 child = restart_context_with_handoff(
