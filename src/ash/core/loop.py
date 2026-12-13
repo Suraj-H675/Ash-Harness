@@ -2834,10 +2834,11 @@ class AshLoop:
             # Recovery can await a remote MCP task. Do it before ending the
             # current session or activating the target provider, so a failed
             # or cancelled resume cannot discard the active conversation.
-            session_lease = self.session_store.acquire_session_runtime_lease(
-                session_id
-            )
+            session_lease = None
             try:
+                session_lease = self.session_store.acquire_session_runtime_lease(
+                    session_id
+                )
                 deferred_mcp_calls = await self._recover_persisted_mcp_tasks(session_id)
                 prepared_recovery = recover_interrupted_turns(
                     self.session_store,
@@ -2863,7 +2864,8 @@ class AshLoop:
                     )
                 raise
             finally:
-                session_lease.close()
+                if session_lease is not None:
+                    session_lease.close()
         search_tool = self.tools.get("search_tools")
         reset_activations = getattr(search_tool, "reset_activations", None)
         if callable(reset_activations):

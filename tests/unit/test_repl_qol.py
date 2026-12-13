@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import hashlib
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from ash.core.checkpoints import RecoverySummary
 from ash.core.session import (
     Message,
     SessionStore,
+    SessionStorageError,
     SessionUsage,
     ToolCallRecord,
     get_db_connection,
@@ -521,6 +523,82 @@ async def test_resume_accepts_multiword_session_title_without_quoting(
     output = capsys.readouterr()
     assert "Usage: /resume" not in output.err
     assert output.out.count("Resumed chat.") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX advisory lock regression")
+async def test_resume_busy_session_leaves_active_repl_usable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    database = tmp_path / "sessions.db"
+    store = SessionStore(database)
+    active = store.create_session(str(tmp_path))
+    target = store.create_session(str(tmp_path))
+    owner = SessionStore(database)
+    held = owner.acquire_session_runtime_lease(target.session_id)
+    load = store.load_session
+    loaded: list[tuple[str, list[str]]] = []
+
+    def load_with_runtime_lease(session_id: str):
+        lease = store.acquire_session_runtime_lease(session_id)
+        try:
+            return load(session_id)
+        finally:
+            lease.close()
+
+    monkeypatch.setattr(store, "load_session", load_with_runtime_lease)
+    try:
+        assert await _run_repl(
+            tmp_path,
+            monkeypatch,
+            iter((f"/resume {target.session_id}", "/rename current stays open", "/exit")),
+            session_store=store,
+            current_session=active,
+            session_loads=loaded,
+        ) == 0
+        result = capsys.readouterr()
+        assert "active in another Ash process" in result.err
+        assert "Wait for the other Ash process" in result.err
+        assert "Resumed chat." not in result.out
+        assert "Renamed session to current stays open" in result.out
+        assert loaded == [(active.session_id, [])]
+        assert load(active.session_id).title == "current stays open"
+        assert load(target.session_id).title == target.title
+    finally:
+        held.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_still_propagates_a_storage_error_after_session_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ash import cli
+
+    store = SessionStore(tmp_path / "sessions.db")
+    active = store.create_session(str(tmp_path))
+    target = store.create_session(str(tmp_path))
+    sync = cli._sync_repl_model_config
+    loaded: list[tuple[str, list[str]]] = []
+
+    def fail_after_switch(config, loop):
+        if loop.current_session.session_id == target.session_id:
+            raise SessionStorageError("fixture storage error after transition")
+        sync(config, loop)
+
+    monkeypatch.setattr(cli, "_sync_repl_model_config", fail_after_switch)
+    with pytest.raises(SessionStorageError, match="fixture storage error after transition"):
+        await _run_repl(
+            tmp_path,
+            monkeypatch,
+            iter((f"/resume {target.session_id}", "/rename must not run", "/exit")),
+            session_store=store,
+            current_session=active,
+            session_loads=loaded,
+        )
+    assert loaded == [(active.session_id, [])]
+    assert store.load_session(target.session_id).title == target.title
 
 
 @pytest.mark.asyncio

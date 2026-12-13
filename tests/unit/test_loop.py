@@ -9743,7 +9743,17 @@ async def test_cancelled_session_recovery_preserves_active_session(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["cancel", "error"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "cancel",
+        "error",
+        pytest.param(
+            "busy",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX advisory lock regression"),
+        ),
+    ],
+)
 async def test_failed_resume_recovery_closes_unpublished_provider(
     tmp_path, monkeypatch, failure: str
 ) -> None:
@@ -9794,16 +9804,23 @@ async def test_failed_resume_recovery_closes_unpublished_provider(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(loop, "_recover_persisted_mcp_tasks", recover)
+    owner = SessionStore(store.db_path) if failure == "busy" else None
+    held = owner.acquire_session_runtime_lease(target.session_id) if owner else None
     try:
-        task = asyncio.create_task(loop.start_session(target.session_id))
-        await asyncio.wait_for(recovery_started.wait(), timeout=2)
-        if failure == "cancel":
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+        if held is not None:
+            with pytest.raises(SessionStorageError, match="active in another Ash process"):
+                await loop.start_session(target.session_id)
+            assert not recovery_started.is_set()
         else:
-            with pytest.raises(RuntimeError, match="target recovery unavailable"):
-                await task
+            task = asyncio.create_task(loop.start_session(target.session_id))
+            await asyncio.wait_for(recovery_started.wait(), timeout=2)
+            if failure == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(RuntimeError, match="target recovery unavailable"):
+                    await task
         assert loop.current_session is current
         assert loop.provider is old_provider
         assert loop._config is config
@@ -9811,6 +9828,8 @@ async def test_failed_resume_recovery_closes_unpublished_provider(
         assert len(candidates) == 1
         assert candidates[0].closed is True
     finally:
+        if held is not None:
+            held.close()
         await loop.aclose()
 
 
