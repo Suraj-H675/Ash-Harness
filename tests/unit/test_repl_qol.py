@@ -1606,6 +1606,83 @@ async def test_transcript_export_preserves_backing_database_and_sidecars(
     assert store.load_session(session.session_id).messages[-1].content == "synthetic retained turn"
 
 
+@pytest.mark.parametrize("fallback", [False, True], ids=["anchored", "fallback"])
+def test_repl_export_storage_error_keeps_prompt_and_old_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fallback: bool,
+) -> None:
+    from ash import runtime
+    from ash.cli import main
+    from ash.providers.base import ProviderABC
+    from ash.ui.prompt import PromptInput
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    database = tmp_path / "db" / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(workspace), model="lmstudio/local-fixture")
+    store.save_message(
+        session.session_id,
+        Message(role="user", content="offline fixture", timestamp=datetime.now(timezone.utc)),
+    )
+    target = workspace / "transcript.jsonl"
+    target.write_text("prior complete artifact\n", encoding="utf-8")
+    commands = iter(("/export jsonl transcript.jsonl", "/settings", "/exit"))
+    observed: list[str] = []
+
+    async def scripted_read(self: PromptInput, *_args: object, **_kwargs: object) -> str:
+        command = next(commands)
+        if not observed:
+            # The saved session was already loaded successfully. Simulate one
+            # invalid metadata field becoming visible to the new export read.
+            with get_db_connection(database) as connection, connection:
+                connection.execute(
+                    "UPDATE messages SET metadata_json = ? WHERE session_id = ?",
+                    ("[]", session.session_id),
+                )
+        observed.append(command)
+        return command
+
+    class InertProvider(ProviderABC):
+        provider_family = "lmstudio"
+        model_name = "local-fixture"
+
+        def count_tokens(self, text: str) -> int:
+            return len(text)
+
+        def stream_chat(self, *_args: object, **_kwargs: object):
+            pytest.fail("offline export fixture must never invoke a model")
+
+    build_runtime = runtime.build_runtime
+
+    def build_inert_runtime(config, ui, *, session_store, **_kwargs):
+        return build_runtime(
+            config, ui, provider=InertProvider(), session_store=session_store,
+            runtime_capability_profile=runtime.RuntimeCapabilityProfile.TURN_ONLY,
+            run_maintenance=False,
+        )
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    monkeypatch.setenv("ASH_SCREEN_READER_MODE", "true")
+    monkeypatch.setattr(runtime, "build_runtime", build_inert_runtime)
+    monkeypatch.setattr(PromptInput, "read", scripted_read)
+    if fallback:
+        monkeypatch.setattr("ash.safety.scoped_io._supports_anchored_io", lambda: False)
+
+    result = main(["--db-directory", str(database.parent), "--resume", session.session_id])
+    captured = capsys.readouterr()
+    assert "stored data is invalid" in captured.err
+    assert "ash storage check" in captured.err
+    assert "Exported to" not in captured.out
+    assert target.read_text(encoding="utf-8") == "prior complete artifact\n"
+    assert not list(workspace.glob(".transcript.jsonl.*.tmp"))
+    assert observed == ["/export jsonl transcript.jsonl", "/settings", "/exit"]
+    assert result == 0 and "Active runtime settings:" in captured.out
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback", [False, True], ids=["native", "fallback"])
 async def test_transcript_export_still_replaces_regular_target_in_other_directory(
