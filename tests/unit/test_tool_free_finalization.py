@@ -933,3 +933,66 @@ async def test_report_storage_failure_cannot_publish_uncompleted_message(
         assert loop.session_store.verify_audit_log(session.session_id) == []
     finally:
         await loop.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["publication", "cancellation"])
+async def test_report_interrupt_write_failure_preserves_primary_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str,
+) -> None:
+    loop = build_loop(tmp_path, FinalReportProvider())
+    try:
+        session = await loop.start_session()
+        source = record_completed_coding_turn(loop.session_store, session.session_id)
+        reconcile(loop, session.session_id)
+        evidence = loop.session_store.tool_free_finalization_evidence(
+            session.session_id, expected_project_path=tmp_path
+        )
+        assert evidence is not None
+        report_writes: list[str] = []
+
+        if failure_kind == "publication":
+            primary = OSError("synthetic report publication failure")
+
+            def fail_publish(*args, **kwargs) -> None:
+                raise primary
+
+            monkeypatch.setattr(
+                loop.session_store, "_save_message_in_connection", fail_publish,
+            )
+        else:
+            primary = asyncio.CancelledError("synthetic report cancellation")
+
+            async def cancel_report(*args, **kwargs):
+                raise primary
+
+            monkeypatch.setattr(loop, "_stream_one_completion", cancel_report)
+
+        def fail_interrupt(turn_id: str) -> None:
+            report_writes.append(turn_id)
+            raise OSError("synthetic interruption journal failure")
+
+        monkeypatch.setattr(loop.session_store, "interrupt_turn", fail_interrupt)
+
+        with pytest.raises(type(primary)) as error:
+            await finalize_tool_free(loop, "Fix code", *evidence)
+        assert error.value is primary
+        assert any(
+            "report interruption could not be persisted" in note
+            for note in getattr(primary, "__notes__", ())
+        )
+        assert len(report_writes) == 1
+        assert report_writes[0] != source
+        with get_db_connection(loop.session_store.db_path) as conn:
+            states = dict(conn.execute(
+                "SELECT turn_id, status FROM turn_journal WHERE session_id = ?",
+                (session.session_id,),
+            ))
+            hidden = conn.execute(
+                "SELECT 1 FROM messages WHERE turn_id = ?", (report_writes[0],),
+            ).fetchone()
+        assert states == {source: "interrupted", report_writes[0]: "started"}
+        assert hidden is None
+        assert loop._last_turn_stop_reason != "tool_free_finalization"
+    finally:
+        await loop.aclose()

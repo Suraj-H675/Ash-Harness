@@ -272,8 +272,11 @@ async def finalize_tool_free(
         loop.session_store.save_completed_tool_free_report(
             session.session_id, report_turn_id, saved_message,
         )
-    except BaseException:
-        loop.session_store.interrupt_turn(report_turn_id)
+    except BaseException as primary_error:
+        try:
+            loop.session_store.interrupt_turn(report_turn_id)
+        except Exception:  # noqa: BLE001 - preserve the original report failure
+            primary_error.add_note("Tool-free report interruption could not be persisted.")
         loop._flush_runtime_events_nonfatal(force=True)
         raise
     session.messages.append(saved_message)
