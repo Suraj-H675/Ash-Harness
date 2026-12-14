@@ -412,7 +412,7 @@ class TestAtomicWrite:
         call_lock = threading.Lock()
         calls = 0
 
-        def paused_write(directory, name, payload, *, label):
+        def paused_write(directory, name, payload, *, label, on_replace=None):
             nonlocal calls
             with call_lock:
                 calls += 1
@@ -422,7 +422,9 @@ class TestAtomicWrite:
                 assert release_first.wait(5)
             else:
                 second_entered.set()
-            return real_write(directory, name, payload, label=label)
+            return real_write(
+                directory, name, payload, label=label, on_replace=on_replace
+            )
 
         monkeypatch.setattr(cli_config, "_write_anchored_private_file", paused_write)
         errors: list[BaseException] = []

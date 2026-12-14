@@ -35,6 +35,7 @@ from ash.config import (
     PROJECT_MODEL_PROVIDERS,
 )
 from ash.commands.config import (
+    DotenvWriteUnconfirmed,
     backup_config_file,
     get_env_value,
     get_config_path,
@@ -1854,6 +1855,14 @@ def _flow_openai_compatible() -> SetupOutcome:
         settings[key_env] = api_key
     try:
         save_env_values(settings)
+    except DotenvWriteUnconfirmed as exc:
+        # The new model may already select this provider. Rolling back only the
+        # TOML entry would leave that selection without a matching definition.
+        raise DotenvWriteUnconfirmed(
+            "Could not confirm the model selection was saved durably. The custom "
+            "provider definition was kept because the model selection may already "
+            "have changed. Check storage, then run 'ash setup status'."
+        ) from exc
     except Exception as exc:
         def rollback_custom_provider(user_config: dict[str, Any]) -> None:
             custom = user_config.get("custom_providers", {})

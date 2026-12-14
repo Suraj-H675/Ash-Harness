@@ -102,6 +102,7 @@ def _write_anchored_private_file(
     payload: bytes,
     *,
     label: str,
+    on_replace: Callable[[], None] | None = None,
 ) -> None:
     existing = directory.stat(name)
     if existing is not None and not stat.S_ISREG(existing.st_mode):
@@ -125,6 +126,8 @@ def _write_anchored_private_file(
             expected_source_descriptor=descriptor,
         )
         renamed = True
+        if on_replace is not None:
+            on_replace()
         directory.validation_path()
         if os.name != "nt":
             directory.sync()
@@ -347,6 +350,10 @@ def _save_migration_state(state: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+class DotenvWriteUnconfirmed(OSError):
+    """The dotenv was replaced but final persistence could not be confirmed."""
+
+
 def save_env_value(key: str, value: str) -> None:
     """Atomically write key=value to ~/.ash/.env.
 
@@ -373,6 +380,12 @@ def save_env_values(values: dict[str, str]) -> None:
             )
 
     env_file = get_env_path()
+    replaced = False
+
+    def mark_replaced() -> None:
+        nonlocal replaced
+        replaced = True
+
     try:
         with AnchoredDirectory.open(
             env_file.parent,
@@ -404,8 +417,15 @@ def save_env_values(values: dict[str, str]) -> None:
                 env_file.name,
                 rendered.encode("utf-8"),
                 label="dotenv file",
+                on_replace=mark_replaced,
             )
-    except AnchoredFilesystemError as exc:
+    except Exception as exc:
+        if replaced:
+            raise DotenvWriteUnconfirmed(
+                "The dotenv was replaced, but final persistence could not be confirmed."
+            ) from exc
+        if not isinstance(exc, AnchoredFilesystemError):
+            raise
         if "link" in str(exc).casefold():
             raise ValueError(
                 f"cannot persist dotenv file {env_file}: "

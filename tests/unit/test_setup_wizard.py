@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -1252,6 +1253,90 @@ class TestOpenaiCompatibleFlow:
             _flow_openai_compatible()
 
         assert state == {"theme": "light"}
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync boundary")
+    @pytest.mark.parametrize("after_publish", [False, True], ids=["before", "after"])
+    @pytest.mark.parametrize("existing_provider", [False, True], ids=["new", "replace"])
+    def test_custom_setup_never_selects_a_missing_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        after_publish: bool, existing_provider: bool,
+    ) -> None:
+        import errno
+
+        from ash.commands import config as config_io
+        from ash.commands import setup
+        from ash.safety.anchored_fs import AnchoredDirectory
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        previous: dict[str, object] = {"theme": "dark"}
+        previous_model = "ollama/prior-fixture"
+        if existing_provider:
+            previous["custom_providers"] = {"local-fixture": {
+                "base_url": "http://127.0.0.1:8/v1",
+                "models": ["prior-fixture"],
+                "auth_mode": "none",
+            }}
+            previous_model = "local-fixture/prior-fixture"
+        config_io.save_config(previous)
+        config_io.save_env_values({"ASH_MODEL": previous_model})
+        env = config_io.get_env_path()
+        assert env.is_relative_to(tmp_path)
+        original_dotenv = env.read_bytes()
+        answers = iter(("local-fixture", "http://127.0.0.1:9/v1", "1"))
+        monkeypatch.setattr(setup, "_prompt_setup_text", lambda _: next(answers))
+        monkeypatch.setattr(setup.getpass, "getpass", lambda _: "")
+        probes: list[tuple[str, str | None]] = []
+
+        def zero_network_probe(base_url: str, api_key: str | None) -> setup.ModelProbe:
+            probes.append((base_url, api_key))
+            return setup.ModelProbe(models=("fixture-model",))
+
+        monkeypatch.setattr(setup, "_probe_models_detailed", zero_network_probe)
+        original_rename = AnchoredDirectory.rename
+        original_sync = AnchoredDirectory.sync
+        injected: list[str] = []
+
+        def rename(self, source, destination, **kwargs):
+            if not after_publish and self.path / destination == env:
+                injected.append("before replace")
+                raise OSError(errno.EIO, "synthetic dotenv rename failure")
+            return original_rename(self, source, destination, **kwargs)
+
+        def sync(self):
+            if (
+                after_publish
+                and not injected
+                and self.path == env.parent
+                and b"ASH_MODEL=local-fixture/fixture-model" in env.read_bytes()
+            ):
+                injected.append("after replace")
+                raise OSError(errno.EIO, "synthetic dotenv directory fsync failure")
+            return original_sync(self)
+
+        monkeypatch.setattr(AnchoredDirectory, "rename", rename)
+        monkeypatch.setattr(AnchoredDirectory, "sync", sync)
+        if after_publish:
+            with pytest.raises(config_io.DotenvWriteUnconfirmed, match="ash setup status"):
+                setup._flow_openai_compatible()
+        else:
+            with pytest.raises(OSError, match="synthetic dotenv rename failure") as error:
+                setup._flow_openai_compatible()
+            assert not isinstance(error.value, config_io.DotenvWriteUnconfirmed)
+
+        assert probes == [("http://127.0.0.1:9/v1", None)]
+        assert injected == ["after replace" if after_publish else "before replace"]
+        saved = config_io.load_config(strict=True)
+        assert saved["theme"] == "dark"
+        if after_publish:
+            assert b"ASH_MODEL=local-fixture/fixture-model" in env.read_bytes()
+            assert saved["custom_providers"]["local-fixture"] == {
+                "base_url": "http://127.0.0.1:9/v1",
+                "models": ["fixture-model"],
+                "auth_mode": "none",
+            }
+        else:
+            assert env.read_bytes() == original_dotenv
+            assert saved == previous
 
     def test_normalizes_custom_provider_name_to_runtime_identifier(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
