@@ -2074,6 +2074,94 @@ def test_config_explain_reports_global_cli_overrides(
     assert entries["db_directory"]["value"] == str(tmp_path / "db")
 
 
+@pytest.mark.parametrize("stdin_prompt", [False, True], ids=["argument", "stdin"])
+@pytest.mark.parametrize("blank", ["", " \t\n"], ids=["empty", "whitespace"])
+@pytest.mark.parametrize(
+    "mode_flags", [[], ["--output-format", "json"], ["--ci"]],
+    ids=["human", "json", "ci"],
+)
+def test_explicit_blank_prompt_rejects_before_startup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stdin_prompt: bool,
+    blank: str,
+    mode_flags: list[str],
+) -> None:
+    from ash.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(blank if stdin_prompt else ""))
+
+    def unexpected_runtime(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a blank prompt reached runtime construction")
+
+    monkeypatch.setattr("ash.runtime.build_runtime", unexpected_runtime)
+    database = tmp_path / "db"
+    args = ["--db-directory", str(database), "--prompt", "-" if stdin_prompt else blank]
+    assert main([*args, *mode_flags]) == 2
+    captured = capsys.readouterr()
+    if mode_flags:
+        assert captured.err == ""
+        event = json.loads(captured.out)
+        assert event["type"] == "error"
+        assert event["error"]["category"] == "io"
+        assert event["error"]["message"] == "One-shot prompt is blank."
+        assert event["error"]["exit_code"] == 2
+    else:
+        assert captured.out == ""
+        assert "One-shot prompt is blank." in captured.err
+    assert not database.exists()
+
+
+@pytest.mark.parametrize("source", ["argument", "explicit-stdin", "piped"])
+def test_nonblank_one_shot_prompt_is_forwarded_without_trimming(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from ash.cli import main
+
+    expected = "  fixture prompt\n"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(expected if source != "argument" else ""))
+    observed: list[str] = []
+
+    async def fake_headless(_loop, _config, *, prompt: str, **_kwargs) -> int:
+        observed.append(prompt)
+        return 0
+
+    monkeypatch.setattr("ash.cli._headless_with_sigterm_cleanup", fake_headless)
+    monkeypatch.setattr(
+        "ash.runtime.build_runtime",
+        lambda *_args, **_kwargs: SimpleNamespace(loop=object(), sandbox_manager=None),
+    )
+    args = ["--db-directory", str(tmp_path / "db")]
+    if source != "piped":
+        args.extend(["--prompt", expected if source == "argument" else "-"])
+    assert main(args) == 0
+    assert observed == [expected]
+
+
+def test_implicit_blank_pipe_keeps_existing_ci_no_work_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ash.cli import main
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(" \n\t"))
+    assert main(["--ci"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--ci requires --prompt, piped stdin, or a subcommand" in captured.err
+
+
 def test_cli_rejects_oversized_stdin_prompt_before_startup(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

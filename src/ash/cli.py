@@ -3871,6 +3871,18 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     and args.output_format in {"json", "stream-json"}
                 ),
             )
+        if args.prompt is not None and not args.prompt.strip():
+            from ash.exceptions import AshError, ErrorCategory
+
+            return _report_cli_error(
+                AshError(
+                    "One-shot prompt is blank.",
+                    category=ErrorCategory.IO,
+                    remedy="Pass text to `--prompt`, or pipe text into `--prompt -`.",
+                    exit_code=2,
+                ),
+                event_output=args.output_format in {"json", "stream-json"},
+            )
 
     if args.command == "crew":
         from ash.commands.crew import run_crew_command
