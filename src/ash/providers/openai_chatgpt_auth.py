@@ -1299,8 +1299,8 @@ class ChatGPTAuthManager:
                     raise ChatGPTAuthError(
                         "ChatGPT reauthorization returned a different account identity"
                     )
-            self.store.save(account, make_active=account.plan_enabled)
-            return account
+                self.store.save(account, make_active=account.plan_enabled)
+                return account
             raise ChatGPTAuthError("ChatGPT authorization could not be completed")
         finally:
             if owns_client:

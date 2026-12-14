@@ -5,6 +5,7 @@ import json
 import socket
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -502,6 +503,109 @@ async def test_id_token_multiple_audiences_require_matching_authorized_party() -
         )
 
     assert validated["azp"] == client_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("use_saved", "plan_enabled", "errors", "expected_authorizers"),
+    [
+        pytest.param(False, True, (), (CHATGPT_DYNAMIC_CLIENT_ID,), id="fresh-success"),
+        pytest.param(False, False, (), (CHATGPT_DYNAMIC_CLIENT_ID,), id="plan-not-granted"),
+        pytest.param(True, True, (), ("oaiapp_fixture",), id="reauthorization-success"),
+        pytest.param(
+            False, True, ("access_denied",), (CHATGPT_DYNAMIC_CLIENT_ID,),
+            id="unrelated-exchange-error",
+        ),
+        pytest.param(
+            True, True, ("invalid_grant",), ("oaiapp_fixture",), id="saved-client-no-retry",
+        ),
+        pytest.param(
+            False, True, ("invalid_grant", "invalid_grant"),
+            (CHATGPT_DYNAMIC_CLIENT_ID, "oaiapp_fixture"), id="dynamic-retry-exhausted",
+        ),
+    ],
+)
+async def test_login_stops_after_success_and_retries_only_dynamic_invalid_grant(
+    monkeypatch: pytest.MonkeyPatch,
+    use_saved: bool,
+    plan_enabled: bool,
+    errors: tuple[str, ...],
+    expected_authorizers: tuple[str, ...],
+) -> None:
+    from ash.providers import openai_chatgpt_auth as auth
+
+    client_id = "oaiapp_fixture"
+    inert_client = object()
+    existing = SimpleNamespace(
+        client_id=client_id, subject="fixture", email="", id_token="",
+        signed_in=True, plan_enabled=True,
+    )
+    authorizers: list[str] = []
+    exchanges: list[str] = []
+    validated: list[str] = []
+    saved: list[tuple[object, bool]] = []
+    store = SimpleNamespace(
+        get=lambda key: existing if key == client_id else None,
+        save=lambda account, *, make_active: saved.append((account, make_active)),
+    )
+
+    def browser_opener(url: str) -> bool:
+        authorizers.append(parse_qs(urlsplit(url).query)["client_id"][0])
+        return True
+
+    async def discover(client):
+        assert client is inert_client
+        return SimpleNamespace(
+            authorization_endpoint="inert-authorizer",
+            token_endpoint="inert-exchange",
+        )
+
+    async def receive_callback(*, browser_opener, build_url, **_kwargs):
+        assert browser_opener(build_url("inert-callback"))
+        return {"code": "", "client_id": client_id}, "inert-callback"
+
+    async def request_json(client, method, url, *, data, **_kwargs):
+        assert client is inert_client and (method, url) == ("POST", "inert-exchange")
+        assert data["code"] == ""
+        index = len(exchanges)
+        exchanges.append(data["client_id"])
+        if index < len(errors):
+            raise ChatGPTHTTPError(
+                "inert exchange error", status_code=400, code=errors[index],
+            )
+        return {}
+
+    async def validate_id_token(_unused, *, client_id, http_client, **_kwargs):
+        assert http_client is inert_client
+        validated.append(client_id)
+        return {"sub": "fixture"}
+
+    def account_from_payload(_unused, *, client_id, **_kwargs):
+        return SimpleNamespace(client_id=client_id, subject="fixture", plan_enabled=plan_enabled)
+
+    monkeypatch.setattr(auth, "discover_chatgpt_oauth", discover)
+    monkeypatch.setattr(auth, "_receive_loopback_callback", receive_callback)
+    monkeypatch.setattr(auth, "_request_json", request_json)
+    monkeypatch.setattr(auth, "validate_chatgpt_id_token", validate_id_token)
+    monkeypatch.setattr(auth, "_account_from_token_payload", account_from_payload)
+    manager = ChatGPTAuthManager(
+        store=store, host_store=SimpleNamespace(get_or_create=lambda: "fixture-host"),
+        http_client=inert_client, browser_opener=browser_opener,
+    )
+
+    if errors:
+        with pytest.raises(ChatGPTHTTPError) as failure:
+            await manager.login(client_id=client_id if use_saved else None)
+        assert failure.value.code == errors[-1]
+        assert saved == [] and validated == []
+    else:
+        result = await manager.login(client_id=client_id if use_saved else None)
+        assert result.client_id == client_id
+        assert saved == [(result, plan_enabled)]
+    assert tuple(authorizers) == expected_authorizers
+    assert exchanges == [client_id] * len(expected_authorizers)
+    if not errors:
+        assert validated == [client_id]
 
 
 @pytest.mark.asyncio
