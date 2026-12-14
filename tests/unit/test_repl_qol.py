@@ -1331,6 +1331,71 @@ async def test_settings_shows_runtime_terminal_and_safety_preferences(
 
 
 @pytest.mark.asyncio
+async def test_partial_catalog_refresh_preserves_active_model_picker_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import DummyInput
+    from prompt_toolkit.output import DummyOutput
+
+    from ash import cli
+    from ash.config import AshConfig
+    from ash.ui.picker import FilterPicker
+
+    config = AshConfig(
+        workspace_root=tmp_path,
+        model="fixture-route/current",
+        custom_providers={
+            "fixture-route": {
+                "base_url": "http://127.0.0.1:9/v1",
+                "models": ["variant-intended", "variant-other"],
+                "auth_mode": "none",
+            },
+        },
+        no_color=True,
+    )
+    released = asyncio.Event()
+    live_returned = asyncio.Event()
+    intended = "fixture-route/variant-intended"
+    other = "fixture-route/variant-other"
+
+    async def discover(incoming: AshConfig) -> list[str]:
+        assert incoming is config
+        await released.wait()
+        live_returned.set()
+        return [other, "different-provider/variant-foreign"]
+
+    monkeypatch.setattr(cli, "_discover_live_model_catalog", discover)
+
+    class Prompt:
+        supports_full_screen_ui = True
+
+        async def pick(self, picker: FilterPicker) -> str | None:
+            picker.filter_buffer.text = "variant"
+            assert picker.accept() == intended
+            released.set()
+            await asyncio.wait_for(live_returned.wait(), timeout=2)
+            assert picker.filter_buffer.text == "variant"
+            return picker.accept()
+
+    switched: list[str] = []
+
+    def switch(model: str) -> None:
+        switched.append(model)
+        config.model = model
+
+    loop = SimpleNamespace(_config=config, switch_model=switch)
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        assert await cli._interactive_model_picker(
+            config, loop, Prompt(), lambda *_args, **_kwargs: None
+        ) is None
+
+    assert switched == [intended]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("screen_reader", [False, True], ids=["redirected", "screen-reader"])
 async def test_model_number_choice_reads_real_empty_fallback_without_switching(
     tmp_path: Path,

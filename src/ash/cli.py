@@ -993,8 +993,10 @@ async def _interactive_model_picker(
                 if _parse_model_string(model)[0] == active_provider
             ]
             if live_for_provider:
+                # A partial live catalog must not remove the row the user
+                # is about to accept from the configured/cached choices.
                 refreshed = list(
-                    dict.fromkeys([config.model, *live_for_provider])
+                    dict.fromkeys([config.model, *live_for_provider, *catalog])
                 )
                 picker.set_options(picker_options(refreshed))
                 picker.set_hint(
