@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from io import StringIO
 from typing import TYPE_CHECKING, Any, Literal
@@ -20,6 +21,8 @@ from ash.providers.base import (
     CompletionStopCategory,
     completion_stop_category,
 )
+from ash.providers.messages import MessageInput
+from ash.providers.openai_chatgpt_verification import verify_chatgpt_plan_connection
 from ash.providers.readiness import (
     ProviderConfigurationError,
     ProviderVerification,
@@ -27,7 +30,7 @@ from ash.providers.readiness import (
     resolve_provider_connection,
     verify_provider_connection,
 )
-from ash.providers.openai_chatgpt_verification import verify_chatgpt_plan_connection
+from ash.providers.reasoning import reasoning_effort_spec
 from ash.ui.safe_text import terminal_safe_text
 
 if TYPE_CHECKING:
@@ -233,6 +236,16 @@ def provider_test_payload(verification: ProviderVerification) -> dict[str, Any]:
         "completion_attempted": verification.completion_attempted,
         "completion_verified": verification.completion_verified,
         "completion_error": verification.completion_error,
+        **(
+            {
+                "reasoning_effort": {
+                    "requested": verification.requested_reasoning_effort,
+                    "submitted_to_responses_sdk": verification.submitted_reasoning_effort,
+                },
+            }
+            if verification.requested_reasoning_effort is not None
+            else {}
+        ),
         "native_tool_probe_attempted": verification.native_tool_probe_attempted,
         "native_tool_probe_verified": verification.native_tool_probe_verified,
         "native_tool_probe_error": verification.native_tool_probe_error,
@@ -307,6 +320,16 @@ def render_provider_test(
                 )
             ),
             f"Completion: {completion}",
+            *(
+                [
+                    "Reasoning effort requested: "
+                    + verification.requested_reasoning_effort,
+                    "Reasoning effort submitted to Responses SDK: "
+                    + (verification.submitted_reasoning_effort or "not confirmed"),
+                ]
+                if verification.requested_reasoning_effort is not None
+                else []
+            ),
             f"Native tool protocol: {tool_probe}",
             *(
                 ["  Next: " + _NATIVE_TOOL_FAILURE_GUIDANCE[verification.native_tool_probe_failure_kind]]
@@ -372,6 +395,7 @@ async def _probe_provider_completion(
     verification: ProviderVerification,
     *,
     timeout: float,
+    on_reasoning_effort_submitted: Callable[[str], None] | None = None,
 ) -> tuple[bool, str | None]:
     from ash.providers.registry import get_provider_registry
 
@@ -379,6 +403,14 @@ async def _probe_provider_completion(
     verified = False
     error: str | None = None
     primary_cancellation: asyncio.CancelledError | None = None
+    effort = verification.requested_reasoning_effort
+
+    def probe_error(exc: BaseException) -> str:
+        # The opt-in effort witness must not include arbitrary SDK or response text.
+        if effort is not None:
+            return "ChatGPT-plan effort probe could not verify the completion"
+        return _redact_completion_error(exc, verification)
+
     try:
         provider = get_provider_registry().build(config)
         provider.configure_max_tokens(PROVIDER_TEST_MAX_TOKENS)
@@ -386,12 +418,22 @@ async def _probe_provider_completion(
         terminal_stop_reason: str | None = None
         response_chars = 0
         response_parts: list[str] = []
+        messages: list[MessageInput] = [{"role": "user", "content": _PROVIDER_TEST_PROMPT}]
         async with asyncio.timeout(timeout):
-            async for chunk in provider.stream_chat(
-                [{"role": "user", "content": _PROVIDER_TEST_PROMPT}],
-                temperature=0.0,
-                tools=None,
-            ):
+            if effort is not None:
+                from ash.providers.openai_chatgpt import OpenAIChatGPTProvider
+
+                if not isinstance(provider, OpenAIChatGPTProvider):
+                    raise ValueError("reasoning effort probe requires the direct ChatGPT-plan adapter")
+                provider.configure_reasoning_effort(effort)
+                stream = provider.stream_chat(
+                    messages,
+                    tools=None,
+                    on_reasoning_effort_submitted=on_reasoning_effort_submitted,
+                )
+            else:
+                stream = provider.stream_chat(messages, temperature=0.0, tools=None)
+            async for chunk in stream:
                 chunk_has_output = bool(
                     chunk.content or chunk.tool_call_delta or chunk.native_tool_calls
                 )
@@ -442,14 +484,14 @@ async def _probe_provider_completion(
     except TimeoutError:
         error = "provider completion probe timed out"
     except Exception as exc:  # noqa: BLE001 - convert provider failures into stage evidence
-        error = _redact_completion_error(exc, verification)
+        error = probe_error(exc)
     finally:
         if provider is not None:
             cleanup_error, cleanup_interrupted = await _settle_probe_provider_close(
                 provider
             )
             if cleanup_error is not None:
-                cleanup_text = _redact_completion_error(cleanup_error, verification)
+                cleanup_text = probe_error(cleanup_error)
                 if primary_cancellation is not None:
                     primary_cancellation.add_note(
                         "provider completion probe cleanup failed: " + cleanup_text
@@ -654,6 +696,7 @@ def test_provider(
     model: str | None = None,
     timeout: float = 10.0,
     tools: bool = False,
+    reasoning_effort: str | None = None,
 ) -> ProviderVerification:
     """Verify one route, optionally overriding the active model for the probe."""
 
@@ -666,7 +709,17 @@ def test_provider(
     )
     from ash.providers.identifiers import parse_model_string
 
-    provider_name, _model_name = parse_model_string(test_config.model)
+    provider_name, model_name = parse_model_string(test_config.model)
+    if reasoning_effort is not None:
+        if (
+            provider_name != "openai"
+            or getattr(test_config, "openai_auth_mode", "api_key") != "chatgpt"
+            or tools
+        ):
+            raise ValueError("--reasoning-effort requires a ChatGPT-plan route without --tools")
+        support = reasoning_effort_spec(provider_name, model_name)
+        if support is None or reasoning_effort not in support.supported:
+            raise ValueError("requested reasoning effort is not supported by this model")
     if tools and provider_name not in {"vllm", "lmstudio"}:
         raise ValueError("--tools is supported only for vllm and lmstudio local routes")
     if provider_name in {"vertex", "bedrock", "azure"}:
@@ -678,26 +731,45 @@ def test_provider(
             catalog_authoritative=False,
         )
     else:
-        verification = asyncio.run(
-            verify_provider_catalog(test_config, timeout=timeout)
-        )
+        try:
+            verification = asyncio.run(
+                verify_provider_catalog(test_config, timeout=timeout)
+            )
+        except ProviderVerificationError:
+            if reasoning_effort is None:
+                raise
+            raise ProviderVerificationError(
+                "could not verify the ChatGPT-plan model catalog; "
+                "check sign-in and model availability"
+            ) from None
+    if reasoning_effort is not None:
+        verification = replace(verification, requested_reasoning_effort=reasoning_effort)
     if (
         verification.catalog_authoritative
         and not verification.selected_model_available
     ):
         return verification
+    submitted_efforts: list[str] = []
     completion_verified, completion_error = asyncio.run(
         _probe_provider_completion(
             test_config,
             verification,
             timeout=timeout,
+            on_reasoning_effort_submitted=(
+                submitted_efforts.append if reasoning_effort is not None else None
+            ),
         )
     )
+    submitted_effort = submitted_efforts[0] if len(submitted_efforts) == 1 else None
+    if reasoning_effort is not None and completion_verified and reasoning_effort != submitted_effort:
+        completion_verified = False
+        completion_error = "reasoning effort submission could not be confirmed"
     verification = replace(
         verification,
         completion_attempted=True,
         completion_verified=completion_verified,
         completion_error=completion_error,
+        submitted_reasoning_effort=submitted_effort,
     )
     if not tools or not completion_verified:
         return verification

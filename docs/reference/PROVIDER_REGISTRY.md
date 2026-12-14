@@ -363,6 +363,15 @@ candidate-only. For those routes, ash providers test treats a successful
 bounded completion as the authoritative readiness signal. ash setup remains the
 remediation path.
 
+On an already authenticated OpenAI ChatGPT-plan profile,
+`ash providers test openai/gpt-6-luna --reasoning-effort xhigh --json` checks
+the account's model catalog and, if the model is listed, sends one short
+tool-free completion request. This is a live check and may consume plan usage.
+The optional `reasoning_effort` object reports the requested level and the
+level submitted to the Responses SDK (or `null` if submission is unconfirmed).
+It does not prove which effort the service used, change your saved model
+settings, or fall back to another model.
+
 Provider registration executes trusted Python code in the Ash host. It is an
 embedding API, not the future untrusted plugin ABI. Out-of-process plugins must
 cross a policy-enforced protocol boundary before they can contribute providers.

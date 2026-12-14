@@ -638,6 +638,12 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
     providers_test.add_argument("--json", action="store_true")
     providers_test.add_argument("--timeout", type=float, default=10.0)
     providers_test.add_argument(
+        "--reasoning-effort",
+        dest="provider_test_reasoning_effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        help="Check one supported effort on a direct OpenAI ChatGPT-plan route.",
+    )
+    providers_test.add_argument(
         "--tools",
         action="store_true",
         help="Also verify one harmless native tool call on a local vLLM or LM Studio model",

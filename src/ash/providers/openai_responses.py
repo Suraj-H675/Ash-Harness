@@ -372,6 +372,7 @@ async def stream_openai_responses(
     error_secrets: Sequence[str] = (),
     terminal_error_factory: Callable[[str], ProviderTerminalError] = ProviderTerminalError,
     capture_server_side_compaction: bool = False,
+    on_reasoning_effort_submitted: Callable[[str], None] | None = None,
 ) -> AsyncGenerator[StreamChunk, None]:
     """Stream one stateless Responses request into Ash's canonical chunks."""
 
@@ -391,6 +392,16 @@ async def stream_openai_responses(
     if request_options:
         kwargs.update(request_options)
 
+    submitted_effort = None
+    if on_reasoning_effort_submitted is not None:
+        from ash.providers.reasoning import reasoning_effort_spec
+
+        reasoning = kwargs.get("reasoning")
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+        support = reasoning_effort_spec("openai", model_name)
+        if isinstance(effort, str) and support is not None and effort in support.supported:
+            submitted_effort = effort
+
     try:
         stream = await client.responses.create(**kwargs)
     except Exception as exc:  # noqa: BLE001 - normalize SDK/provider failures
@@ -407,6 +418,9 @@ async def stream_openai_responses(
     output_capture_failed = False
     compaction_item_seen = False
     async with managed_async_stream(stream, label='OpenAI Responses') as managed_stream:
+        if on_reasoning_effort_submitted is not None and submitted_effort is not None:
+            # This is the SDK input, not a claim about provider execution.
+            on_reasoning_effort_submitted(submitted_effort)
         event_stream = (
             _server_compaction_stream_events(managed_stream)
             if capture_server_side_compaction

@@ -1013,7 +1013,7 @@ def test_main_provider_test_exit_requires_verified_completion(
     monkeypatch.setattr(
         providers,
         "test_provider",
-        lambda _config, *, model=None, timeout=10.0, tools=False: verification,
+        lambda _config, *, model=None, timeout=10.0, tools=False, reasoning_effort=None: verification,
     )
 
     assert cli.main(["providers", "test", "--json"]) == expected_exit
@@ -1021,6 +1021,140 @@ def test_main_provider_test_exit_requires_verified_completion(
     assert payload["selected_model_available"] is True
     assert payload["completion_verified"] is completion_verified
     assert payload["ok"] is completion_verified
+
+
+@pytest.mark.parametrize("case", ["completed", "http-error", "absent"])
+def test_main_chatgpt_effort_probe_reports_only_sdk_effort(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    from ash import cli
+    from ash.commands import providers
+    from ash.config import AshConfig
+    from ash.providers import openai_chatgpt
+
+    model_name = "gpt-6-luna"
+    config = AshConfig(
+        model=f"openai/{model_name}",
+        openai_auth_mode="chatgpt",
+        fallback_models=["openai/gpt-6-astra"],
+    )
+    monkeypatch.setattr(cli, "_load_config_or_report", lambda **_: (config, 0))
+
+    async def catalog(probe_config, *, timeout):
+        assert probe_config.model == config.model
+        assert probe_config.fallback_models == []
+        return ProviderVerification(
+            connection=ProviderConnection(
+                provider="openai", model_name=model_name,
+                base_url="https://api.openai.com/v1",
+                catalog_endpoint="https://api.openai.com/v1/models",
+                catalog_format="openai", auth_mode="chatgpt",
+            ),
+            models=(model_name,) if case != "absent" else (),
+            selected_model_available=case != "absent",
+        )
+
+    class SyntheticAuth:
+        async def access_token(self) -> str:
+            assert case != "absent"
+            return "synthetic-inert-token"
+
+    requests: list[dict] = []
+
+    async def create(**kwargs):
+        requests.append(kwargs)
+        if case == "http-error":
+            raise RuntimeError("synthetic-private-error")
+
+        async def events():
+            yield SimpleNamespace(type="response.output_text.delta", delta="synthetic-private-output")
+            yield SimpleNamespace(type="response.completed", response=None)
+
+        return events()
+
+    sdk = SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(providers, "verify_provider_catalog", catalog)
+    monkeypatch.setattr(openai_chatgpt, "ChatGPTAuthSession", SyntheticAuth)
+    monkeypatch.setattr(openai_chatgpt.OpenAIChatGPTProvider, "_new_client", lambda _self, _: sdk)
+    assert cli.main(["providers", "test", "--reasoning-effort", "xhigh", "--json"]) == (
+        0 if case == "completed" else 1
+    )
+    stdout, stderr = capsys.readouterr()
+    assert not stderr
+    assert "synthetic-" not in stdout
+    assert "Reply with exactly OK." not in stdout
+    result = json.loads(stdout)
+    assert result["completion_verified"] is (case == "completed")
+    assert result["reasoning_effort"] == {
+        "requested": "xhigh",
+        "submitted_to_responses_sdk": "xhigh" if case == "completed" else None,
+    }
+    if case == "absent":
+        assert requests == []
+    else:
+        [body] = requests
+        assert body["model"] == model_name
+        assert body["reasoning"] == {"effort": "xhigh"}
+        assert body["input"] == [{"role": "user", "content": "Reply with exactly OK."}]
+        assert body["store"] is False and body["stream"] is True
+        assert "tools" not in body and "max_output_tokens" not in body
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_main_chatgpt_effort_probe_catalog_error_omits_service_details(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], json_output: bool,
+) -> None:
+    from ash import cli
+    from ash.commands import providers
+    from ash.config import AshConfig
+
+    config = AshConfig(model="openai/gpt-6-luna", openai_auth_mode="chatgpt")
+    monkeypatch.setattr(cli, "_load_config_or_report", lambda **_: (config, 0))
+
+    async def unavailable(*_args, **_kwargs):
+        raise providers.ProviderVerificationError("synthetic-catalog-response-marker")
+
+    async def no_completion(*_args, **_kwargs):
+        pytest.fail("failed catalog check reached the completion probe")
+
+    monkeypatch.setattr(providers, "verify_provider_catalog", unavailable)
+    monkeypatch.setattr(providers, "_probe_provider_completion", no_completion)
+
+    args = ["providers", "test", *(["--json"] if json_output else [])]
+    assert cli.main([*args, "--reasoning-effort", "xhigh"]) == 2
+    result = capsys.readouterr()
+    assert "check sign-in and model availability" in (result.out if json_output else result.err)
+    assert "synthetic-catalog-response-marker" not in result.out + result.err
+
+    assert cli.main(args) == 2
+    result = capsys.readouterr()
+    assert "synthetic-catalog-response-marker" in (result.out if json_output else result.err)
+
+
+@pytest.mark.parametrize(
+    ("auth", "model", "effort", "extra", "message"),
+    [
+        ("api_key", "gpt-6-luna", "xhigh", [], "requires a ChatGPT-plan route"),
+        ("chatgpt", "gpt-6-luna", "xhigh", ["--tools"], "requires a ChatGPT-plan route"),
+        ("chatgpt", "gpt-6-astra", "none", [], "not supported by this model"),
+    ],
+)
+def test_main_chatgpt_effort_probe_rejects_invalid_route_before_catalog(
+    monkeypatch, capsys, auth, model, effort, extra, message,
+) -> None:
+    from ash import cli
+    from ash.commands import providers
+    from ash.config import AshConfig
+
+    config = AshConfig(model=f"openai/{model}", openai_auth_mode=auth)
+    monkeypatch.setattr(cli, "_load_config_or_report", lambda **_: (config, 0))
+
+    def no_catalog(*_args, **_kwargs):
+        pytest.fail("invalid effort probe reached catalog verification")
+
+    monkeypatch.setattr(providers, "verify_provider_catalog", no_catalog)
+    assert cli.main(["providers", "test", "--reasoning-effort", effort, *extra]) == 2
+    assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("timeout", [0.0, math.nan, math.inf, -math.inf])

@@ -4058,6 +4058,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 model=args.model,
                 timeout=args.timeout,
                 tools=args.tools,
+                reasoning_effort=args.provider_test_reasoning_effort,
             )
         except (ProviderConfigurationError, ProviderVerificationError, ValueError) as exc:
             print(

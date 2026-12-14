@@ -154,6 +154,8 @@ class OpenAIChatGPTProvider(ProviderABC):
         messages: Sequence[MessageInput],
         temperature: float = 0.0,
         tools: list[dict[str, Any]] | None = None,
+        *,
+        on_reasoning_effort_submitted: Callable[[str], None] | None = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         del temperature
         if self._closed:
@@ -192,5 +194,6 @@ class OpenAIChatGPTProvider(ProviderABC):
             error_label="OpenAI ChatGPT Responses",
             error_secrets=(access_token,),
             terminal_error_factory=ChatGPTResponsesTerminalError,
+            on_reasoning_effort_submitted=on_reasoning_effort_submitted,
         ):
             yield chunk

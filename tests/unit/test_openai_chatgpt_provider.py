@@ -909,3 +909,59 @@ def test_chatgpt_transport_estimation_is_limited_to_default_offline_counter(
     exact.using_approximation = False
     provider = OpenAIChatGPTProvider("gpt-6-luna", auth_session=auth, token_counter=exact)
     assert not provider.responses_reasoning_transport_estimate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [200, 500])
+async def test_chatgpt_effort_crosses_sdk_as_one_tool_free_post(
+    monkeypatch: pytest.MonkeyPatch, status_code: int,
+) -> None:
+    requests: list[tuple[str, str, dict[str, Any]]] = []
+    observed: list[str] = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, str(request.url), json.loads(request.content)))
+        if status_code == 500:
+            return httpx.Response(500, json={"error": "synthetic-retryable"})
+        events = [
+            {"type": "response.output_text.delta", "delta": "OK"},
+            {"type": "response.completed", "response": {
+                "usage": {"input_tokens": 2, "output_tokens": 1},
+            }},
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        )
+
+    def transport_factory(*, cookie_free: bool) -> httpx.AsyncClient:
+        assert cookie_free
+        return httpx.AsyncClient(transport=httpx.MockTransport(dispatch), trust_env=False)
+
+    monkeypatch.setattr("ash.providers.openai_chatgpt._owned_openai_http_client", transport_factory)
+    provider = OpenAIChatGPTProvider(
+        "gpt-6-luna", auth_session=_AuthSession(),  # type: ignore[arg-type]
+    )
+    provider.configure_reasoning_effort("xhigh")
+    try:
+        stream = provider.stream_chat(
+            [{"role": "user", "content": "Reply with exactly OK."}],
+            on_reasoning_effort_submitted=observed.append,
+        )
+        if status_code == 500:
+            with pytest.raises(RuntimeError, match="synthetic-retryable"):
+                _ = [chunk async for chunk in stream]
+            assert observed == []
+        else:
+            chunks = [chunk async for chunk in stream]
+            assert chunks[-1].is_done and observed == ["xhigh"]
+    finally:
+        await provider.aclose()
+
+    [(method, url, body)] = requests
+    assert (method, url) == ("POST", "https://api.openai.com/v1/responses")
+    assert body["reasoning"] == {"effort": "xhigh"} and body["model"] == "gpt-6-luna"
+    assert body["input"] == [{"role": "user", "content": "Reply with exactly OK."}]
+    assert body["store"] is False and body["stream"] is True
+    assert {"tools", "max_output_tokens"}.isdisjoint(body)
