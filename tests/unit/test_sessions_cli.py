@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -1053,6 +1054,84 @@ def test_startup_retention_preserves_explicit_target_tree_only(
             store.load_session(unrelated.session_id)
 
     assert store.load_session(foreign.session_id).session_id == foreign.session_id
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX session lease contract")
+@pytest.mark.parametrize("selector", ["--resume", "--session"])
+@pytest.mark.parametrize("event_output", [False, True], ids=["human", "ci"])
+def test_busy_startup_resume_preserves_unrelated_expired_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    selector: str, event_output: bool,
+) -> None:
+    from ash import runtime
+    from ash.providers.base import ProviderABC
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db_dir = tmp_path / "db"
+    store = SessionStore(db_dir / "sessions.db")
+    target = store.create_session(str(workspace), model="lmstudio/local-fixture")
+    store.rename_session(target.session_id, "Busy synthetic session")
+    branch = store.fork_session(target.session_id, branch_name="Saved notes")
+    unrelated = store.create_session(str(workspace), model="lmstudio/local-fixture")
+    foreign = store.create_session(str(tmp_path / "foreign"))
+    with get_db_connection(store.db_path) as conn, conn:
+        conn.execute("UPDATE sessions SET updated_at = ?", ("2000-01-01T00:00:00+00:00",))
+
+    class InertProvider(ProviderABC):
+        provider_family = "lmstudio"
+        model_name = "local-fixture"
+
+        def count_tokens(self, text: str) -> int:
+            return len(text)
+
+        def stream_chat(self, *_args: object, **_kwargs: object):
+            pytest.fail("busy synthetic session must never invoke a model")
+
+    build_runtime = runtime.build_runtime
+
+    def build_inert_runtime(config, ui, *, session_store, **_kwargs):
+        return build_runtime(
+            config, ui, provider=InertProvider(), session_store=session_store,
+            runtime_capability_profile=runtime.RuntimeCapabilityProfile.TURN_ONLY,
+            run_maintenance=False,
+        )
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    monkeypatch.setenv("ASH_SESSION_RETENTION_DAYS", "1")
+    monkeypatch.setattr(runtime, "build_runtime", build_inert_runtime)
+    selected = "Busy synthetic session" if selector == "--resume" else target.session_id
+    lease = store.acquire_session_runtime_lease(target.session_id)
+    try:
+        args = ["--db-directory", str(db_dir), selector, selected]
+        if event_output:
+            args.extend(["--ci", "--prompt", "fixture only"])
+        result = main(args)
+    finally:
+        lease.close()
+
+    captured = capsys.readouterr()
+    assert result == 1
+    if event_output:
+        assert captured.err == ""
+        event = json.loads(captured.out)
+        assert event["type"] == "error"
+        assert event["error"]["category"] == "session"
+        assert event["error"]["retriable"] is True
+        assert "active in another Ash process" in event["error"]["message"]
+    else:
+        assert captured.out == ""
+        assert "active in another Ash process" in captured.err
+        assert "Wait for the other Ash process" in captured.err
+    assert store.session_exists(target.session_id)
+    assert store.session_exists(branch.session_id)
+    assert store.session_exists(foreign.session_id)
+    assert store.session_exists(unrelated.session_id), (
+        "refusing a busy startup must not prune unrelated saved history"
+    )
 
 
 @pytest.mark.parametrize("with_store", [False, True], ids=["absent", "expired-session"])

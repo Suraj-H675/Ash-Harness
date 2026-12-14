@@ -6033,24 +6033,44 @@ def _main_impl(argv: list[str] | None = None) -> int:
     db_path = config.db_directory / "sessions.db"
     retention_days = config.session_retention_days
     defer_retention = retention_days > 0 and args.resume == ""
+
+    def retain_selected_session(session_id: str) -> None:
+        # A rejected busy or stale target must not prune unrelated history.
+        project_path = str(config.workspace_root.resolve())
+        session_store.require_session_project(session_id, project_path)
+        lease = session_store.acquire_session_runtime_lease(session_id)
+        try:
+            session_store.require_session_project(session_id, project_path)
+            session_store.cleanup_sessions(
+                retention_days,
+                project_path=project_path,
+                protected_session_id=session_id,
+            )
+        finally:
+            lease.close()
+
     try:
         session_store = SessionStore(db_path)
         if retention_days > 0 and not defer_retention:
             project_path = str(config.workspace_root.resolve())
             protected_session_id = None
             if args.session is not None:
-                session_store.require_session_project(args.session, project_path)
                 protected_session_id = args.session
             elif args.resume:
                 protected_session_id = session_store.resolve_session(
                     args.resume,
                     project_path,
                 ).session_id
-            session_store.cleanup_sessions(
-                retention_days,
-                project_path=project_path,
-                protected_session_id=protected_session_id,
-            )
+            if protected_session_id is not None and not args.fork_session:
+                retain_selected_session(protected_session_id)
+            else:
+                if args.session is not None:
+                    session_store.require_session_project(args.session, project_path)
+                session_store.cleanup_sessions(
+                    retention_days,
+                    project_path=project_path,
+                    protected_session_id=protected_session_id,
+                )
     except Exception as exc:  # noqa: BLE001 - stable CLI error boundary
         return _report_cli_error(
             exc,
@@ -6083,22 +6103,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
             )
             print(render_session_summaries(sessions), flush=True)
 
-        def retain_picker_selection(session_id: str) -> None:
-            # Match explicit --resume protection without deleting history before
-            # the picker chooses a session. A stale or busy choice must not prune.
-            project_path = str(config.workspace_root.resolve())
-            session_store.require_session_project(session_id, project_path)
-            lease = session_store.acquire_session_runtime_lease(session_id)
-            try:
-                session_store.require_session_project(session_id, project_path)
-                session_store.cleanup_sessions(
-                    retention_days,
-                    project_path=project_path,
-                    protected_session_id=session_id,
-                )
-            finally:
-                lease.close()
-
         try:
             startup_selection = asyncio.run(
                 select_startup_session(
@@ -6114,7 +6118,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     ),
                     screen_reader_mode=config.screen_reader_mode,
                     limited_terminal_mode=limited_terminal_mode,
-                    on_picker_selection=retain_picker_selection if defer_retention else None,
+                    on_picker_selection=retain_selected_session if defer_retention else None,
                     theme=config.theme,
                     no_color=config.no_color,
                 )
