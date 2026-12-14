@@ -2634,3 +2634,121 @@ def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+def test_source_repl_accepts_typed_luna_effort_without_a_model_turn(
+    tmp_path: Path,
+) -> None:
+    """Exercise linear PTY input, real catalog and setter, and cooperative exit."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    environment = _terminal_environment(home, workspace, model=None)
+    code = """
+import asyncio
+import os
+import socket
+import sys
+from pathlib import Path
+
+blocked_io = []
+def assert_no_external_io(event, args):
+    # asyncio needs only its unnamed local wake-up socketpair.
+    if (
+        (event == "socket.__new__" and args[1] != socket.AF_UNIX)
+        or event in {
+            "socket.bind", "socket.connect", "socket.getaddrinfo",
+            "socket.gethostbyname", "socket.gethostbyaddr", "socket.sendto",
+            "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
+        }
+    ):
+        blocked_io.append(event)
+        raise AssertionError(f"Unexpected fixture I/O: {event}")
+
+sys.addaudithook(assert_no_external_io)
+
+from ash.cli import _bootstrap_and_repl, _with_sigterm_cleanup
+from ash.config import AshConfig
+from ash.providers.base import ProviderABC
+from ash.runtime import RuntimeCapabilityProfile, build_runtime
+from ash.ui.terminal import TerminalUI
+
+class CatalogOnlyProvider(ProviderABC):
+    provider_family = "openai"
+    model_name = "gpt-6-luna"
+    calls = 0
+
+    def count_tokens(self, text):
+        return len(text)
+
+    def stream_chat(self, *args, **kwargs):
+        self.calls += 1
+        raise AssertionError("The effort picker must not ask a model.")
+
+assert sys.stdin.isatty()
+assert os.get_terminal_size(0) == (80, 24)
+provider = CatalogOnlyProvider()
+config = AshConfig(
+    workspace_root=Path.cwd(),
+    db_directory=Path.home() / "db",
+    model="openai/gpt-6-luna",
+    fallback_models=[],
+    screen_reader_mode=True,
+    no_color=True,
+)
+ui = TerminalUI(
+    workspace_root=config.workspace_root,
+    screen_reader_mode=True,
+    no_color=True,
+)
+runtime = build_runtime(
+    config,
+    ui,
+    provider=provider,
+    run_maintenance=False,
+    runtime_capability_profile=RuntimeCapabilityProfile.TURN_ONLY,
+)
+assert not runtime.loop.tools
+result = asyncio.run(_with_sigterm_cleanup(
+    lambda: _bootstrap_and_repl(
+        runtime.loop, config, runtime.sandbox_manager, session_id=None
+    )
+))
+assert provider.calls == 0
+assert blocked_io == []
+assert provider.configured_reasoning_effort == "xhigh"
+assert runtime.loop.reasoning_effort == "xhigh"
+sys.exit(result)
+"""
+    master, process = _open_pty_cli(
+        workspace,
+        environment,
+        args=("-c", code),
+        cli_executable=sys.executable,
+    )
+    output = bytearray()
+    try:
+        _read_until(master, process, output, b"> ", timeout=12)
+        os.write(master, b"/settings\n")
+        _read_until(master, process, output, b"Reasoning effort: effort medium", timeout=4)
+        assert b"Model: openai/gpt-6-luna" in output
+        os.write(master, b"/effort\n")
+        _read_until(master, process, output, b"Effort (blank or c to cancel)> ", timeout=4)
+        assert b"Reasoning effort choices: default, none, low, medium, high, xhigh, max" in output
+        os.write(master, b"xhigh\n")
+        _read_until(
+            master,
+            process,
+            output,
+            b"Reasoning effort set to effort xhigh for this runtime.",
+            timeout=4,
+        )
+        os.write(master, b"/settings\n")
+        _read_until(master, process, output, b"Reasoning effort: effort xhigh", timeout=4)
+        os.write(master, b"/exit\n")
+        assert process.wait(timeout=5) == 0, bytes(output[-3000:])
+        assert not list(workspace.iterdir())
+    finally:
+        _stop_pty_cli(master, process)
