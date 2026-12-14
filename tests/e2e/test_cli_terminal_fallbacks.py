@@ -1591,6 +1591,96 @@ def test_first_run_local_provider_picker_ctrl_c_cancels_setup(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
+def test_installed_setup_picker_can_cancel_without_saving(tmp_path: Path) -> None:
+    """Cancel the installed setup picker before any provider is selected."""
+    import errno
+    import socket
+
+    python_value = os.environ.get("ASH_SETUP_CANCEL_WHEEL_PYTHON")
+    wheel_value = os.environ.get("ASH_SETUP_CANCEL_WHEEL")
+    if python_value is None and wheel_value is None:
+        pytest.skip("requires the freshly installed CI wheel")
+    assert python_value is not None and wheel_value is not None
+    python_executable = Path(python_value).absolute()
+    wheel = Path(wheel_value).absolute()
+    cli = python_executable.with_name("ash")
+    assert python_executable.is_file() and wheel.is_file() and cli.is_file()
+    version, digest = _assert_wheel_is_installed(str(python_executable), wheel)
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    environment = _terminal_environment(home, workspace, model="lmstudio/cancel-fixture")
+    environment["TERM"] = "xterm-256color"
+    environment.pop("PYTHONPATH")
+    environment.pop("ASH_SCREEN_READER_MODE")
+    # An env-only local route skips automatic localhost discovery. The only
+    # configured endpoint is owned by the test and never serves any response.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sink:
+        sink.bind(("127.0.0.1", 0))
+        sink.listen(1)
+        address = f"http://127.0.0.1:{sink.getsockname()[1]}/v1"
+        environment["LMSTUDIO_API_BASE"] = address
+        preflight = subprocess.run(
+            [
+                str(python_executable), "-I", "-B", "-c",
+                "import sys; from ash.config import AshConfig; "
+                "from ash.providers.readiness import resolve_provider_connection; "
+                "c = resolve_provider_connection(AshConfig.load()); "
+                "assert (c.provider, c.model_name, c.base_url, c.auth_mode, c.api_key) "
+                "== ('lmstudio', 'cancel-fixture', sys.argv[1], 'none', '')",
+                address,
+            ],
+            cwd=workspace,
+            env=environment,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        assert preflight.returncode == 0, preflight.stderr
+        assert not list(home.iterdir()) and not list(workspace.iterdir())
+        master, process = _open_pty_cli(
+            workspace, environment, rows=18, columns=52,
+            args=("setup", "model"), cli_executable=str(cli),
+        )
+        captured = bytearray()
+        try:
+            _read_until(master, process, captured, b"Choose an inference provider", timeout=12)
+            _read_until(master, process, captured, b"Ctrl-C cancel", timeout=6)
+            assert b"How do you want to connect Ash?" not in captured
+            os.write(master, b"zzq9")
+            _read_until(master, process, captured, b"No matches for 'zzq9'", timeout=6)
+            os.write(master, b"\x03")
+
+            # Capture buffered cancellation text even if the PTY closes first.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if not select.select([master], [], [], 0.02)[0]:
+                    if process.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(master, 65_536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                captured.extend(chunk)
+            assert process.wait(timeout=max(0, deadline - time.monotonic())) == 1
+            assert b"Setup cancelled." in captured
+            assert b"Setup saved." not in captured
+            assert not select.select([sink], [], [], 0)[0], "inert route was contacted"
+            assert not list(home.iterdir()), "cancelled setup changed its disposable HOME"
+            assert not list(workspace.iterdir()), "cancelled setup changed the workspace"
+            print(f"Installed setup cancellation verified: version={version} wheel_sha256={digest}")
+        finally:
+            _stop_pty_cli(master, process)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
     tmp_path: Path,
 ) -> None:

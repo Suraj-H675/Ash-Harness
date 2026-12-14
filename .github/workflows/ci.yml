@@ -61,6 +61,21 @@ jobs:
           uv run --locked pytest -q
           tests/e2e/test_cli_terminal_fallbacks.py::test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume
           --timeout=90 --timeout-method=thread
+      - name: Installed wheel provider-picker cancellation
+        env:
+          ASH_SETUP_CANCEL_WHEEL_PYTHON: ${{ github.workspace }}/.smoke-venv/bin/python
+        shell: bash
+        run: |
+          set -eu
+          set -- "$GITHUB_WORKSPACE"/dist/ash_ai-*.whl
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo >&2 "Expected exactly one Ash candidate wheel"
+            exit 1
+          fi
+          export ASH_SETUP_CANCEL_WHEEL="$1"
+          uv run --locked pytest -s -q \
+            tests/e2e/test_cli_terminal_fallbacks.py::test_installed_setup_picker_can_cancel_without_saving \
+            --timeout=90 --timeout-method=thread
       - name: Installed wheel upper-bound Python smoke
         shell: bash
         run: |
