@@ -2421,9 +2421,12 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                 if loop.current_session is None or arguments:
                     print(f"Usage: {command.usage}", file=sys.stderr, flush=True)
                     continue
-                for node in loop.session_store.session_tree(
-                    loop.current_session.session_id
-                ):
+                try:
+                    tree = loop.session_store.session_tree(loop.current_session.session_id)
+                except SessionStorageError as exc:
+                    _print_classified_error(exc)
+                    continue
+                for node in tree:
                     marker = (
                         "*"
                         if node.session_id == loop.current_session.session_id

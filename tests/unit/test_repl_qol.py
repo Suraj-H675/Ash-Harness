@@ -1835,6 +1835,71 @@ async def test_recovery_read_failure_keeps_the_session_open(
     )
 
 
+@pytest.mark.asyncio
+async def test_tree_read_failure_keeps_the_active_branch_usable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    database = tmp_path / "db" / "sessions.db"
+    store = SessionStore(database)
+    parent = store.create_session(str(tmp_path))
+    store.save_message(
+        parent.session_id,
+        Message(
+            role="user",
+            content="original branch history",
+            timestamp=datetime.now(timezone.utc),
+        ),
+    )
+    child = store.fork_session(parent.session_id, branch_name="Saved recovery branch")
+    initial_bytes = database.read_bytes()
+    initial_lineage = store.session_tree(child.session_id)
+    parked = database.with_name("sessions-unavailable.db")
+    observed: list[str] = []
+    loaded_transcripts: list = []
+    turn_inputs: list[str] = []
+
+    def inputs():
+        # One failed lookup must not discard the already-open conversation.
+        database.rename(parked)
+        try:
+            observed.append("/tree")
+            yield "/tree"
+        finally:
+            parked.rename(database)
+        for command in ("/tree", "/settings", "/exit"):
+            observed.append(command)
+            yield command
+
+    commands = inputs()
+    try:
+        result = await _run_repl(
+            tmp_path,
+            monkeypatch,
+            commands,
+            session_store=store,
+            current_session=child,
+            session_loads=loaded_transcripts,
+            turn_inputs=turn_inputs,
+        )
+    finally:
+        commands.close()
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert observed == ["/tree", "/tree", "/settings", "/exit"]
+    assert loaded_transcripts == [(child.session_id, ["original branch history"])]
+    assert not turn_inputs
+    assert output.err.count("session database file identity changed") == 1
+    assert "ash storage check" in output.err
+    assert output.out.count(f"  {parent.session_id}  root") == 1
+    assert output.out.count(f"*   {child.session_id}  Saved recovery branch") == 1
+    assert "Active runtime settings:" in output.out
+    assert database.read_bytes() == initial_bytes
+    assert store.session_tree(child.session_id) == initial_lineage
+
+
 @pytest.mark.parametrize("fallback", [False, True], ids=["anchored", "fallback"])
 def test_repl_export_storage_error_keeps_prompt_and_old_artifact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
