@@ -5003,6 +5003,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
 
     if args.command == "plans":
         from ash.commands.plans import (
+            MAX_PLAN_LIST_LIMIT,
             list_plans,
             render_plan_detail,
             render_plan_summaries,
@@ -5017,11 +5018,19 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 _override_detail="command-line option",
                 **_config_overrides_from_args(args),
             )
+            action = args.plans_action
+            if action == "list" and not 1 <= args.limit <= MAX_PLAN_LIST_LIMIT:
+                print(
+                    f"Error: limit must be between 1 and {MAX_PLAN_LIST_LIMIT}",
+                    file=sys.stderr,
+                )
+                return 2
+            if action == "update" and args.item_idx < 1:
+                print("Error: item index must be positive", file=sys.stderr)
+                return 2
+
             store = SessionStore(plans_config.db_directory / "sessions.db")
-            if args.plans_action == "list":
-                if not 1 <= args.limit <= 1000:
-                    print("Error: limit must be between 1 and 1000", file=sys.stderr)
-                    return 2
+            if action == "list":
                 print(
                     render_plan_summaries(
                         list_plans(
@@ -5033,7 +5042,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                         json_output=args.json,
                     )
                 )
-            elif args.plans_action == "show":
+            elif action == "show":
                 print(
                     render_plan_detail(
                         show_plan(store, args.sprint_id),
@@ -5041,9 +5050,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     )
                 )
             else:
-                if args.item_idx < 1:
-                    print("Error: item index must be positive", file=sys.stderr)
-                    return 2
                 print(
                     render_updated_plan_item(
                         update_plan_item(

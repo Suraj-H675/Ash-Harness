@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -222,3 +224,51 @@ def test_plans_cli_rejects_invalid_limit_and_item(
         == 2
     )
     assert "No checklist item" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["list", "--limit", "0"], "limit must be between 1 and 1000"),
+        (["list", "--limit", "1001"], "limit must be between 1 and 1000"),
+        (["update", "fixture-plan", "0", "done"], "item index must be positive"),
+        (["update", "fixture-plan", "-1", "done"], "item index must be positive"),
+    ],
+    ids=["list-zero", "list-over-limit", "update-zero", "update-negative"],
+)
+@pytest.mark.parametrize("old_database", [False, True], ids=["absent-db", "v23-db"])
+def test_invalid_plan_bounds_leave_storage_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    args: list[str],
+    error: str,
+    old_database: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(tmp_path))
+    database = tmp_path / "state" / "sessions.db"
+    original = b""
+    if old_database:
+        _save_plan(SessionStore(database), tmp_path, "fixture")
+        # Exercise the current migration path with the same v23 schema used by
+        # the sessions CLI regression, without touching real plan history.
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("ALTER TABLE sessions DROP COLUMN exclude_discovered_skills")
+            conn.execute("DELETE FROM schema_migrations WHERE version = 24")
+            conn.execute("PRAGMA user_version = 23")
+        original = database.read_bytes()
+
+    assert main(["--db-directory", str(database.parent), "plans", *args]) == 2
+    out, err = capsys.readouterr()
+    assert (out, err) == ("", f"Error: {error}\n")
+
+    if not old_database:
+        assert not database.parent.exists()
+    else:
+        with closing(sqlite3.connect(database)) as conn:
+            version = conn.execute(
+                "SELECT MAX(version) FROM schema_migrations"
+            ).fetchone()[0]
+        backups = list(database.parent.glob("sessions.db.before-v*-migration.*.backup"))
+        assert (version, database.read_bytes() == original, len(backups)) == (23, True, 0)
