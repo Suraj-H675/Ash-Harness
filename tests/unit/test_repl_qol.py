@@ -1606,6 +1606,64 @@ async def test_transcript_export_preserves_backing_database_and_sidecars(
     assert store.load_session(session.session_id).messages[-1].content == "synthetic retained turn"
 
 
+@pytest.mark.asyncio
+async def test_recovery_read_failure_keeps_the_session_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    database = tmp_path / "db" / "sessions.db"
+    store = SessionStore(database)
+    session = store.create_session(str(tmp_path))
+    store.save_message(
+        session.session_id,
+        Message(
+            role="user",
+            content="offline retained transcript",
+            timestamp=datetime.now(timezone.utc),
+        ),
+    )
+    session = store.load_session(session.session_id)
+    parked = database.with_name("sessions-unavailable.db")
+    observed: list[str] = []
+
+    def inputs():
+        # The in-memory conversation is already open. Move the disposable DB out
+        # of the way for one read, then return the same file before the retry.
+        database.rename(parked)
+        try:
+            observed.append("/recovery")
+            yield "/recovery"
+        finally:
+            parked.rename(database)
+        for command in ("/recovery", "/settings", "/exit"):
+            observed.append(command)
+            yield command
+
+    commands = inputs()
+    try:
+        result = await _run_repl(
+            tmp_path,
+            monkeypatch,
+            commands,
+            session_store=store,
+            current_session=session,
+        )
+    finally:
+        commands.close()
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert observed == ["/recovery", "/recovery", "/settings", "/exit"]
+    assert "session database file identity changed" in output.err
+    assert "ash storage check" in output.err
+    assert output.out.count("No interrupted-turn recovery reports for this session.") == 1
+    assert "Active runtime settings:" in output.out
+    assert store.load_session(session.session_id).messages[-1].content == (
+        "offline retained transcript"
+    )
+
+
 @pytest.mark.parametrize("fallback", [False, True], ids=["anchored", "fallback"])
 def test_repl_export_storage_error_keeps_prompt_and_old_artifact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

@@ -1883,9 +1883,13 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                 if session is None:
                     print("No active session.")
                     continue
-                reports = loop.session_store.interrupted_recovery_reports(
-                    session.session_id
-                )
+                try:
+                    reports = loop.session_store.interrupted_recovery_reports(
+                        session.session_id
+                    )
+                except SessionStorageError as exc:
+                    _print_classified_error(exc)
+                    continue
                 print(render_recovery_reports(reports), flush=True)
                 continue
             if command.name == "cancel":
