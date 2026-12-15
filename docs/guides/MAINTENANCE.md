@@ -217,6 +217,22 @@ rolling back the package. If no compatible v21 backup exists, keep the newer
 release installed or recover from another known-good compatible backup.
 Session rollback does not restore other profile databases or newer work.
 
+When a **development build with session schema v24** migrates an existing v23
+database, Ash first creates a `sessions.db.before-v24-migration.<timestamp>.backup`.
+`ash storage check` inspects the database without migrating it. The published
+**0.6.0 and 0.6.1** releases both use v23 and cannot open the migrated database.
+A development build may still report 0.6.1 as its package version.
+
+To return to either published release, stop all Ash processes using that
+database and preserve work created after migration separately. While the v24
+build is still installed, restore a known-good v23 backup with
+`ash storage restore /path/to/v23-backup --yes`, selecting the same profile
+and database directory. A successful restore keeps the replaced v24 files as
+separate `*.pre-restore.*.raw` snapshots; newer work is not in the restored v23
+database. Install the older release before reopening the restored database in
+Ash, or the v24 build can migrate it again. Without a compatible backup, keep
+using the v24 build or recover from another known-good v23 backup.
+
 ## Reset selected default-profile state
 
 Ash reset is deliberately selective:
