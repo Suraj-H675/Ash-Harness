@@ -899,6 +899,7 @@ def test_repl_import_reports_saved_session_only_if_the_old_prompt_is_still_valid
     )
     observed: list[tuple[str, str]] = []
     commands = iter(("/import import.jsonl", "/settings", "/exit"))
+    user_history_at_prompt: list[tuple[str, ...]] = []
     imported_ids: list[str] = []
     leases = []
     runtimes: list[runtime.RuntimeComponents] = []
@@ -946,10 +947,23 @@ def test_repl_import_reports_saved_session_only_if_the_old_prompt_is_still_valid
         return activated
 
     async def scripted_read(self: PromptInput, *_args, **_kwargs) -> str:
-        current = runtimes[0].loop.current_session
+        loop = runtimes[0].loop
+        current = loop.current_session
         assert current is not None
-        command = next(commands)
+        if failure_phase == "busy" and len(observed) == 2:
+            # The original prompt remained usable while the saved import was busy.
+            # Release only that import's lease, then take the displayed resume path.
+            [saved_id] = imported_ids
+            assert len(leases) == 1
+            leases.pop().close()
+            command = f"/resume {saved_id}"
+        else:
+            command = next(commands)
         observed.append((command, current.session_id))
+        user_history_at_prompt.append(tuple(
+            entry.content for entry in loop.ui.transcript.snapshot()
+            if entry.kind == "user"
+        ))
         return command
 
     monkeypatch.chdir(work)
@@ -1006,8 +1020,16 @@ def test_repl_import_reports_saved_session_only_if_the_old_prompt_is_still_valid
     assert status == 0 and observed == [
         ("/import import.jsonl", original.session_id),
         ("/settings", original.session_id),
-        ("/exit", original.session_id),
+        (f"/resume {saved_id}", original.session_id),
+        ("/exit", saved_id),
     ]
+    assert user_history_at_prompt == [
+        ("prior conversation",),
+        ("prior conversation",),
+        ("prior conversation",),
+        ("detached transcript",),
+    ]
+    assert output.out.count("Resumed chat.") == 1
     assert output.err.count(f"/resume {saved_id}") == 1
     assert "The transcript is already imported" in output.err
     assert "Do not run /import again." in output.err
