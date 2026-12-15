@@ -221,6 +221,14 @@ class SessionStorageError(RuntimeError):
     """Session database cannot be opened or migrated safely."""
 
 
+class SessionRuntimeBusyError(SessionStorageError):
+    """Another process already holds the requested session's runtime lease."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(f"session {session_id!r} is active in another Ash process")
+        self.session_id = session_id
+
+
 class _SessionRuntimeLease:
     """Held advisory lock proving one process owns active session work."""
 
@@ -1940,9 +1948,7 @@ class SessionStore:
 
         lease = self._try_acquire_session_runtime_lease(session_id)
         if lease is None:
-            raise SessionStorageError(
-                f"session {session_id!r} is active in another Ash process"
-            )
+            raise SessionRuntimeBusyError(session_id)
         return lease
 
     def _try_acquire_session_runtime_lease(

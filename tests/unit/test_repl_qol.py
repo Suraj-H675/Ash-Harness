@@ -866,6 +866,155 @@ async def test_import_uses_current_runtime_model_not_exported_model(
     assert store.load_session(imported_id).model == "ollama/test-model"
 
 
+@pytest.mark.parametrize("failure_phase", ["busy", "late", "before-save", "wrong-target"])
+def test_repl_import_reports_saved_session_only_if_the_old_prompt_is_still_valid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure_phase: str,
+) -> None:
+    pytest.importorskip("fcntl")
+
+    from ash import runtime
+    from ash.cli import main
+    from ash.core.loop import AshLoop
+    from ash.core.session import SessionRuntimeBusyError
+    from ash.providers.base import ProviderABC
+    from ash.ui.prompt import PromptInput
+
+    work = tmp_path / "workspace"
+    work.mkdir()
+    database = tmp_path / "db" / "sessions.db"
+    store = SessionStore(database)
+    original = store.create_session(str(work), model="lmstudio/local-fixture")
+    store.save_message(original.session_id, Message(
+        role="user", content="prior conversation", timestamp=datetime.now(timezone.utc),
+    ))
+    source = work / "import.jsonl"
+    source.write_text(
+        '{"schema_version":1,"type":"session","title":"Synthetic import"}\n'
+        '{"schema_version":1,"type":"message","role":"user",'
+        '"content":"detached transcript","timestamp":"2026-12-01T00:00:00+00:00"}\n',
+        encoding="utf-8",
+    )
+    observed: list[tuple[str, str]] = []
+    commands = iter(("/import import.jsonl", "/settings", "/exit"))
+    imported_ids: list[str] = []
+    leases = []
+    runtimes: list[runtime.RuntimeComponents] = []
+
+    class InertProvider(ProviderABC):
+        provider_family = "lmstudio"
+        model_name = "local-fixture"
+
+        def count_tokens(self, text: str) -> int:
+            return len(text)
+
+        def stream_chat(self, *_args: object, **_kwargs: object):
+            pytest.fail("offline import fixture must not invoke a model")
+
+    build_runtime = runtime.build_runtime
+    import_session = SessionStore.import_session_jsonl
+    start_session = AshLoop.start_session
+
+    def build_inert_runtime(config, ui, *, session_store, **_kwargs):
+        components = build_runtime(
+            config, ui, provider=InertProvider(), session_store=session_store,
+            runtime_capability_profile=runtime.RuntimeCapabilityProfile.TURN_ONLY,
+            run_maintenance=False,
+        )
+        runtimes.append(components)
+        return components
+
+    def import_then_hold(self, *args, **kwargs):
+        if failure_phase == "before-save":
+            raise SessionRuntimeBusyError(original.session_id)
+        imported = import_session(self, *args, **kwargs)
+        imported_ids.append(imported.session_id)
+        # The real import transaction has returned. A separately opened store
+        # holds the target lease before the actual REPL tries to activate it.
+        if failure_phase == "busy":
+            leases.append(store.acquire_session_runtime_lease(imported.session_id))
+        return imported
+
+    async def start_then_fail(self, session_id=None, **kwargs):
+        if failure_phase == "wrong-target" and session_id in imported_ids:
+            raise SessionRuntimeBusyError(original.session_id)
+        activated = await start_session(self, session_id, **kwargs)
+        if failure_phase == "late" and session_id in imported_ids:
+            raise SessionRuntimeBusyError(session_id)
+        return activated
+
+    async def scripted_read(self: PromptInput, *_args, **_kwargs) -> str:
+        current = runtimes[0].loop.current_session
+        assert current is not None
+        command = next(commands)
+        observed.append((command, current.session_id))
+        return command
+
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(work))
+    monkeypatch.setenv("ASH_MODEL", "lmstudio/local-fixture")
+    monkeypatch.setenv("ASH_SCREEN_READER_MODE", "true")
+    monkeypatch.setattr(runtime, "build_runtime", build_inert_runtime)
+    monkeypatch.setattr(SessionStore, "import_session_jsonl", import_then_hold)
+    monkeypatch.setattr(AshLoop, "start_session", start_then_fail)
+    monkeypatch.setattr(PromptInput, "read", scripted_read)
+    failure = None
+    status = None
+    try:
+        status = main(["--db-directory", str(database.parent), "--resume", original.session_id])
+    except SessionStorageError as exc:
+        failure = exc
+    finally:
+        for lease in leases:
+            lease.close()
+
+    output = capsys.readouterr()
+    assert "is active in another Ash process" in output.err
+    assert "Imported and resumed chat." not in output.out
+    assert failure is None, f"unclassified import outcome: {failure}"
+    assert observed[0] == ("/import import.jsonl", original.session_id)
+    if failure_phase != "busy":
+        assert "then retry the operation." in output.err
+    if failure_phase == "before-save":
+        assert not imported_ids
+        assert [s.session_id for s in store.list_sessions(project_path=str(work))] == [
+            original.session_id,
+        ]
+        assert status == 1 and len(observed) == 1
+        assert "The transcript is already imported" not in output.err
+        return
+
+    assert len(imported_ids) == 1
+    saved_id = imported_ids[0]
+    assert set(s.session_id for s in store.list_sessions(project_path=str(work))) == {
+        original.session_id, saved_id,
+    }
+    saved = store.load_session(saved_id)
+    assert saved.parent_session_id is None
+    assert [m.content for m in saved.messages] == ["detached transcript"]
+    assert [m.content for m in store.load_session(original.session_id).messages] == [
+        "prior conversation",
+    ]
+    if failure_phase != "busy":
+        assert status == 1 and observed == [("/import import.jsonl", original.session_id)]
+        assert f"/resume {saved_id}" not in output.err
+        assert "The transcript is already imported" not in output.err
+        return
+    assert status == 0 and observed == [
+        ("/import import.jsonl", original.session_id),
+        ("/settings", original.session_id),
+        ("/exit", original.session_id),
+    ]
+    assert output.err.count(f"/resume {saved_id}") == 1
+    assert "The transcript is already imported" in output.err
+    assert "Do not run /import again." in output.err
+    assert "retry the operation" not in output.err
+    assert "Active runtime settings:" in output.out
+
+
 @pytest.mark.asyncio
 async def test_repeated_import_in_skill_excluded_session_never_reads_or_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,

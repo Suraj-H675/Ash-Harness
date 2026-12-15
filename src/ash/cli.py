@@ -1208,7 +1208,7 @@ async def _handle_browser_command(
 
 
 async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
-    from ash.core.session import SessionStorageError
+    from ash.core.session import SessionRuntimeBusyError, SessionStorageError
     from ash.providers.base import ClosedProviderCandidateRejection
     from ash.ui.terminal import TerminalUI
     from ash.commands.custom_commands import CommandSource, CustomCommandCatalog
@@ -2577,6 +2577,9 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                         file=sys.stderr, flush=True,
                     )
                     continue
+                imported = None
+                prior_session = loop.current_session
+                prior_provider = loop.provider
                 try:
                     input_path = loop.safety_guard.validate_path(arguments[0])
                     imported = loop.session_store.import_session_jsonl(
@@ -2590,6 +2593,23 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     )
                     session = await loop.start_session(imported.session_id)
                     _sync_repl_model_config(config, loop)
+                except SessionRuntimeBusyError as exc:
+                    if (
+                        imported is None
+                        or exc.session_id != imported.session_id
+                        or loop.current_session is not prior_session
+                        or loop.provider is not prior_provider
+                    ):
+                        raise
+                    print(
+                        "The transcript is already imported, but its session is "
+                        "active in another Ash process.\n"
+                        f"When it is available, use /resume {imported.session_id}. "
+                        "Do not run /import again.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 except (OSError, ValueError) as exc:
                     _print_classified_error(exc)
                     continue
