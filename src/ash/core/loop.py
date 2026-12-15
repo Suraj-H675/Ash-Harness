@@ -8352,7 +8352,13 @@ class AshLoop:
             self._emit_recovered_tool_events(self.recovery_summary)
         except Exception as exc:  # noqa: BLE001 - preserve cancellation semantics
             _log.warning("cancel recovery failed for {}: {}", current_turn_id, exc)
-            self.session_store.interrupt_turn(current_turn_id)
+            try:
+                self.session_store.interrupt_turn(current_turn_id)
+            except Exception:  # noqa: BLE001 - journal failure cannot replace cancellation
+                _log.warning(
+                    "Could not persist interrupted status for cancelled turn {}",
+                    current_turn_id,
+                )
 
     async def _execute_tool_in_standalone_turn(
         self,

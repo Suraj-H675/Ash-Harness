@@ -15249,3 +15249,80 @@ async def test_model_patch_preflight_witness_respects_effect_boundaries(tmp_path
         assert not store.verify_audit_log(session.session_id)
     finally:
         await loop.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_interrupt_write", [False, True])
+async def test_direct_cancellation_survives_recovery_and_interrupt_write_failure(
+    tmp_path, monkeypatch, capsys, fail_interrupt_write,
+):
+    from ash.core import checkpoints
+
+    store = SessionStore(tmp_path / "direct-cancel-journal.db")
+    loop = AshLoop(
+        store,
+        MustNotRunProvider(),
+        SafetyGuard(project_root=tmp_path),
+        EventUI(),
+        tmp_path,
+    )
+    entered_before_dispatch = asyncio.Event()
+    cancel_task = None
+    fallback_turns = []
+    try:
+        session = await loop.start_session()
+        previous_context = loop.turn_context
+
+        async def pause_before_dispatch(*args, **kwargs):
+            entered_before_dispatch.set()
+            await asyncio.Event().wait()
+            raise AssertionError("cancelled synthetic tool must never dispatch")
+
+        monkeypatch.setattr(loop, "_execute_tool_calls", pause_before_dispatch)
+        cancel_task = asyncio.create_task(
+            loop.execute_tool("read_file", {"file_path": "synthetic.txt"})
+        )
+        await asyncio.wait_for(entered_before_dispatch.wait(), timeout=2)
+        [row] = store.started_turns(session.session_id)
+        active_row = row["turn_id"]
+
+        def fail_recovery(*args, **kwargs):
+            raise OSError("Synthetic cancellation recovery write failed")
+
+        original_interrupt = store.interrupt_turn
+
+        def interrupt(turn_id):
+            fallback_turns.append(turn_id)
+            if fail_interrupt_write:
+                raise OSError("Synthetic cancellation fallback write failed")
+            original_interrupt(turn_id)
+
+        monkeypatch.setattr(checkpoints, "recover_interrupted_turns", fail_recovery)
+        monkeypatch.setattr(store, "interrupt_turn", interrupt)
+        cancel_task.cancel("synthetic direct cancellation")
+
+        with pytest.raises(asyncio.CancelledError, match="synthetic direct cancellation"):
+            await cancel_task
+        assert fallback_turns == [active_row]
+        warnings = capsys.readouterr().err
+        assert ("Could not persist interrupted status" in warnings) is fail_interrupt_write
+        assert "Synthetic cancellation fallback write failed" not in warnings
+        assert loop.is_turn_running is False
+        assert loop.turn_context is previous_context
+        assert store.load_session(session.session_id).tool_calls == []
+        assert store.list_audit_logs(session.session_id) == []
+        with get_db_connection(store.db_path) as conn:
+            [outcome] = conn.execute(
+                "SELECT status FROM turn_journal WHERE turn_id = ?", (active_row,),
+            ).fetchall()
+        assert outcome["status"] == (
+            "started" if fail_interrupt_write else "interrupted"
+        )
+        lease = store.acquire_session_runtime_lease(session.session_id)
+        lease.close()
+    finally:
+        if cancel_task is not None:
+            if not cancel_task.done():
+                cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+        await loop.aclose()
