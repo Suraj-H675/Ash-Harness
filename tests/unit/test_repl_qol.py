@@ -1900,6 +1900,96 @@ async def test_tree_read_failure_keeps_the_active_branch_usable(
     assert store.session_tree(child.session_id) == initial_lineage
 
 
+def test_session_search_read_failure_keeps_the_active_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import asyncio
+    from contextlib import closing
+
+    database = tmp_path / "db" / "sessions.db"
+    store = SessionStore(database)
+    active = store.create_session(str(tmp_path), model="ollama/test-model")
+    target = store.create_session(str(tmp_path), model="ollama/test-model")
+    foreign_project = tmp_path / "other-project"
+    foreign_project.mkdir()
+    foreign = store.create_session(str(foreign_project), model="ollama/test-model")
+    now = datetime.now(timezone.utc)
+    for session, content in (
+        (active, "retained active transcript"),
+        (target, "needle local match"),
+        (foreign, "needle foreign match"),
+    ):
+        store.save_message(
+            session.session_id,
+            Message(role="user", content=content, timestamp=now),
+        )
+    active = store.load_session(active.session_id)
+    initial_hits = store.search_session_messages(project_path=tmp_path, query="needle")
+    assert [hit.session_id for hit in initial_hits] == [target.session_id]
+    hit_id = initial_hits[0].message_id
+    with closing(get_db_connection(database)) as connection:
+        original_timestamp = connection.execute(
+            "SELECT timestamp FROM messages WHERE message_id = ?", (hit_id,),
+        ).fetchone()["timestamp"]
+
+    def set_timestamp(value: str) -> None:
+        with closing(get_db_connection(database)) as connection, connection:
+            connection.execute(
+                "UPDATE messages SET timestamp = ? WHERE message_id = ?",
+                (value, hit_id),
+            )
+
+    observed_failure = []
+    session_loads: list = []
+    turn_inputs: list[str] = []
+
+    def inputs():
+        # Make the same-project indexed hit undecodable after the active
+        # conversation has loaded. The database file itself stays in place.
+        set_timestamp("invalid-synthetic-timestamp")
+        try:
+            yield "/sessions search needle"
+            observed_failure.append(capsys.readouterr())
+        finally:
+            set_timestamp(original_timestamp)
+        yield from ("/sessions search needle", "/settings", "/exit")
+
+    commands = inputs()
+    try:
+        result = asyncio.run(
+            _run_repl(
+                tmp_path,
+                monkeypatch,
+                commands,
+                session_store=store,
+                current_session=active,
+                session_loads=session_loads,
+                turn_inputs=turn_inputs,
+            )
+        )
+    finally:
+        commands.close()
+
+    assert result == 0
+    assert len(observed_failure) == 1
+    assert "stored data is invalid" in observed_failure[0].err
+    assert "ash storage check" in observed_failure[0].err
+    assert "No matching session messages." not in observed_failure[0].out
+    assert "needle local match" not in observed_failure[0].out
+    output = capsys.readouterr()
+    assert not output.err
+    assert output.out.count("needle local match") == 1
+    assert target.session_id in output.out
+    assert "needle foreign match" not in output.out
+    assert foreign.session_id not in output.out
+    assert "Active runtime settings:" in output.out
+    assert session_loads == [(active.session_id, ["retained active transcript"])]
+    assert not turn_inputs
+    assert store.search_session_messages(project_path=tmp_path, query="needle") == initial_hits
+
+
 @pytest.mark.parametrize("fallback", [False, True], ids=["anchored", "fallback"])
 def test_repl_export_storage_error_keeps_prompt_and_old_artifact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

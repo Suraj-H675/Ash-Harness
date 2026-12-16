@@ -2053,6 +2053,9 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     except ValueError as exc:
                         print(f"Error: {exc}", file=sys.stderr)
                         continue
+                    except SessionStorageError as exc:
+                        _print_classified_error(exc)
+                        continue
                     print(render_session_search_hits(session_hits), flush=True)
                     continue
                 query = " ".join(arguments)
