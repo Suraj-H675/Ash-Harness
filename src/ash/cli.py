@@ -2180,9 +2180,13 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                         from ash.ui.picker import FilterPicker, PickerOption
 
                         parent_id = loop.current_session.session_id
-                        revision, points = await asyncio.to_thread(
-                            loop.session_store.recovery_points, parent_id,
-                        )
+                        try:
+                            revision, points = await asyncio.to_thread(
+                                loop.session_store.recovery_points, parent_id,
+                            )
+                        except SessionStorageError as exc:
+                            _print_classified_error(exc)
+                            continue
                         if not points or not prompt_input.supports_full_screen_ui:
                             print(render_recovery_points(points), flush=True)
                             continue
@@ -2450,7 +2454,7 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                         _, points = await asyncio.to_thread(
                             loop.session_store.recovery_points, loop.current_session.session_id,
                         )
-                    except (KeyError, ValueError) as exc:
+                    except (KeyError, ValueError, SessionStorageError) as exc:
                         _print_classified_error(exc)
                         continue
                     print(render_recovery_points(points), flush=True)

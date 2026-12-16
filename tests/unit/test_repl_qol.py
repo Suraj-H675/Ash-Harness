@@ -2038,6 +2038,77 @@ async def test_diff_is_local_read_only_and_reports_scope(
     assert r"change \x1b[31m" in captured.out
     assert "Usage: /diff" in captured.err
 
+@pytest.mark.parametrize("command", ["/rewind", "/fork --task"])
+def test_recovery_preview_read_failure_keeps_the_session_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    import asyncio
+
+    database = tmp_path / "db" / "sessions.db"
+    store = SessionStore(database)
+    original = store.create_session(str(tmp_path), model="ollama/test-model")
+    now = datetime.now(timezone.utc)
+    for role, content in (("user", "Inspect offline fixture"), ("assistant", "Completed")):
+        store.save_message(
+            original.session_id, Message(role=role, content=content, timestamp=now),
+            turn_id="synthetic-turn",
+        )
+    session = store.load_session(original.session_id)
+    initial_preview = store.recovery_points(session.session_id)
+    initial_bytes = database.read_bytes()
+    parked = database.with_name("sessions-unavailable.db")
+    session_loads: list = []
+    turn_inputs: list[str] = []
+
+    def inputs():
+        # Fail one preview without modifying the already-loaded conversation.
+        database.rename(parked)
+        try:
+            yield command
+        finally:
+            parked.rename(database)
+        yield from (command, "/settings", "/exit")
+
+    async def read_preview_inline(function, *args):
+        # Exercise the real SQLite read and command boundary without depending
+        # on worker scheduling: this test is about handling the read error.
+        assert function == store.recovery_points
+        return function(*args)
+
+    monkeypatch.setattr(asyncio, "to_thread", read_preview_inline)
+    commands = inputs()
+    try:
+        result = asyncio.run(
+            _run_repl(
+                tmp_path,
+                monkeypatch,
+                commands,
+                session_store=store,
+                current_session=session,
+                session_loads=session_loads,
+                turn_inputs=turn_inputs,
+            )
+        )
+    finally:
+        commands.close()
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert output.err.count("session database file identity changed") == 1
+    assert "ash storage check" in output.err
+    assert output.out.count("0  Inspect offline fixture") == 1
+    assert "No eligible task boundaries found." not in output.out
+    assert "Active runtime settings:" in output.out
+    assert session_loads == [(session.session_id, ["Inspect offline fixture", "Completed"])]
+    assert not turn_inputs
+    assert store.recovery_points(session.session_id) == initial_preview
+    assert len(store.list_sessions(project_path=str(tmp_path))) == 1
+    assert database.read_bytes() == initial_bytes
+
+
 @pytest.mark.asyncio
 async def test_recovery_listing_is_read_only_and_redacted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
