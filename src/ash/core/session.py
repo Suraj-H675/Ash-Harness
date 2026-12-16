@@ -1397,6 +1397,20 @@ def _invalid_stored_data_error(db_path: str | Path) -> SessionStorageError:
     )
 
 
+def _recorded_patch_dry_run(arguments_json: str) -> bool | None:
+    """Interpret recorded patch arguments exactly as the built-in tool does."""
+
+    from ash.tools.patch import ApplyPatchArgs
+
+    try:
+        arguments = json.loads(arguments_json)
+        if not isinstance(arguments, dict):
+            return None
+        return ApplyPatchArgs.model_validate(arguments).dry_run
+    except (TypeError, ValueError):
+        return None
+
+
 def normalize_project_path(project_path: str | Path) -> str:
     """Return the stable platform-aware identity used for session scoping."""
 
@@ -7585,16 +7599,13 @@ class SessionStore:
                     return None
                 if not isinstance(arguments, dict):
                     return None
-                patch_dry_run = False
+                patch_dry_run: bool | None = False
                 if name == "apply_patch":
                     # Match the built-in tool's argument semantics, including
                     # accepted boolean coercions. A successful validation-only
                     # patch is not evidence of a workspace edit.
-                    from ash.tools.patch import ApplyPatchArgs
-
-                    try:
-                        patch_dry_run = ApplyPatchArgs.model_validate(arguments).dry_run
-                    except ValueError:
+                    patch_dry_run = _recorded_patch_dry_run(row["arguments_json"])
+                    if patch_dry_run is None:
                         return None
                 if name in AUTOMATIC_CONTEXT_FILE_EDIT_TOOLS and not patch_dry_run:
                     last_edit_index = index
@@ -7623,7 +7634,7 @@ class SessionStore:
             return turn_id, actions
 
     def auto_commit_verification_blocker(
-        self, session_id: str, turn_id: str,
+        self, session_id: str, turn_id: str, *, _owner_required_check: bool = False,
     ) -> str | None:
         """Fail closed on uncertain edits and unresolved post-edit checks.
 
@@ -7642,11 +7653,12 @@ class SessionStore:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT tool_name, "
-                "CASE WHEN tool_name = 'run_command' THEN arguments_json "
+                "CASE WHEN tool_name = 'run_command' "
+                "OR (? AND tool_name = 'apply_patch') THEN arguments_json "
                 "ELSE NULL END AS arguments_json, approved, dispatched, "
                 "executed, success, exit_code, error FROM tool_calls "
                 "WHERE session_id = ? AND turn_id = ? ORDER BY rowid LIMIT 1025",
-                (session_id, turn_id),
+                (int(_owner_required_check), session_id, turn_id),
             ).fetchall()
         if not rows or len(rows) > 1024:
             return "verification history is missing or exceeds the safe review limit"
@@ -7674,6 +7686,12 @@ class SessionStore:
                 and row["success"] == 1
                 and row["error"] is None
             ):
+                if _owner_required_check and name == "apply_patch":
+                    dry_run = _recorded_patch_dry_run(row["arguments_json"])
+                    if dry_run is None:
+                        return "a patch result has incomplete evidence"
+                    if dry_run:
+                        continue
                 edited = True
                 # A later edit can invalidate a previously passing recheck.
                 # Every command that failed on an edited version must be
@@ -7787,7 +7805,13 @@ class SessionStore:
                 ):
                     return None
                 if name in editing:
-                    edited += 1
+                    dry_run: bool | None = False
+                    if name == "apply_patch":
+                        dry_run = _recorded_patch_dry_run(row["arguments_json"])
+                        if dry_run is None:
+                            return None
+                    if not dry_run:
+                        edited += 1
                 if index == len(calls) - 1:
                     if (
                         name != "run_command" or edited == 0
@@ -7879,6 +7903,12 @@ class SessionStore:
             if name in editing:
                 if row["success"] != 1 or row["error"] is not None:
                     return False
+                if name == "apply_patch":
+                    dry_run = _recorded_patch_dry_run(row["arguments_json"])
+                    if dry_run is None:
+                        return False
+                    if dry_run:
+                        continue
                 edited = True
                 checked = False
             elif name == "run_command":
@@ -7906,8 +7936,10 @@ class SessionStore:
                     )
             elif row["success"] != 1 or row["error"] is not None:
                 return False
+        # Apply the same edit classification to the exact-recheck blocker.
+        # Standalone auto-commit keeps its existing conservative policy.
         return edited and checked and self.auto_commit_verification_blocker(
-            session_id, turn_id
+            session_id, turn_id, _owner_required_check=True,
         ) is None
 
     def install_native_context_checkpoint(

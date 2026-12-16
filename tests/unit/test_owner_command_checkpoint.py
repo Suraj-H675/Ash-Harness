@@ -403,6 +403,89 @@ def test_required_check_durable_evidence_rejects_unsafe_or_stale_proof(
     ) is expected
 
 
+@pytest.mark.parametrize(
+    "case, expected_checkpoint, expected_required",
+    [
+        ("dry_run_only", None, False),
+        ("coerced_dry_run_only", None, False),
+        ("invalid_dry_run_flag", None, False),
+        ("real_apply", 1, True),
+        ("default_applies", 1, True),
+        ("edit_then_dry_run", 1, True),
+        ("dry_run_after_verification", None, True),
+        ("real_apply_after_verification", None, False),
+        ("invalid_patch_after_verification", None, False),
+        ("failed_rechecked_then_dry_run", None, True),
+        ("cancelled_check", None, False),
+        ("cancelled_validation_then_check", None, False),
+    ],
+)
+def test_owner_verification_distinguishes_patch_validation_from_edits(
+    tmp_path: Path,
+    case: str,
+    expected_checkpoint: int | None,
+    expected_required: bool,
+) -> None:
+    # Only journal synthetic outcomes. Neither apply_patch nor the command runs.
+    store = SessionStore(tmp_path / "verification-receipts.db")
+    session = store.create_session(str(tmp_path))
+    turn_id = "verification-receipt"
+    store.start_turn(session.session_id, turn_id, "Verify real changes")
+    edit = ("replace_file_content", {"file_path": "fixture.py"}, True, None)
+    check = ("run_command", {"command_line": COMMAND}, True, 0)
+    patch = {"patch": "synthetic patch text", "dry_run": True}
+    dry_run = ("apply_patch", patch, True, None)
+
+    if case == "coerced_dry_run_only":
+        actions = [("apply_patch", {**patch, "dry_run": "true"}, True, None), check]
+    elif case == "invalid_dry_run_flag":
+        actions = [("apply_patch", {**patch, "dry_run": "invalid"}, True, None), check]
+    elif case == "real_apply":
+        actions = [("apply_patch", {**patch, "dry_run": False}, True, None), check]
+    elif case == "default_applies":
+        actions = [("apply_patch", {"patch": patch["patch"]}, True, None), check]
+    elif case == "edit_then_dry_run":
+        actions = [edit, dry_run, check]
+    elif case == "dry_run_after_verification":
+        actions = [edit, check, dry_run]
+    elif case == "real_apply_after_verification":
+        actions = [edit, check, ("apply_patch", {**patch, "dry_run": False}, True, None)]
+    elif case == "invalid_patch_after_verification":
+        actions = [edit, check, ("apply_patch", {"dry_run": True}, True, None)]
+    elif case == "failed_rechecked_then_dry_run":
+        actions = [edit, ("run_command", {"command_line": COMMAND}, False, 1), check, dry_run]
+    elif case == "cancelled_check":
+        actions = [edit, ("run_command", {"command_line": COMMAND}, None, None)]
+    elif case == "cancelled_validation_then_check":
+        actions = [edit, ("apply_patch", patch, None, None), check]
+    else:
+        assert case == "dry_run_only"
+        actions = [dry_run, check]
+
+    for idx, (name, arguments, success, exit_code) in enumerate(actions):
+        store.save_tool_call(
+            session.session_id,
+            ToolCallRecord(
+                call_id=f"verification-{idx}", tool_name=name, arguments=arguments,
+                approved=True, dispatched=True, executed=success is not None,
+                success=success, exit_code=exit_code, timestamp=datetime.now(timezone.utc),
+            ),
+            turn_id=turn_id,
+        )
+    early_receipt = store.owner_command_checkpoint_evidence(
+        session.session_id, turn_id, expected_project_path=tmp_path, command_line=COMMAND,
+    )
+    store.complete_turn(turn_id)
+    required_receipt = store.required_check_command_succeeded(
+        session.session_id, expected_project_path=tmp_path, command_line=COMMAND,
+    )
+    assert (early_receipt, required_receipt) == (expected_checkpoint, expected_required)
+    if case == "failed_rechecked_then_dry_run":
+        assert store.auto_commit_verification_blocker(session.session_id, turn_id) == (
+            "a post-edit command failed without a successful exact recheck"
+        )
+
+
 @pytest.mark.parametrize("exit_code,accepted", [(0, True), (1, False), (None, False)])
 def test_optional_owner_checkpoint_requires_confirmed_zero_exit_status(
     tmp_path: Path, exit_code: int | None, accepted: bool,
