@@ -31,6 +31,26 @@ if TYPE_CHECKING:
     from ash.ui.terminal import TerminalUI
 
 
+async def _wait_for_owned_cleanup(task: asyncio.Future[Any]) -> None:
+    """Settle an owned task without forwarding cancellation from its waiter."""
+
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError as cancellation:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            cleanup_error = task.exception()
+            if cleanup_error is not None:
+                raise cancellation from cleanup_error
+        raise
+
+
 class InteractiveTurnController:
     """Run one turn while multiplexing one terminal reader safely."""
 
@@ -103,6 +123,8 @@ class InteractiveTurnController:
         if direct_interactive_input:
             run_turn_options["direct_interactive_input"] = True
         turn = asyncio.create_task(self.loop.run_turn(user_input, **run_turn_options))
+        first_cancellation: asyncio.CancelledError | None = None
+        approval_idle: asyncio.Task[bool] | None = None
         try:
             while not turn.done():
                 if self._pending_approval_inputs:
@@ -115,17 +137,16 @@ class InteractiveTurnController:
                     }
                     if interrupt_wait is not None:
                         pending_approval_tasks.add(interrupt_wait)
-                    try:
-                        done, _ = await asyncio.wait(
-                            pending_approval_tasks,
-                            return_when=asyncio.FIRST_COMPLETED,
+                    done, _ = await asyncio.wait(
+                        pending_approval_tasks,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not approval_idle.done():
+                        approval_idle.cancel()
+                        await _wait_for_owned_cleanup(
+                            asyncio.gather(approval_idle, return_exceptions=True)
                         )
-                    finally:
-                        if not approval_idle.done():
-                            approval_idle.cancel()
-                            await asyncio.gather(
-                                approval_idle, return_exceptions=True
-                            )
+                    approval_idle = None
                     if interrupt_wait is not None and interrupt_wait in done:
                         await self._cancel_steering_read()
                         await self._cancel_turn(turn)
@@ -189,20 +210,32 @@ class InteractiveTurnController:
                 message = f"Ash finished: {response}"
             self._notify(NotificationEvent.TURN_COMPLETE, message)
             return response
+        except asyncio.CancelledError as exc:
+            first_cancellation = exc
+            raise
         finally:
-            await self._cancel_steering_read()
-            self._approval_preempted_steering = None
-            if not turn.done():
-                await self._cancel_turn(turn)
-            if interrupt_wait is not None and not interrupt_wait.done():
-                interrupt_wait.cancel()
-                await asyncio.gather(interrupt_wait, return_exceptions=True)
-            if signal_handler_installed:
-                signal.signal(signal.SIGINT, previous_sigint)
-            self.loop.on_tool_approval = previous_approval
-            self.loop.on_plan_approval = previous_plan_approval
-            if callable(set_foreground_broker):
-                set_foreground_broker(previous_foreground_broker)
+            cleanup = asyncio.create_task(
+                self._finish_turn_input(turn, interrupt_wait, approval_idle),
+                name="ash-turn-input-cleanup",
+            )
+            try:
+                await _wait_for_owned_cleanup(cleanup)
+            except (Exception, asyncio.CancelledError) as exc:
+                if first_cancellation is None:
+                    raise
+                cleanup_error = exc.__cause__ if isinstance(exc, asyncio.CancelledError) else exc
+                if cleanup_error is not None and cleanup_error is not first_cancellation:
+                    if first_cancellation.__cause__ is None:
+                        first_cancellation.__cause__ = cleanup_error
+                    else:
+                        first_cancellation.add_note("Terminal input cleanup also failed.")
+            finally:
+                if signal_handler_installed:
+                    signal.signal(signal.SIGINT, previous_sigint)
+                self.loop.on_tool_approval = previous_approval
+                self.loop.on_plan_approval = previous_plan_approval
+                if callable(set_foreground_broker):
+                    set_foreground_broker(previous_foreground_broker)
 
     async def review_mcp_sampling(
         self, server: str, stage: str, payload: dict[str, Any]
@@ -730,25 +763,42 @@ class InteractiveTurnController:
         if approval_preemption:
             self._approval_preempted_steering = task
         task.cancel()
-        drain = asyncio.gather(task, return_exceptions=True)
+        await _wait_for_owned_cleanup(asyncio.gather(task, return_exceptions=True))
+
+    async def _finish_turn_input(
+        self,
+        turn: asyncio.Task[str],
+        interrupt_wait: asyncio.Task[bool] | None,
+        approval_idle: asyncio.Task[bool] | None,
+    ) -> None:
         try:
-            await asyncio.shield(drain)
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if current is None or not current.cancelling():
-                return
-            while not drain.done():
-                try:
-                    await asyncio.shield(drain)
-                except asyncio.CancelledError:
-                    continue
-            raise
+            await self._cancel_steering_read()
+        finally:
+            self._approval_preempted_steering = None
+            try:
+                if not turn.done():
+                    await self._cancel_turn(turn)
+            finally:
+                waiters = [
+                    waiter for waiter in (interrupt_wait, approval_idle)
+                    if waiter is not None and not waiter.done()
+                ]
+                for waiter in waiters:
+                    waiter.cancel()
+                if waiters:
+                    await asyncio.gather(*waiters, return_exceptions=True)
 
     async def _cancel_turn(self, turn: asyncio.Task[str]) -> None:
         if not turn.done():
             turn.cancel()
-        await asyncio.gather(turn, return_exceptions=True)
-        self.write_status(_cancellation_recovery_status(self.loop))
+
+        async def drain_and_report() -> None:
+            await asyncio.gather(turn, return_exceptions=True)
+            self.write_status(_cancellation_recovery_status(self.loop))
+
+        await _wait_for_owned_cleanup(
+            asyncio.create_task(drain_and_report(), name="ash-cancelled-turn-drain")
+        )
 
 
 def _cancellation_recovery_status(loop: AshLoop) -> str:

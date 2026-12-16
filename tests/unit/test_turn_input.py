@@ -362,6 +362,154 @@ async def test_external_controller_cancellation_is_propagated(
     assert statuses == ["Turn cancelled."]
 
 
+@pytest.mark.parametrize("cleanup_owner, fail_reporting", [
+    ("steering", False),
+    ("turn", False),
+    ("requested", False),
+    ("approval", False),
+    ("turn", True),
+    ("requested", True),
+])
+@pytest.mark.asyncio
+async def test_external_cancel_during_cleanup_drains_turn_and_restores_input_owners(
+    cleanup_owner: str,
+    fail_reporting: bool,
+) -> None:
+    steering_started = asyncio.Event()
+    turn_started = asyncio.Event()
+    approval_started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    request_cancel = asyncio.Event()
+    steering_done = asyncio.Event()
+    turn_done = asyncio.Event()
+    approval_done = asyncio.Event()
+    owned_turn: asyncio.Task | None = None
+    statuses: list[str] = []
+
+    async def approval(*_args) -> bool:
+        return False
+
+    spawn_agent = SimpleNamespace(foreground_approval_broker=approval)
+
+    def set_broker(broker):
+        spawn_agent.foreground_approval_broker = broker
+
+    spawn_agent.set_foreground_approval_broker = set_broker
+
+    class CleanupPrompt(RoutedPrompt):
+        async def read(self, prompt: str = "> ", *, context: str = "") -> str:
+            assert prompt == "steer> "
+            steering_started.set()
+            try:
+                if cleanup_owner == "requested":
+                    await request_cancel.wait()
+                    return "/cancel"
+                await asyncio.Event().wait()
+            finally:
+                if cleanup_owner == "steering":
+                    cleanup_started.set()
+                    await release_cleanup.wait()
+                steering_done.set()
+            raise AssertionError("synthetic steering input must not return")
+
+    async def run_turn(_user_input, **_kwargs) -> str:
+        nonlocal owned_turn
+        owned_turn = asyncio.current_task()
+        turn_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            if cleanup_owner in {"turn", "requested"}:
+                cleanup_started.set()
+                await release_cleanup.wait()
+            turn_done.set()
+        raise AssertionError("synthetic turn must not return")
+
+    loop = SimpleNamespace(
+        on_tool_approval=approval,
+        on_plan_approval=approval,
+        tools={"spawn_agent": spawn_agent},
+        recovery_summary=None,
+        run_turn=run_turn,
+    )
+    def write_status(message: str) -> None:
+        statuses.append(message)
+        if fail_reporting:
+            raise BrokenPipeError("synthetic closed status output")
+
+    controller = InteractiveTurnController(
+        loop, CleanupPrompt(), make_ui(), write_status=write_status,  # type: ignore[arg-type]
+    )
+
+    if cleanup_owner == "approval":
+        async def wait_for_approval_idle() -> bool:
+            approval_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await release_cleanup.wait()
+                approval_done.set()
+            raise AssertionError("synthetic approval wait must not return")
+
+        controller._pending_approval_inputs = 1
+        controller._approval_inputs_idle = SimpleNamespace(
+            wait=wait_for_approval_idle
+        )  # type: ignore[assignment]
+
+    task = asyncio.create_task(controller.run("synthetic offline turn"))
+    try:
+        await asyncio.wait_for(turn_started.wait(), timeout=2)
+        input_started = approval_started if cleanup_owner == "approval" else steering_started
+        await asyncio.wait_for(input_started.wait(), timeout=2)
+        if cleanup_owner == "requested":
+            request_cancel.set()
+        else:
+            task.cancel("external stop")
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+        task.cancel("external stop" if cleanup_owner == "requested" else "repeated stop")
+        await asyncio.sleep(0)
+        release_cleanup.set()
+
+        with pytest.raises(asyncio.CancelledError) as cancellation:
+            await asyncio.wait_for(task, timeout=2)
+        input_done = approval_done if cleanup_owner == "approval" else steering_done
+        assert input_done.is_set()
+        assert turn_done.is_set()
+        assert owned_turn is not None and owned_turn.done()
+        assert loop.on_tool_approval is approval
+        assert loop.on_plan_approval is approval
+        assert spawn_agent.foreground_approval_broker is approval
+        assert str(cancellation.value) == "external stop"
+        assert statuses == ["Turn cancelled."]
+        if fail_reporting:
+            assert isinstance(cancellation.value.__cause__, BrokenPipeError)
+    finally:
+        release_cleanup.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if owned_turn is not None and not owned_turn.done():
+            owned_turn.cancel()
+            await asyncio.gather(owned_turn, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_status_failure_is_visible_without_external_cancel() -> None:
+    def write_status(_message: str) -> None:
+        raise BrokenPipeError("synthetic closed status output")
+
+    controller = InteractiveTurnController(
+        SimpleNamespace(recovery_summary=None), RoutedPrompt(), make_ui(),  # type: ignore[arg-type]
+        write_status=write_status,
+    )
+    turn = asyncio.create_task(asyncio.Event().wait())
+    with pytest.raises(BrokenPipeError, match="synthetic closed status output"):
+        await controller._cancel_turn(turn)  # type: ignore[arg-type]
+    assert turn.cancelled()
+
+
 @pytest.mark.asyncio
 async def test_interactive_controller_cancels_linear_turn_on_sigint(
     tmp_path: Path,
