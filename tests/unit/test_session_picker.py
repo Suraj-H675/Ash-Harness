@@ -543,12 +543,14 @@ async def test_session_picker_repeated_enter_exits_only_once_during_search(
 async def test_session_picker_search_keeps_loop_live_and_escape_responsive() -> None:
     started = threading.Event()
     release = threading.Event()
+    search_finished = threading.Event()
     queries: list[str] = []
 
     def search_sessions(query: str) -> tuple[SessionSummary, ...]:
         queries.append(query)
         started.set()
-        release.wait(timeout=2)
+        release.wait(timeout=15)
+        search_finished.set()
         return ()
 
     with create_pipe_input() as pipe:
@@ -570,7 +572,10 @@ async def test_session_picker_search_keeps_loop_live_and_escape_responsive() -> 
             assert await asyncio.wait_for(heartbeat, 0.2)
 
             pipe.send_bytes(b"\x1b")
-            assert await asyncio.wait_for(pending, 1.0) is None
+            # Raw Escape may wait for terminal-sequence disambiguation. The
+            # behavior under test is exit before the blocked search returns.
+            assert await asyncio.wait_for(pending, 3) is None
+            assert not search_finished.is_set()
         finally:
             release.set()
 
