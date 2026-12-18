@@ -157,11 +157,17 @@ def test_permissions_cli_clear_handles_closed_input_and_interrupt(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
     monkeypatch.chdir(workspace)
-    set_tool_grant(workspace, "read_file", True)
+    assert main(["permissions", "deny", "read_file", "--json"]) == 0
+    capsys.readouterr()
+    before = load_permission_rules(workspace)
+    assert [rule.effect.value for rule in before] == ["deny"]
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
 
     def cancelled(prompt: str) -> str:
-        assert prompt == f"Clear persistent grants for {workspace.resolve()}? [y/N] "
+        assert prompt == (
+            f"Clear all saved user permission rules for {workspace.resolve()} "
+            "(allow, ask and deny)? Managed policy stays in place. [y/N] "
+        )
         raise response
 
     monkeypatch.setattr("builtins.input", cancelled)
@@ -173,7 +179,7 @@ def test_permissions_cli_clear_handles_closed_input_and_interrupt(
     output = capsys.readouterr()
     assert "Permission grant clear cancelled." in output.err
     assert "Traceback" not in output.out + output.err
-    assert load_tool_grants(workspace) == {"read_file"}
+    assert load_permission_rules(workspace) == before
 
 
 def test_permissions_cli_rejects_invalid_tool_name(

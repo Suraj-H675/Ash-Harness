@@ -121,6 +121,11 @@ ash permissions remove RULE_ID
 ash permissions clear --yes
 ```
 
+Clear removes all saved user rules for the current workspace, including allow,
+ask and deny rules. Managed policy stays in place. Inspect
+`ash permissions status` first, and use `--yes` only when you intend to skip the
+confirmation prompt.
+
 Command-prefix matching accepts only simple commands. Compound commands,
 redirection, substitution, and ambiguous quoting require exact approval so a
 prefix grant cannot hide an unrelated command.

@@ -5162,7 +5162,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 if not confirmed and not args.ci and sys.stdin.isatty():
                     try:
                         confirmed = _read_default_no_confirmation(
-                            f"Clear persistent grants for {workspace.resolve()}? [y/N] "
+                            f"Clear all saved user permission rules for {workspace.resolve()} "
+                            "(allow, ask and deny)? Managed policy stays in place. [y/N] "
                         )
                     except KeyboardInterrupt:
                         print(
