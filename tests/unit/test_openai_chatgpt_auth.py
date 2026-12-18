@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import socket
 import time
@@ -314,6 +315,259 @@ async def test_loopback_callback_rejects_duplicate_state_parameter() -> None:
             ),
             timeout_seconds=2,
         )
+
+
+class _InertCallbackFuture:
+    def __init__(self) -> None:
+        self.value = None
+        self.error = None
+
+    def done(self) -> bool:
+        return self.value is not None or self.error is not None
+
+    def set_result(self, value) -> None:
+        self.value = value
+
+    def set_exception(self, error) -> None:
+        self.error = error
+
+
+def _run_inert_callback(coroutine):
+    try:
+        with pytest.raises(StopIteration) as completed:
+            coroutine.send(None)
+        return completed.value.value
+    finally:
+        coroutine.close()
+
+
+def _inert_callback_transport(monkeypatch, request_for_url):
+    from ash.providers import openai_chatgpt_auth as auth
+
+    future = _InertCallbackFuture()
+    state = SimpleNamespace(handler=None, response=b"", closed=False, writer_closed=False)
+
+    async def read_request(_limit):
+        return state.request
+
+    def write(response):
+        state.response += response
+
+    async def drain():
+        return None
+
+    def close_writer():
+        state.writer_closed = True
+
+    async def wait_writer_closed():
+        assert state.writer_closed
+
+    def close_server():
+        state.closed = True
+
+    async def wait_server_closed():
+        assert state.closed
+
+    async def start_server(handler, *, host, port):
+        assert (host, port) == ("127.0.0.1", 0)
+        state.handler = handler
+        return SimpleNamespace(
+            sockets=(SimpleNamespace(getsockname=lambda: ("127.0.0.1", 41000)),),
+            close=close_server,
+            wait_closed=wait_server_closed,
+        )
+
+    async def to_thread(opener, url):
+        state.request = request_for_url(url)
+        if state.request is not None:
+            await state.handler(
+                SimpleNamespace(read=read_request),
+                SimpleNamespace(
+                    write=write,
+                    drain=drain,
+                    close=close_writer,
+                    wait_closed=wait_writer_closed,
+                ),
+            )
+        return opener(url)
+
+    async def wait_for(value, timeout):
+        assert timeout == (1 if value is future else 5)
+        if value is not future:
+            return await value
+        if future.error is not None:
+            raise future.error
+        if not future.done():
+            raise TimeoutError
+        return future.value
+
+    monkeypatch.setattr(
+        auth,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(create_future=lambda: future),
+            start_server=start_server,
+            to_thread=to_thread,
+            wait_for=wait_for,
+        ),
+    )
+    return state
+
+
+@pytest.mark.parametrize(
+    ("callback_request", "opened", "error", "http_status"),
+    [
+        pytest.param(
+            b"GET /auth/callback?state=fixture&code=synthetic HTTP/1.1\r\n\r\n",
+            False, None, b"200 OK", id="valid-before-refused-opener",
+        ),
+        pytest.param(
+            b"GET /auth/callback?state=fixture&code=synthetic HTTP/1.1\r\n\r\n",
+            True, None, b"200 OK", id="valid-before-successful-opener",
+        ),
+        pytest.param(
+            b"GET /auth/callback?state=other&code=synthetic HTTP/1.1\r\n\r\n",
+            False, "state mismatch", b"400 Bad Request", id="wrong-state",
+        ),
+        pytest.param(
+            b"GET /auth/callback?state=fixture&error=access_denied HTTP/1.1\r\n\r\n",
+            False, "authorization was not completed", b"400 Bad Request", id="refused-consent",
+        ),
+        pytest.param(
+            b"not an HTTP callback\r\n\r\n",
+            False, "callback request was invalid", b"400 Bad Request", id="malformed",
+        ),
+        pytest.param(
+            b"GET /auth/callback?state=fixture HTTP/1.1\r\n\r\n",
+            False, "did not include a code", b"400 Bad Request", id="missing-code",
+        ),
+        pytest.param(None, False, "could not open", b"", id="refused-opener-no-callback"),
+        pytest.param(None, True, "timed out", b"", id="successful-opener-no-callback"),
+    ],
+)
+def test_callback_received_before_opener_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+    callback_request: bytes | None,
+    opened: bool,
+    error: str | None,
+    http_status: bytes,
+) -> None:
+    state = _inert_callback_transport(monkeypatch, lambda _url: callback_request)
+    receive = _receive_loopback_callback(
+        expected_state="fixture",
+        browser_opener=lambda _url: opened,
+        build_url=lambda redirect_uri: redirect_uri,
+        timeout_seconds=1,
+    )
+    if error:
+        with pytest.raises(ChatGPTAuthError, match=error):
+            _run_inert_callback(receive)
+    else:
+        callback, redirect_uri = _run_inert_callback(receive)
+        assert callback == {"state": "fixture", "code": "synthetic"}
+        assert redirect_uri == "http://127.0.0.1:41000/auth/callback"
+        assert b"Ash received the browser callback" in state.response
+        assert b"confirm sign-in" in state.response
+        assert b"sign-in completed" not in state.response
+
+    assert state.closed
+    if http_status:
+        assert state.response.startswith(b"HTTP/1.1 " + http_status)
+        assert state.writer_closed
+    else:
+        assert state.response == b""
+
+
+def test_opener_exception_without_callback_preserves_error_and_closes_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _inert_callback_transport(monkeypatch, lambda _url: None)
+    failure = OSError("inert opener failed")
+
+    def opener(_url):
+        raise failure
+
+    with pytest.raises(OSError) as caught:
+        _run_inert_callback(
+            _receive_loopback_callback(
+                expected_state="fixture", browser_opener=opener,
+                build_url=lambda redirect_uri: redirect_uri, timeout_seconds=1,
+            )
+        )
+
+    assert caught.value is failure
+    assert state.closed and state.response == b""
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["valid", "invalid"])
+def test_callback_then_opener_refusal_exchanges_only_a_valid_code_once(
+    monkeypatch: pytest.MonkeyPatch,
+    accepted: bool,
+) -> None:
+    from ash.providers import openai_chatgpt_auth as auth
+
+    client = object()
+    client_id = "oaiapp_ordering-fixture"
+    discovery = SimpleNamespace(authorization_endpoint="inert-authorizer", token_endpoint="inert-exchange")
+    account = SimpleNamespace(client_id=client_id, subject="fixture-subject", plan_enabled=True)
+    queries = []
+    exchanges = []
+    validations = []
+    saves = []
+
+    def request_for_url(url):
+        query = parse_qs(urlsplit(url).query)
+        queries.append(query)
+        callback_query = urlencode({
+            "state": query["state"][0] if accepted else "wrong-state",
+            "code": "synthetic",
+            "client_id": client_id,
+        })
+        return f"GET /auth/callback?{callback_query} HTTP/1.1\r\n\r\n".encode()
+
+    async def discover(candidate):
+        assert candidate is client
+        return discovery
+
+    async def exchange(candidate, method, url, *, label, data):
+        assert candidate is client and (method, url) == ("POST", "inert-exchange")
+        assert label == "ChatGPT authorization-code exchange"
+        assert data["grant_type"] == "authorization_code" and data["code"] == "synthetic"
+        assert data["client_id"] == client_id
+        assert data["redirect_uri"] == queries[0]["redirect_uri"][0]
+        assert _b64url(hashlib.sha256(data["code_verifier"].encode("ascii")).digest()) == (
+            queries[0]["code_challenge"][0]
+        )
+        exchanges.append(data)
+        return {"id_token": "inert-id-token"}
+
+    async def validate(token, *, nonce, client_id, discovery, http_client):
+        assert token == "inert-id-token" and client_id == account.client_id
+        assert nonce == queries[0]["nonce"][0] and http_client is client
+        validations.append(discovery)
+        return {"sub": account.subject}
+
+    state = _inert_callback_transport(monkeypatch, request_for_url)
+    monkeypatch.setattr(auth, "discover_chatgpt_oauth", discover)
+    monkeypatch.setattr(auth, "_request_json", exchange)
+    monkeypatch.setattr(auth, "validate_chatgpt_id_token", validate)
+    monkeypatch.setattr(auth, "_account_from_token_payload", lambda *_args, **_kwargs: account)
+    manager = ChatGPTAuthManager(
+        store=SimpleNamespace(save=lambda saved, *, make_active: saves.append((saved, make_active))),
+        host_store=SimpleNamespace(get_or_create=lambda: "fixture-host"),
+        http_client=client,
+        browser_opener=lambda _url: False,
+    )
+    if accepted:
+        assert _run_inert_callback(manager.login(timeout_seconds=1)) is account
+    else:
+        with pytest.raises(ChatGPTAuthError, match="state mismatch"):
+            _run_inert_callback(manager.login(timeout_seconds=1))
+    assert len(queries) == 1 and state.closed
+    assert len(exchanges) == int(accepted)
+    assert validations == ([discovery] if accepted else [])
+    assert saves == ([(account, True)] if accepted else [])
+
 
 
 @pytest.mark.asyncio

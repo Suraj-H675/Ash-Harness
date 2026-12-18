@@ -1055,7 +1055,9 @@ async def _receive_loopback_callback(
             if not result.done():
                 result.set_result(params)
             status = "200 OK"
-            body = "Ash sign-in completed. You can close this tab and return to the terminal."
+            body = (
+                "Ash received the browser callback. Return to the terminal to confirm sign-in."
+            )
         except BaseException as exc:
             if not result.done():
                 result.set_exception(
@@ -1092,7 +1094,8 @@ async def _receive_loopback_callback(
     authorization_url = build_url(redirect_uri)
     try:
         opened = await asyncio.to_thread(browser_opener, authorization_url)
-        if opened is False:
+        # The browser may deliver a callback before its launcher reports failure.
+        if opened is False and not result.done():
             raise ChatGPTAuthError("could not open the system browser for ChatGPT sign-in")
         return (
             await asyncio.wait_for(result, timeout=timeout_seconds),
