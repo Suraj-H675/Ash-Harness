@@ -67,10 +67,14 @@ If you omit `--yes`, the interactive confirmation defaults to no. Closing
 input or pressing Ctrl+C at that prompt leaves the session database unchanged.
 
 Ash prints where it preserved the previous database and any SQLite sidecar
-files. Keep those copies if they may contain newer work. Run
-`ash storage check` and `ash sessions list` again after restoring. Session
-database backups and pre-restore copies may contain transcripts and other
-private state; store them privately. They do not back up all of `~/.ash`.
+files. Keep those copies if they may contain newer work. After restoring, run
+`ash storage check` with the same profile and database directory to confirm the
+reported schema without migrating it. When rolling back across a schema change,
+install the compatible older release before running `ash sessions list`. The
+newer build can migrate the restored database again.
+
+Session database backups and pre-restore copies may contain transcripts and
+other private state; store them privately. They do not back up all of `~/.ash`.
 
 ### Turn-journal prompt privacy and older data
 
