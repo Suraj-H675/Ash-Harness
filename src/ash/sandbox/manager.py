@@ -353,6 +353,11 @@ class SandboxManager:
 
         return self._selected_backend
 
+    def require_backend_selection(self) -> None:
+        """Enforce a required backend selection without probing or launching."""
+        if self._selection_error is not None and not self.allow_scoped_fallback:
+            raise SandboxBackendUnavailable(self._selection_error)
+
     def capabilities(self) -> dict[str, bool]:
         """Return the availability map for every backend."""
 
@@ -1180,9 +1185,8 @@ class SandboxManager:
                 "PTY execution is unavailable with the Docker sandbox because "
                 "Ash cannot guarantee container cleanup after terminal detach"
             )
+        self.require_backend_selection()
         if self._selection_error is not None:
-            if not self.allow_scoped_fallback:
-                raise SandboxBackendUnavailable(self._selection_error)
             return SandboxInvocation(
                 tuple(command),
                 cwd,

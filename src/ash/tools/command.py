@@ -522,6 +522,16 @@ class RunCommandTool(BaseTool):
             and self.sandbox_manager.tier >= SANDBOX_TIER_BWRAP
         )
 
+        if not args.pty and not sandboxed and self.sandbox_manager is not None:
+            try:
+                self.sandbox_manager.require_backend_selection()
+            except SandboxBackendUnavailable as exc:
+                return ToolResult(
+                    success=False,
+                    output="",
+                    error=f"Sandbox unavailable; command was not run: {exc}",
+                )
+
         streamer = _CommandEventStreamer(self.emit_event)
         try:
             if args.pty:

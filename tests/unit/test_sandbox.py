@@ -40,7 +40,7 @@ from ash.sandbox.docker import (
     run_docker_cli_sync,
 )
 from ash.safety.environment import resolve_host_executable
-from ash.tools.base import ToolExecutionOutcome
+from ash.tools.base import ToolExecutionOutcome, ToolResult
 from ash.tools.command import RunCommandTool
 
 
@@ -3175,6 +3175,125 @@ def test_run_command_with_sandbox_annotates_output(tmp_path: Path) -> None:
     # Output includes the sandbox tier annotation.
     assert "sandbox tier=2" in result.output
     assert "annotated" in result.output
+
+
+@pytest.mark.parametrize(
+    ("backend", "pty"),
+    [("native", False), ("docker", False), ("native", True)],
+)
+def test_run_command_refuses_failed_required_backend_before_dispatch(
+    tmp_path: Path, backend: str, pty: bool,
+) -> None:
+    if pty and os.name != "posix":
+        pytest.skip("command PTYs require POSIX")
+    from ash.safety.guard import SafetyGuard
+
+    with (
+        patch("ash.sandbox.manager.has_bwrap", return_value=False),
+        patch("ash.sandbox.manager.has_sandbox_exec", return_value=False),
+        patch("ash.sandbox.manager.has_docker", return_value=False),
+    ):
+        manager = SandboxManager(workspace_root=tmp_path, backend_preference=backend)
+    assert manager.tier == SANDBOX_TIER_SCOPED
+    tool = RunCommandTool(SafetyGuard(tmp_path), sandbox_manager=manager)
+    with (
+        patch.object(
+            tool, "_run_scoped", new_callable=AsyncMock,
+            return_value=ToolResult(success=True, output="mock only"),
+        ) as scoped,
+        patch.object(tool, "_run_sandboxed", new_callable=AsyncMock) as sandboxed,
+        patch("ash.tools.command.spawn_process_tree", new_callable=AsyncMock) as spawn,
+        patch("ash.tools.command.open_process_pty") as open_pty,
+    ):
+        result = asyncio.run(tool.run(command_line="true", pty=pty))
+
+    scoped.assert_not_awaited()
+    sandboxed.assert_not_awaited()
+    spawn.assert_not_awaited()
+    open_pty.assert_not_called()
+    assert not result.success
+    assert result.exit_code is None
+    assert f"Requested {backend} sandbox backend is unavailable" in (result.error or "")
+
+
+@pytest.mark.parametrize(
+    ("backend", "fallback"),
+    [("direct", False), ("auto", False), ("native", True)],
+)
+def test_run_command_keeps_intentionally_scoped_dispatch(
+    tmp_path: Path, backend: str, fallback: bool,
+) -> None:
+    from ash.safety.guard import SafetyGuard
+
+    with (
+        patch("ash.sandbox.manager.has_bwrap", return_value=False),
+        patch("ash.sandbox.manager.has_sandbox_exec", return_value=False),
+        patch("ash.sandbox.manager.has_docker", return_value=False),
+    ):
+        manager = SandboxManager(
+            workspace_root=tmp_path,
+            backend_preference=backend,
+            allow_scoped_fallback=fallback,
+        )
+    tool = RunCommandTool(SafetyGuard(tmp_path), sandbox_manager=manager)
+    with (
+        patch.object(
+            tool, "_run_scoped", new_callable=AsyncMock,
+            return_value=ToolResult(success=True, output="scoped mock", exit_code=0),
+        ) as scoped,
+        patch.object(tool, "_run_sandboxed", new_callable=AsyncMock) as sandboxed,
+        patch("ash.tools.command.spawn_process_tree", new_callable=AsyncMock) as spawn,
+    ):
+        result = asyncio.run(tool.run(command_line="true"))
+
+    assert result.success
+    assert result.output == "scoped mock"
+    scoped.assert_awaited_once()
+    sandboxed.assert_not_awaited()
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend_disappeared", [False, True])
+def test_run_command_delegates_native_to_its_manager(
+    tmp_path: Path, backend_disappeared: bool,
+) -> None:
+    from ash.safety.guard import SafetyGuard
+
+    with (
+        patch("ash.sandbox.manager.sys.platform", "linux"),
+        patch("ash.sandbox.manager.has_bwrap", return_value=True),
+    ):
+        manager = SandboxManager(workspace_root=tmp_path, backend_preference="native")
+    assert manager.tier == SANDBOX_TIER_BWRAP
+    tool = RunCommandTool(SafetyGuard(tmp_path), sandbox_manager=manager)
+    with (
+        patch.object(
+            manager,
+            "run",
+            new_callable=AsyncMock,
+            side_effect=(
+                SandboxBackendUnavailable("bwrap backend unavailable")
+                if backend_disappeared else None
+            ),
+            return_value=SandboxResult(
+                exit_code=0, stdout="native mock", stderr="",
+                tier=SANDBOX_TIER_BWRAP, backend_name="bubblewrap",
+            ),
+        ) as delegated,
+        patch.object(tool, "_run_scoped", new_callable=AsyncMock) as scoped,
+        patch("ash.tools.command.spawn_process_tree", new_callable=AsyncMock) as spawn,
+    ):
+        result = asyncio.run(tool.run(command_line="true"))
+
+    if backend_disappeared:
+        assert not result.success
+        assert result.error == "Sandbox unavailable; command was not run: bwrap backend unavailable"
+    else:
+        assert result.success
+        assert result.output == "[sandbox tier=2 backend=bubblewrap]\nnative mock"
+    delegated.assert_awaited_once()
+    scoped.assert_not_awaited()
+    spawn.assert_not_awaited()
 
 
 def test_run_command_fails_closed_when_sandbox_unavailable(tmp_path: Path) -> None:
