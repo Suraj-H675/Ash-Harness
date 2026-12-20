@@ -4915,6 +4915,38 @@ def test_connection_uses_safe_journal_mode_and_foreign_keys(tmp_path: Path) -> N
         conn.close()
 
 
+def test_connection_initialization_failure_closes_live_sqlite_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ash.core.session as session_module
+
+    store = SessionStore(tmp_path / "sessions.db")
+    original = store.create_session(str(tmp_path))
+    primary = sqlite3.OperationalError("synthetic journal configuration failure")
+    opened: list[sqlite3.Connection] = []
+
+    def fail_after_connect(connection: sqlite3.Connection) -> str:
+        assert connection.execute("SELECT 1").fetchone()[0] == 1
+        opened.append(connection)
+        raise primary
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(session_module, "configure_sqlite_journal_mode", fail_after_connect)
+            with pytest.raises(sqlite3.OperationalError) as error:
+                store.open_connection()
+        assert error.value is primary
+        assert len(opened) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            opened[0].execute("SELECT 1")
+        with session_module.exclusive_database_access(store.db_path):
+            pass
+        assert store.load_session(original.session_id).session_id == original.session_id
+    finally:
+        for connection in opened:
+            connection.close()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX advisory lock regression")
 def test_session_runtime_lease_rejects_second_active_owner(tmp_path: Path) -> None:
     db_path = tmp_path / "session_store.db"

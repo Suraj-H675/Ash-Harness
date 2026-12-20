@@ -1812,6 +1812,7 @@ def get_db_connection(
 
     normalized_path = database.path
     release: Any | None = None
+    conn: sqlite3.Connection | None = None
     try:
         with database.parent_directory(label="session database") as parent:
             release = _acquire_database_coordination(
@@ -1825,14 +1826,24 @@ def get_db_connection(
                 factory=_CoordinatedConnection,
             )
         conn._ash_coordination_release = release  # type: ignore[attr-defined]
+        release = None  # The connection now releases its lease after closing.
         conn.row_factory = sqlite3.Row
         configure_sqlite_journal_mode(conn)
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
     except BaseException as exc:
-        if release is not None:
-            release()
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            exc.add_note("Session database connection cleanup also failed.")
+        finally:
+            if release is not None:
+                try:
+                    release()
+                except Exception:
+                    exc.add_note("Session database coordination cleanup also failed.")
         if isinstance(exc, SQLitePathError):
             raise SessionStorageError(str(exc)) from exc
         raise
