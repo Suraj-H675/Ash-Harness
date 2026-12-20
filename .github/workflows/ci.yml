@@ -92,9 +92,9 @@ jobs:
 
   test:
     timeout-minutes: 40
-    # Full suites on the minimum Python on both OSes; focused interpreter
+    # Full suites on the minimum Linux Python; focused interpreter
     # compatibility on the other supported versions on ordinary pushes/PRs.
-    # Weekly, manually dispatched and release-reused CI run the full matrix.
+    # Weekly and manually dispatched CI run the full Linux Python matrix.
     strategy:
       fail-fast: false
       matrix:
@@ -108,9 +108,6 @@ jobs:
           - os: ubuntu-latest
             python-version: "3.14"
             coverage: compatibility
-          - os: macos-latest
-            python-version: "3.12"
-            coverage: full
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -165,48 +162,22 @@ jobs:
         run: >-
           uv run --locked pytest -v tests/integration
           --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
-      - name: End-to-end test suite (macOS Explorer tests run separately)
+      - name: End-to-end test suite
         if: ${{ matrix.coverage == 'full' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' }}
         timeout-minutes: 20
         env:
           PYTHONUNBUFFERED: "1"
-        shell: bash
-        run: |
-          args=(--timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra)
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            args+=(--ignore=tests/e2e/test_ash_explorer.py --ignore=tests/e2e/test_ash_explorer_controller.py)
-          fi
-          uv run --locked pytest -v tests/e2e tests/packaging "${args[@]}"
-
-  macos-explorer-e2e:
-    timeout-minutes: 35
-    # Real Explorer/controller subprocess tests dominate macOS suite runtime.
-    # Keep native subprocess coverage parallel with the macOS full suite,
-    # without repeating it for every Python minor.
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
-        with:
-          version: "0.12.17"
-          enable-cache: true
-          python-version: "3.12"
-      - run: uv sync --locked --group dev --extra server --extra browser --extra acp --extra a2a --extra aws --extra azure --extra gcp --extra local-embeddings
-      - name: Real macOS Explorer subprocess coverage
         run: >-
-          uv run --locked pytest -v
-          tests/e2e/test_ash_explorer.py tests/e2e/test_ash_explorer_controller.py
+          uv run --locked pytest -v tests/e2e tests/packaging
           --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
 
   artifact-install-smoke:
     timeout-minutes: 20
-    # Test the same installed CLI users receive, on each supported native OS.
+    # Keep the Ubuntu check name stable while testing the released Linux CLI.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -244,7 +215,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -310,6 +281,85 @@ jobs:
           uv run --locked pytest -s -q \
             tests/e2e/test_cli_terminal_fallbacks.py::test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume \
             --timeout=120 --timeout-method=thread
+
+  windows-wheel-boundary:
+    # Packaging and the intentional runtime refusal, not Windows runtime support.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: "0.12.17"
+          enable-cache: true
+          python-version: "3.12"
+      - name: Build and install the native Windows wheel from a fresh sdist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:UV_PROJECT_ENVIRONMENT = '.windows-wheel-venv'
+          uv build --sdist --out-dir dist --clear
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdists = @(Get-ChildItem -LiteralPath dist -File -Filter '*.tar.gz')
+          if ($sdists.Count -ne 1) { throw 'Expected exactly one sdist' }
+          uv build --wheel ($sdists[0].FullName) --out-dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wheels = @(Get-ChildItem -LiteralPath dist -File -Filter 'ash_ai-*.whl')
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one Ash wheel' }
+          uv sync --locked --no-default-groups --no-install-project
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts/python.exe'
+          uv pip install --python $python --no-deps ($wheels[0].FullName)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip check --python $python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed CLI identity, help, and fail-closed runtime boundary
+        shell: pwsh
+        run: |
+          @'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+          import tomllib
+
+          assert sys.platform == "win32"
+          assert not sys.flags.optimize
+          with open("pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+          ash = Path(sys.executable).with_name("ash.exe")
+          assert ash.is_file()
+          with TemporaryDirectory(prefix="ash-native-boundary-") as temp:
+              home = Path(temp, "home")
+              workspace = Path(temp, "workspace")
+              home.mkdir()
+              workspace.mkdir()
+              env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH") if k in os.environ}
+              env.update(
+                  HOME=str(home), USERPROFILE=str(home), TEMP=temp, TMP=temp,
+                  PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
+              )
+
+              def cli(*args):
+                  return subprocess.run(
+                      [str(ash), *args], cwd=workspace, env=env, capture_output=True,
+                      stdin=subprocess.DEVNULL, timeout=15,
+                  )
+
+              reported = cli("--version")
+              assert reported.returncode == 0 and reported.stdout.strip() == f"ash {version}".encode()
+              help_text = cli("--help")
+              assert help_text.returncode == 0 and b"usage: ash" in help_text.stdout
+              runtime = cli("sessions", "list")
+              assert runtime.returncode == 2 and not runtime.stdout
+              assert b"Native Windows is not currently supported by Ash." in runtime.stderr
+              assert not any(home.iterdir()) and not any(workspace.iterdir())
+          print("Windows wheel version/help and no-state runtime refusal verified.")
+          '@ | & ./.windows-wheel-venv/Scripts/python.exe -I -S -B -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   minimum-dependencies:
     runs-on: ubuntu-latest
@@ -404,7 +454,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -416,7 +466,6 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - name: Build security-fixed Bubblewrap (Linux)
-        if: runner.os == 'Linux'
         run: |
           # GitHub release-asset downloads can return persistent 504 errors.
           # Use the immutable upstream v0.13.0 tag commit; pin archive bytes too.
@@ -484,7 +533,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -496,13 +545,9 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - name: Install tmux (Linux)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes tmux
-      - name: Install tmux (macOS)
-        if: runner.os == 'macOS'
-        run: brew install tmux
       - run: uv sync --locked --group dev
       - name: Real viewport PTY integration
         env:
@@ -516,7 +561,7 @@ jobs:
     needs:
       - quality
       - test
-      - macos-explorer-e2e
+      - windows-wheel-boundary
       - artifact-install-smoke
       - installed-upgrade-parity
       - minimum-dependencies

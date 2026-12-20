@@ -29,19 +29,19 @@ Ash is a local-first, provider-neutral coding environment that can:
 
 ### Platform support
 
-**Linux is the primary development and validation platform**, especially Arch
-Linux. Native **macOS** remains supported as a secondary platform. Both use
-Python 3.12 through 3.14; future Linux-specific capabilities may not be
-available on macOS, and unavailable capabilities must fail safely.
+**Linux and native Windows are the development targets.** Linux, especially
+Arch, remains the validated runtime and uses Python 3.12 through 3.14. Native
+Windows runtime support is in progress: the wheel can report its version and
+help, but the CLI and installer still refuse runtime use. The Windows
+packaging check does not establish runtime support.
 
-**WSL2 is an experimental, currently unverified route** for Windows users to
-try Ash's Linux runtime. It is not a tested support guarantee. Native Windows
-remains unsupported; the CLI and installer refuse to launch it as though it
-were a supported host.
+macOS is outside current support and CI validation. WSL2 remains an
+experimental, unverified way to try the Linux runtime, not a substitute for
+native Windows support.
 
 ### Installation
 
-Ash's production install path is one command on Linux and macOS:
+Ash's supported production install path is one command on Linux:
 
 ```sh
 (tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Suraj-H675/Ash-Harness/main/install.sh -o "$tmp" && sh "$tmp")
@@ -472,7 +472,6 @@ Safety is part of the harness contract rather than an optional prompt:
 Shell and executable extension work can use a fail-closed isolation layer:
 
 - Bubblewrap 0.12.0 or newer on Linux;
-- `sandbox-exec` on macOS;
 - Docker with the packaged `ash-sandbox` baseline; or
 - explicitly reported direct execution when no isolation backend is available.
 
@@ -490,9 +489,9 @@ Docker sandbox execution also defaults to a **4096 MiB RAM limit, 2 CPU cores,
 and 256 processes**. `sandbox_docker_memory_mb` and `sandbox_docker_cpus` are
 user-owned settings; setting either numeric limit to `0` disables that Docker
 limit. Docker's memory setting is a RAM cap; additional swap availability
-follows the Docker daemon/kernel policy. Bubblewrap and macOS `sandbox-exec` do
-not claim equivalent aggregate CPU/memory containment and remain appropriate
-for approval-gated interactive execution rather than safe autonomous mode.
+follows the Docker daemon/kernel policy. Bubblewrap does not provide
+equivalent aggregate CPU/memory containment and remains appropriate for
+approval-gated interactive execution rather than safe autonomous mode.
 
 For ordinary mutable Docker command sessions, `/workspace` is a Docker-daemon
 host bind mount so edits flow back to the real repository. That boundary assumes

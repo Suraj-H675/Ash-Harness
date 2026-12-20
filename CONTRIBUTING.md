@@ -8,12 +8,12 @@ unit-test expectations.
 
 Python 3.12 through 3.14 and **uv 0.12.17** are required for Ash development.
 The exact uv version is enforced by `pyproject.toml`; a different installed
-version will refuse to run project commands, even if it is newer. **Linux is
-the primary target**, with Arch Linux as the main local development environment;
-hosted CI exercises Ubuntu. **macOS remains a supported secondary native host**
-with important regression and packaging checks. On Windows, WSL2 is an
-**experimental, not-yet-verified** way to reuse the Linux implementation;
-native Windows is deferred and unsupported.
+version will refuse to run project commands, even if it is newer. **Linux and
+native Windows are the development targets.** The supported Linux runtime is
+validated locally on Arch and in Ubuntu CI. Windows CI covers installation,
+version, help, and the current fail-closed runtime guard; native runtime
+support is in progress. macOS is outside the supported target scope. WSL2 is
+experimental and unverified.
 
 With uv 0.12.17 already on your `PATH`:
 
@@ -42,11 +42,11 @@ through `ash.*`. Do not add new top-level Python packages.
 
 ## Verification
 
-Prioritize real Linux coding workflows, permissions, sandboxing, interruption,
-recovery, and meaningful performance evaluations. Retain existing macOS checks
-for shared contracts and supported behavior; do not claim WSL2 verification
-from Linux CI alone. Run checks proportionate to the change, and the full local
-gate for major or cross-cutting work:
+Prioritize real Linux and native Windows coding workflows, permissions,
+sandboxing, interruption, recovery, and meaningful performance evaluations.
+Preserve shared tests. Do not treat the Windows packaging check or Linux CI
+as runtime verification on Windows. Run checks proportionate to the change,
+and the full local gate for major or cross-cutting work:
 
 ```bash
 uv run ruff check src tests

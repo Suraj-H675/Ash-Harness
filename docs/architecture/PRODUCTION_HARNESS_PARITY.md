@@ -1,9 +1,11 @@
 # Ash Production Harness Parity
 
-**Scope:** Linux-first coding harness with a portable core, supported secondary
-native macOS behavior, an experimental/unverified WSL2 path through Linux, and
-deferred native Windows support. Platform priority is not a promise of feature
-parity; absent host capabilities must fail safely rather than downgrade policy.
+**Scope:** Linux and native Windows are the development targets. Linux is the
+validated runtime. Native Windows runtime support is in progress; its
+installed-wheel boundary check does not enable runtime use. macOS is outside
+the supported target scope, and WSL2 remains experimental and unverified.
+Absent host
+capabilities must fail safely rather than downgrade policy.
 Authentication includes API keys, custom OpenAI-compatible endpoints, local
 model runtimes, optional service-verified OpenAI ChatGPT-plan sign-in, Google
 ADC for Vertex AI, the AWS credential chain/SigV4 for Bedrock, and Microsoft
@@ -72,10 +74,12 @@ The decisive gates are:
    establish this.
 5. **Actually available to new users:** A verified, versioned public artifact
    contains the accepted behavior. The supported Linux installer, upgrade,
-   clean installed-wheel coding flow, and secondary macOS CI are green for that
-   release. WSL2 remains experimental until exercised on genuine WSL2; native
-   Windows and optional nonterminal surfaces are not release blockers by
-   themselves. Do not publish a new release without its separate authorization.
+   and clean installed-wheel coding flow are green for that release. Claim
+   native Windows runtime support only after its own installed coding,
+   interruption, and recovery flows pass with platform safeguards intact.
+   The Windows wheel boundary check alone cannot close that gate. macOS is
+   out of scope; WSL2 remains experimental and unverified. Do not publish a
+   new release without its separate authorization.
 
 **Current decision: NOT YET ACCEPTED.** At `113c849` the Linux/Arch source
 checkout passed four isolated trust/setup/sessions/interactive-terminal smoke
@@ -545,11 +549,11 @@ reopening already-verified areas mechanically.
 1. **M1 — Evidence and claims:** current comparator research, support scope,
    parity statuses, and public claims agree with verified reality. Evidence-only
    gaps are either closed or explicitly scoped.
-2. **M2 — Supported-host production core:** Linux-first safety, sandboxing,
-   terminal UX/accessibility, resource containment, recovery, and security
-   boundaries have realistic primary-host evidence and no material known
-   production gap. Preserve important native macOS compatibility evidence;
-   validate WSL2 independently before making support claims.
+2. **M2 — Supported-host production core:** Linux and native Windows each
+   need realistic evidence for safety, sandboxing, terminal UX/accessibility,
+   resource containment, recovery, and security boundaries, with no material
+   known production gap. Preserve historical evidence without turning macOS
+   or WSL2 into an acceptance requirement.
 3. **M3 — Interoperability confidence:** provider, local-model, MCP, LSP,
    browser, and IDE/remote protocol claims have enough real implementation or
    vendor/runtime conformance evidence to justify their support claims.
@@ -2536,7 +2540,7 @@ truthful evidence boundaries, not open mission blockers.
 | Image/file attachments | Verified locally | Scoped text/directory and bounded PNG/JPEG/GIF/WebP `@path` inputs, vision capability refusal, model-relative attachment token budgets, native Anthropic/OpenAI blocks, fixed image token estimates, and metadata-only persistence |
 | Prompt history search | Verified locally | Persistent prompt-toolkit file history and reverse search |
 | Desktop notifications | Verified locally | Opt-in completion/approval events, conservative OSC 9/BEL auto detection, tmux passthrough, TTY gating, control-character stripping, bounded optional previews, and failure isolation ([Claude Code behavior](https://code.claude.com/docs/en/terminal-config), [Codex backend](https://github.com/openai/codex/tree/main/codex-rs/tui/src/notifications)) |
-| Accessibility | Verified hosted | Dedicated screen-reader mode forces linear non-rewriting output, inline rendering, no color/token bar, reduced motion, and a reduced-dynamic prompt; real tmux PTY E2E for that Ash-owned terminal contract passes on both supported native hosts (Linux and macOS) in hosted CI. Ash does not claim certification of the external terminal emulator or VoiceOver/Orca stack, which is outside the harness process boundary |
+| Accessibility | Verified hosted | Dedicated screen-reader mode forces linear non-rewriting output, inline rendering, no color/token bar, reduced motion, and a reduced-dynamic prompt; real tmux PTY E2E covers that Ash-owned terminal contract on Linux in hosted CI. Native Windows still requires its own runtime and accessibility evidence. Ash does not claim certification of the external terminal emulator or VoiceOver/Orca stack, which is outside the harness process boundary |
 
 ## 6. Commands And Modes
 
@@ -2669,7 +2673,7 @@ truthful evidence boundaries, not open mission blockers.
 | Database migrations | Verified locally | Schema version table, transactional ordered migration, future-version refusal, and backups |
 | Corruption recovery | Verified locally | Read-only integrity diagnostics plus validated backup and pre-restore preservation |
 | Offline test suite | Verified locally | Session-wide test isolation establishes a synthetic HOME/USERPROFILE/XDG/AppData profile before collection, isolates global Git config, and blocks non-loopback Python DNS/socket connections while preserving loopback/Unix-socket integration tests; the complete local suite passes under those guards without live-network or real-home dependencies |
-| Cross-platform CI | Historical hosted pass; updated tiering pending CI | Linux and macOS both run the full suite on Python 3.12 for ordinary pushes and PRs. Linux Python 3.13/3.14 run a representative core/tool/provider/session/protocol/CLI compatibility slice on ordinary pushes; a weekly schedule, manual dispatch, and release `workflow_call` run **the entire suite on all four matrix environments** before release. Dedicated native sandbox, Docker, LSP, MCP, browser, PTY, Explorer and packaging lanes remain mandatory on ordinary pushes. Historical full macOS 3.12/3.13/3.14 coverage passed at `898a92d` (run `42565068372`), but the current tiered policy still requires its own hosted verification. None of these checks proves compatibility with arbitrary Linux distributions, WSL2 or native Windows. |
+| Cross-platform CI | Linux hosted evidence; Windows runtime pending | Linux runs the full suite on Python 3.12 and a compatibility slice on 3.13/3.14 for ordinary pushes, PRs, and tag-driven release CI. Scheduled and manually dispatched CI run the full suite for all three Linux versions. Required Linux native sandbox, Docker, LSP, MCP, browser, PTY, and packaging lanes remain; Linux full E2E still tests Explorer. The native Windows wheel lane verifies installation, version, help, and fail-closed refusal, not runtime support. Full macOS 3.12/3.13/3.14 coverage at `898a92d` (run `42565068372`) is historical, not current support or an acceptance requirement. |
 | Packaging CI | Verified hosted | The hosted quality gate builds an sdist, rebuilds a wheel from that fresh sdist, smoke-installs both wheel and sdist in clean environments, exercises minimal CLI/import/config/trust/repo-map behavior and missing-extra handling, and smoke-runs the installed wheel under Python 3.14 |
 | Security tests | Verified locally | The bounded supported-host/path-bypass review is closed. Command bypass coverage includes shell-expanded destructive options, dynamic executables, common process/shell wrappers, entry-time workspace identity pinning plus descriptor-anchored POSIX cwd race regressions across foreground/background command, direct/scoped sandbox execution (including nested cwd after whole-workspace replacement), direct Git, patch, managed worktree Git, LSP, MCP stdio, durable automation, command-hook execution, direct executable-plugin launch, and repository-map Git-ignore evaluation. Ash-owned read-only Git disables pagers/fsmonitor/signature verification/external diff/textconv, discovers effective clean/smudge/process filter driver names (including trusted user-global includes), shadows executable filters to no-op command-scope values, pins the worktree to the selected workspace, and rejects repository-local/worktree config that redirects attributes, excludes, diff ordering, mailmap, or includes through host paths while preserving system/global user policy. Sandboxed Git now carries the original pinned cwd inode through the sandbox manager instead of re-snapshotting a replaced nested cwd. Repository-map `check-ignore` performs the same local/worktree provenance check before Git ignore evaluation; malformed or repository-controlled external ignore/include policy fails closed rather than shaping model context from host files. Ash-managed agent worktree Git uses a scrubbed environment, an Ash-owned empty hooks directory for every operation, disabled fsmonitor/signature/external-diff/textconv behavior, the original repository/cwd identity across config preflight and mutation, and fails closed when local/worktree config defines executable filters, merge drivers, diff helpers, local includes, or host-path indirections. MCP stdio launch resolves every bare command to an absolute host executable before spawn while excluding its trusted cwd/source/current workspace from PATH shadowing; explicit relative project commands are canonicalized against the pinned project source root when no cwd is declared, and manager/client share the same resolver and cwd identity. Linux Bubblewrap requires security-supported 0.12.0+, a private user namespace with nested-userns creation disabled, descriptor-bound workspace/extra mounts, and a minimal `/etc` compatibility set that excludes host machine identity; safe autonomous execution and safe executable-plugin runtime additionally require Docker-backed aggregate CPU/memory/PID containment while native backends remain approval-gated, and hosted Linux Docker E2E verifies the real cgroup ceilings. Docker executable-plugin code requires descriptor-anchored immutable capture from the discovered plugin inode, is streamed into an Ash-owned daemon volume mounted read-only at runtime, and fails closed instead of falling back to a live host bind when anchored capture is unavailable; ordinary Docker workspace binds remain daemon-resolved host paths, while concurrent replacement by an independently hostile same-account host process is explicitly outside Ash's supported local application boundary. Descriptor-scoped custom-command reads reject post-validation link swaps; whole-workspace replacement is rejected across normal turns, scoped I/O, project memory, REPL workspace-aware commands, MCP reload/reconnect, executable-plugin runtime reload, live project-instruction refresh, read-only Git multi-stage preflight, repo-map Git ignore evaluation, and managed worktree Git orchestration. Mixed-generation A→B→A regressions additionally reject transient project hook config and bind discovered plugin manifests to their plugin-root inode, skill metadata/resources to the discovered package inode, custom-agent instructions and custom-command templates to their source-file inode, trusted project MCP configs to their source-root identity, and trusted project LSP/A2A config reads directly to the runtime's pinned workspace guard; built-in LSP autodetection no longer treats executable workspace dependencies as installed servers without explicit trusted project configuration; tool/event redaction covers assigned/header secrets, supported provider keys, GitHub/Slack/Stripe bearer credentials, and complete or chunk-split PEM private keys, including background-process streaming and durable runtime-event replay. No additional P0-P2 defect was confirmed in the final native-mount, Docker bind/cwd, launch environment/PATH, or nested-caller downgrade sweep beyond the plugin resource-containment and sandboxed-Git cwd-identity defects fixed in this phase. |
 | Performance tests | Verified locally | Lightweight CLI import graph and installed version startup are regression-tested under one second; bounded large-repository memory indexing is covered by a 170-file offline benchmark; long-session memory proves 1,000-file indexing plus 20 exact-recall rounds with bounded indexing and sub-50 ms recall; cached transcript redraw tests prove only changed Markdown is re-rendered and enforce generous latency ceilings for both a 200-entry interactive transcript and the 1,000-entry bounded history |

@@ -35,12 +35,14 @@ this preflight.
 4. Let `.github/workflows/release.yml` build and publish the release. Do not
    hand-replace release assets or move a release tag.
 
-The release workflow first calls the complete reusable supported-host CI
-workflow and cannot enter the publishing job until every required Linux/macOS,
-Python-version, packaging, browser, sandbox, LSP, and MCP lane succeeds. Unlike
-ordinary push/PR CI, a release runs **full unit, integration, and E2E suites**
-on every supported Python-version/OS matrix entry. The
-publishing job then checks that the tag matches the package version, validates
+The release workflow first calls the complete reusable CI workflow and cannot
+enter the publishing job until every required Linux, Python-version,
+packaging, browser, sandbox, LSP, and MCP lane succeeds, as well as the native
+Windows installed-wheel boundary check. Windows packaging is not a runtime
+support claim. Tag-triggered release CI runs the full Linux suite on Python
+3.12 and the compatibility slice on 3.13 and 3.14, like ordinary push/PR CI.
+Scheduled or manually dispatched CI exercises the full Linux Python matrix.
+The publishing job then checks that the tag matches the package version, validates
 the lockfile and dependencies again, runs its Ubuntu/Python 3.12 lint/type
 gate, builds the sdist and then the wheel from that fresh sdist, installs the
 wheel and requires its exact `ash --version` output to match the release tag,

@@ -296,8 +296,10 @@ change complete.
 
 ## 10. Canonical CI-parity gates
 
-The repository CI currently validates Python 3.12, 3.13, and 3.14 on Ubuntu
-and macOS.
+Repository CI validates Ubuntu on Python 3.12, 3.13, and 3.14. The Windows
+wheel job verifies installation, version, help, and a fail-closed refusal
+without creating runtime state; it does not verify Windows runtime support.
+macOS is outside the supported target scope and CI matrix.
 
 The principal CI commands are:
 
@@ -436,21 +438,17 @@ Check as relevant:
 
 ## 12. Platform priorities and compatibility
 
-Ash is **Linux-first with a portable core**. Development, performance work,
-real coding-agent evaluation, and the most comprehensive security, sandbox,
-terminal, and recovery validation prioritize Linux (especially the owner's
-Arch Linux environment).
-
-macOS is a **secondary, supported native platform**. Preserve working behavior
-and valuable compatibility gates, but do not require immediate feature parity
-for new Linux-native capabilities when that would add disproportionate
-complexity. Windows through **WSL2 is secondary and experimental**: it follows
-Linux execution paths in principle, but no WSL2 support claim is justified
-without real WSL2 workflow evidence. Native Windows is deferred and unsupported.
+**Linux and native Windows are the development targets**, with Arch Linux
+and native Windows as separate real-workflow validation environments. Linux
+has the supported runtime today. Native Windows runtime support is in
+progress; retain fail-closed behavior until the required platform safeguards
+and real workflows are verified. macOS is outside the supported target
+scope and is not an acceptance requirement. WSL2 remains experimental and
+unverified and is not evidence of native Windows behavior.
 
 Keep orchestration, providers, configuration, sessions, memory, and other
 naturally portable code portable when straightforward. Prefer justified
-Linux-native process, PTY, filesystem, and sandbox capabilities over speculative
+native process, PTY, filesystem, and sandbox capabilities over speculative
 platform shims. Detect unavailable host capabilities and fail clearly and
 safely; never silently lower isolation, permissions, or resource boundaries.
 
@@ -465,11 +463,10 @@ When changing platform-sensitive code, pay particular attention to:
 - filesystem locking;
 - symlink and junction differences.
 
-Keep existing macOS CI and meaningful cross-platform regression coverage.
-Treat Ubuntu CI and Arch Linux local tests as distinct evidence, not as proof
-of every Linux distribution. Add a real WSL2 lane only once that environment
-and relevant workflows can actually be exercised. Do not add ceremonial native
-Windows CI or reduce macOS coverage merely to shorten the matrix.
+Keep meaningful shared regression coverage. Treat Ubuntu CI and Arch Linux
+local tests as distinct evidence, not as proof of every Linux distribution.
+Qualify Windows runtime behavior with native Windows tests. Do not disguise a
+version, help, or refusal check as proof of a working Windows coding session.
 
 ---
 
