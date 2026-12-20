@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 import io
 import os
 import select
@@ -6,7 +7,9 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.completion import CompleteEvent
@@ -1374,3 +1377,334 @@ def test_prompt_history_ancestor_symlink_cannot_create_external_parent(
         PromptInput(input_stream=TtyStringIO(), history_path=history_path)
 
     assert not (outside / "nested").exists()
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_plain_prompt_uses_toolkit_editing(monkeypatch, capsys):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True, raising=False)
+    with create_pipe_input() as pipe:
+        prompt = PromptInput(input_stream=TtyPipe(-11), input=pipe, screen_reader_mode=True)
+        try:
+            task = asyncio.create_task(prompt.read("fixture> "))
+            pipe.send_bytes(b"ab\x7fc\r")
+            assert await asyncio.wait_for(task, 2) == "ac"
+        finally:
+            await prompt.aclose()
+    visible = capsys.readouterr().out
+    assert visible.count("fixture> ") == 1 and "\x1b" not in visible
+    assert visible.endswith("\nEntered: ac\n")
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_stock_interrupt_and_eof_use_existing_contract(monkeypatch):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True, raising=False)
+    with create_pipe_input() as pipe:
+        prompt = PromptInput(input_stream=TtyPipe(-11), input=pipe, screen_reader_mode=True)
+        try:
+            pipe.send_bytes(b"\x03")
+            with pytest.raises(PromptInterrupted):
+                await asyncio.wait_for(prompt.read(), 2)
+            pipe.send_bytes(b"next\r")
+            assert await asyncio.wait_for(prompt.read(), 2) == "next"
+            pipe.send_bytes(b"\x04")
+            with pytest.raises(EOFError):
+                await asyncio.wait_for(prompt.read(), 2)
+        finally:
+            await prompt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_discards_oversized_unicode_paste_and_keeps_next_line(monkeypatch, capsys):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True, raising=False)
+    monkeypatch.setattr(prompt_module, "MAX_LINEAR_INPUT_BYTES", 5)
+    with create_pipe_input() as pipe:
+        prompt = PromptInput(input_stream=TtyPipe(-11), input=pipe, screen_reader_mode=True)
+        try:
+            pipe.send_text("\x1b[200~ééé\x1b[201~\rok\r")
+            assert await asyncio.wait_for(prompt.read(), 2) == "ok"
+        finally:
+            await prompt.aclose()
+    visible = capsys.readouterr()
+    assert "ééé" not in visible.out
+    assert visible.err.count("5 UTF-8 byte limit") == 1
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_cancel_detaches_before_next_prompt(monkeypatch):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True, raising=False)
+    attached = asyncio.Event()
+    transitions = []
+    with create_pipe_input() as pipe:
+        original = pipe.attach
+
+        @contextmanager
+        def attach(callback):
+            with original(callback):
+                transitions.append("attach")
+                attached.set()
+                try:
+                    yield
+                finally:
+                    transitions.append("detach")
+
+        monkeypatch.setattr(pipe, "attach", attach)
+        prompt = PromptInput(input_stream=TtyPipe(-11), input=pipe, screen_reader_mode=True)
+        first = asyncio.create_task(prompt.read())
+        try:
+            await asyncio.wait_for(attached.wait(), 2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert transitions == ["attach", "detach"]
+            pipe.send_bytes(b"fresh\r")
+            assert await asyncio.wait_for(prompt.read(), 2) == "fresh"
+        finally:
+            if not first.done():
+                first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            await prompt.aclose()
+    assert transitions == ["attach", "detach", "attach", "detach"]
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_cancel_before_admission_never_opens_default_input(monkeypatch):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True, raising=False)
+
+    def unexpected():
+        pytest.fail("pending cancellation opened native input")
+
+    monkeypatch.setattr(prompt_module, "create_input", unexpected, raising=False)
+    prompt = PromptInput(input_stream=TtyPipe(-11), screen_reader_mode=True)
+    current = asyncio.current_task()
+    assert current is not None
+    current.cancel("do not read input")
+    with pytest.raises(asyncio.CancelledError, match="do not read input"):
+        await prompt.read()
+    current.uncancel()
+    await prompt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_closes_owned_adapter_exactly_once(monkeypatch):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True, raising=False)
+    terminal = TtyPipe(-11)
+    with create_pipe_input() as pipe:
+        closed = []
+        given = []
+        with monkeypatch.context() as patch:
+            original = pipe.close
+
+            def close():
+                closed.append(True)
+                original()
+
+            patch.setattr(pipe, "close", close)
+            patch.setattr(
+                prompt_module, "_app_windows_console_input",
+                lambda stdin: given.append(stdin) or 42, raising=False,
+            )
+            patch.setattr(prompt_module, "create_input", lambda: pipe, raising=False)
+            prompt = PromptInput(input_stream=terminal, screen_reader_mode=True)
+            try:
+                pipe.send_bytes(b"owned\r")
+                assert await asyncio.wait_for(prompt.read(), 2) == "owned"
+            finally:
+                await prompt.aclose()
+            prompt.close()
+            assert closed == [True] and given == [terminal, terminal, terminal]
+
+
+def test_windows_console_text_preserves_non_bmp_and_replaces_unpaired_utf16():
+    assert prompt_module._normalize_windows_console_text("A😀\ud83d\ude00\ud800Z") == "A😀😀�Z"
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_rejects_alternate_tty_before_default_toolkit_factory(monkeypatch):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True)
+    monkeypatch.setattr(prompt_module, "create_input", lambda *_: pytest.fail("unbound console opened"))
+    prompt = PromptInput(input_stream=TtyPipe(-11), screen_reader_mode=True)
+    try:
+        with pytest.raises(OSError, match="current standard console"):
+            await prompt.read()
+    finally:
+        await prompt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_detects_console_changing_during_adapter_setup(monkeypatch):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True)
+    answers = iter((42, 47))
+    monkeypatch.setattr(prompt_module, "_app_windows_console_input", lambda _: next(answers), raising=False)
+    with create_pipe_input() as pipe:
+        with monkeypatch.context() as patch:
+            closed = []
+            original = pipe.close
+
+            def close():
+                closed.append(True)
+                original()
+
+            patch.setattr(pipe, "close", close)
+            patch.setattr(prompt_module, "create_input", lambda *_: pipe)
+            prompt = PromptInput(input_stream=TtyPipe(-11), screen_reader_mode=True)
+            try:
+                with pytest.raises(OSError, match="standard console changed"):
+                    await asyncio.wait_for(prompt.read(), 0.25)
+            finally:
+                await prompt.aclose()
+            assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_labels_corrected_empty_input(monkeypatch, capsys):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True)
+    with create_pipe_input() as pipe:
+        prompt = PromptInput(input_stream=TtyPipe(-11), input=pipe, screen_reader_mode=True)
+        try:
+            pipe.send_bytes(b"a\x7f\r")
+            assert await asyncio.wait_for(prompt.read(), 2) == ""
+        finally:
+            await prompt.aclose()
+    assert capsys.readouterr().out.endswith("\nEntered: (empty)\n")
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_echo_waits_for_split_utf16_pair(monkeypatch, capsys):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True)
+    ready = asyncio.Event()
+    with create_pipe_input() as pipe:
+        original = pipe.attach
+
+        @contextmanager
+        def attach(callback):
+            with original(callback):
+                ready.set()
+                yield
+
+        monkeypatch.setattr(pipe, "attach", attach)
+        prompt = PromptInput(input_stream=TtyPipe(-11), input=pipe, screen_reader_mode=True)
+        pending = asyncio.create_task(prompt.read())
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            windows_prompt = prompt._windows_linear
+            assert windows_prompt is not None
+            windows_prompt.session.default_buffer.insert_text("\ud83d")
+            windows_prompt.session.default_buffer.insert_text("\ude00")
+            pipe.send_bytes(b"\r")
+            assert await asyncio.wait_for(pending, 2) == "😀"
+        finally:
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            await prompt.aclose()
+    assert capsys.readouterr().out == "> 😀\n"
+
+
+@pytest.mark.asyncio
+async def test_windows_linear_echo_failure_stops_owned_prompt_without_ambient_handler(monkeypatch):
+    class FailingEcho(io.StringIO):
+        def write(self, text):
+            if text == "x":
+                raise OSError("synthetic echo fault")
+            return super().write(text)
+
+    class ObservedSession(prompt_module.PromptSession):
+        async def prompt_async(self, *args, **kwargs):
+            assert kwargs.get("set_exception_handler", True) is False
+            return await super().prompt_async(*args, **kwargs)
+
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True)
+    monkeypatch.setattr(prompt_module, "PromptSession", ObservedSession)
+    with create_pipe_input() as pipe, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", FailingEcho())
+        prompt = PromptInput(input_stream=TtyPipe(-11), input=pipe, screen_reader_mode=True)
+        try:
+            pipe.send_text("x")
+            with pytest.raises(OSError, match="Windows linear prompt output failed"):
+                await asyncio.wait_for(prompt.read(), 2)
+            pipe.send_bytes(b"fresh\r")
+            assert await asyncio.wait_for(prompt.read(), 2) == "fresh"
+        finally:
+            await prompt.aclose()
+
+
+@pytest.mark.parametrize(("crt_handle", "app_handle", "is_input", "allowed"), [
+    (42, 42, True, True),
+    (42, 47, True, False),
+    (42, 42, False, False),
+    (-1, -1, True, False),
+])
+def test_windows_console_admission_requires_same_live_input_buffer(
+    monkeypatch, crt_handle, app_handle, is_input, allowed,
+):
+    stdin = TtyPipe(11)
+    inspected = []
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda _: crt_handle))
+
+    def standard(which):
+        assert which == 0xFFFFFFF6
+        return app_handle
+
+    def inspect(handle, _count):
+        inspected.append(handle)
+        return is_input
+
+    kernel = SimpleNamespace(GetStdHandle=standard, GetNumberOfConsoleInputEvents=inspect)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+    if allowed:
+        assert prompt_module._app_windows_console_input(stdin) == 42
+    else:
+        with pytest.raises(OSError, match="current standard console"):
+            prompt_module._app_windows_console_input(stdin)
+    assert inspected == ([42] if crt_handle == app_handle == 42 else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overflow_retry", [False, True])
+async def test_windows_linear_console_drift_never_rebinds_or_attaches_again(
+    monkeypatch, capsys, overflow_retry,
+):
+    monkeypatch.setattr(prompt_module, "_WINDOWS_NATIVE_INPUT", True)
+    monkeypatch.setattr(prompt_module, "MAX_LINEAR_INPUT_BYTES", 5)
+    terminal = TtyPipe(-11)
+    checks = []
+    created = []
+    attachments = []
+    with create_pipe_input() as pipe, monkeypatch.context() as patch:
+        original = pipe.attach
+
+        def console(stdin):
+            assert stdin is terminal
+            checks.append(stdin)
+            return 42 if len(checks) <= 3 else 47
+
+        def create():
+            created.append(True)
+            return pipe
+
+        @contextmanager
+        def attach(callback):
+            attachments.append(True)
+            with original(callback):
+                yield
+
+        patch.setattr(prompt_module, "_app_windows_console_input", console)
+        patch.setattr(prompt_module, "create_input", create)
+        patch.setattr(pipe, "attach", attach)
+        prompt = PromptInput(input_stream=terminal, screen_reader_mode=True)
+        try:
+            if overflow_retry:
+                pipe.send_bytes(b"123456\rlater\r")
+            else:
+                pipe.send_bytes(b"first\r")
+                assert await asyncio.wait_for(prompt.read("fixture> "), 2) == "first"
+                pipe.send_bytes(b"later\r")  # Must not be read by the old adapter.
+            with pytest.raises(OSError, match="standard console changed before"):
+                await asyncio.wait_for(prompt.read("fixture> "), 2)
+        finally:
+            await prompt.aclose()
+    visible = capsys.readouterr()
+    assert len(checks) == 4 and created == [True] and attachments == [True]
+    assert visible.out.count("fixture> ") == 1 and "later" not in visible.out
+    assert ("UTF-8 byte limit" in visible.err) is overflow_retry

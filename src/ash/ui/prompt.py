@@ -9,17 +9,23 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.completion.base import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.history import DummyHistory
+from prompt_toolkit.input import create_input
 from prompt_toolkit.input.base import Input
+from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.base import Output
+from prompt_toolkit.shortcuts import PromptSession
 
 from ash.commands.slash import COMMANDS
 from ash.provider_catalog import BUILTIN_PROVIDERS
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
 from ash.ui.history import PrivateFileHistory
+from ash.ui.input_signals import PromptInterrupted
 from ash.ui.inline_surface import (
     ActivityDockView,
     InlinePromptSurface,
@@ -36,6 +42,7 @@ MAX_PATH_COMPLETION_SCAN_ENTRIES = 10_000
 MAX_PATH_COMPLETIONS = 200
 MAX_LINEAR_INPUT_BYTES = 1_000_000
 LINEAR_INPUT_READ_SIZE = 4096
+_WINDOWS_NATIVE_INPUT = sys.platform == "win32"
 
 
 def terminal_supports_cursor_ui(
@@ -481,6 +488,157 @@ class AshCompleter(Completer):
             yield from self._mcp_completions(prefix, word)
 
 
+def _warn_oversized_linear_input() -> None:
+    print(
+        f"Input line exceeded the {MAX_LINEAR_INPUT_BYTES:,} UTF-8 byte limit and was discarded.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _normalize_windows_console_text(value: str) -> str:
+    # The Win32 console can return a UTF-16 surrogate without its pair.
+    return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def _app_windows_console_input(stdin: TextIO) -> int:
+    """Bind default toolkit input to Ash's own current console."""
+    diagnostic = "Windows linear input requires Ash's current standard console"
+    if stdin is not sys.stdin or not stdin.isatty():
+        raise OSError(diagnostic)
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        handle = int(getattr(msvcrt, "get_osfhandle")(stdin.fileno()))
+        kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+        standard = kernel.GetStdHandle
+        standard.argtypes, standard.restype = [wintypes.DWORD], wintypes.HANDLE
+        events = kernel.GetNumberOfConsoleInputEvents
+        events.argtypes, events.restype = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL
+        count = wintypes.DWORD()
+        if (
+            handle in (0, -1, ctypes.c_void_p(-1).value)
+            or handle != standard(0xFFFFFFF6)  # STD_INPUT_HANDLE, (DWORD)-10
+            or not events(handle, ctypes.byref(count))
+        ):
+            raise OSError(diagnostic)
+    except (AttributeError, OSError, ValueError) as error:
+        raise OSError(diagnostic) from error
+    return handle
+
+
+class _WindowsLinearPrompt:
+    """Use the toolkit's Windows input adapter without a cursor-rendered prompt."""
+
+    def __init__(self, stdin: TextIO, input: Input | None) -> None:
+        self.owned_input = input is None
+        expected_console = _app_windows_console_input(stdin) if input is None else None
+        self._admitted_console = (stdin, expected_console) if expected_console is not None else None
+        self.input = input if input is not None else create_input()
+        try:
+            if expected_console is not None and _app_windows_console_input(stdin) != expected_console:
+                raise OSError("Ash's standard console changed while enabling Windows linear input")
+            self.session: PromptSession[str] = PromptSession(
+                input=self.input, output=DummyOutput(), history=DummyHistory(),
+            )
+        except BaseException as error:
+            if self.owned_input:
+                try:
+                    self.input.close()
+                except Exception as cleanup_error:
+                    error.add_note(f"Windows prompt input cleanup failed: {type(cleanup_error).__name__}")
+            raise
+
+    async def read(self, prompt: str) -> str:
+        safe_prompt = terminal_safe_text(prompt, single_line=True)
+        while True:
+            # The toolkit's Win32 reader retains its original handle, but raw
+            # mode looks up the process standard handle again on every prompt.
+            if self._admitted_console is not None:
+                stdin, admitted_handle = self._admitted_console
+                if _app_windows_console_input(stdin) != admitted_handle:
+                    raise OSError("Ash's standard console changed before Windows linear input")
+            sys.stdout.write(safe_prompt)
+            sys.stdout.flush()
+            oversized = False
+            revised = False
+            previous = ""
+            echoed = 0
+            buffer = self.session.default_buffer
+
+            def on_text_changed(changed: Buffer) -> None:
+                nonlocal oversized, previous, echoed, revised
+                text = changed.text
+                if oversized or (
+                    len(text) * 4 > MAX_LINEAR_INPUT_BYTES
+                    and len(_normalize_windows_console_text(text).encode("utf-8")) > MAX_LINEAR_INPUT_BYTES
+                ):
+                    oversized = True
+                    if text:
+                        changed.set_document(Document(), bypass_readonly=True)
+                    return
+                if not text.startswith(previous):
+                    # No cursor motion: identify the corrected line on submission.
+                    revised = True
+                    echoed = len(text)
+                else:
+                    limit = len(text)
+                    if limit and "\ud800" <= text[-1] <= "\udbff":
+                        limit -= 1  # Never echo an incomplete UTF-16 pair.
+                    if limit > echoed:
+                        appended = terminal_safe_text(
+                            _normalize_windows_console_text(text[echoed:limit]), single_line=True,
+                        )
+                        try:
+                            sys.stdout.write(appended)
+                            sys.stdout.flush()
+                        except (OSError, ValueError) as error:
+                            failed = OSError("Windows linear prompt output failed")
+                            if self.session.app.is_running:
+                                self.session.app.exit(exception=failed)
+                                return
+                            raise failed from error
+                        echoed = limit
+                previous = text
+
+            buffer.on_text_changed += on_text_changed
+            original: BaseException | None = None
+            try:
+                # The turn controller owns process SIGINT.  Disable the toolkit
+                # handler that could otherwise open an ambient error prompt.
+                raw_line = await self.session.prompt_async(
+                    handle_sigint=False, set_exception_handler=False,
+                )
+            except KeyboardInterrupt as error:
+                original = error
+                raise PromptInterrupted() from None
+            except BaseException as error:
+                original = error
+                raise
+            finally:
+                buffer.on_text_changed -= on_text_changed
+                try:
+                    print(flush=True)
+                except (OSError, ValueError):
+                    if original is None:
+                        raise OSError("Windows linear prompt output failed") from None
+                    original.add_note("Windows linear prompt also failed to finish output.")
+            line = _normalize_windows_console_text(raw_line)
+            if oversized or len(line.encode("utf-8")) > MAX_LINEAR_INPUT_BYTES:
+                _warn_oversized_linear_input()
+                continue
+            if revised or len(previous) > echoed:
+                visible = terminal_safe_text(line, single_line=True) or "(empty)"
+                print(f"Entered: {visible}", flush=True)
+            return line
+
+    def close(self) -> None:
+        if self.owned_input:
+            self.input.close()
+
+
 class PromptInput:
     """Prompt-toolkit input with a deterministic fallback for redirected stdin."""
 
@@ -513,6 +671,8 @@ class PromptInput:
         self.input_stream = input_stream or sys.stdin
         self.interactive = bool(getattr(self.input_stream, "isatty", lambda: False)())
         self._surface: InlinePromptSurface | None = None
+        self._windows_linear: _WindowsLinearPrompt | None = None
+        self._input_override = input
         self._completer: AshCompleter | None = None
         self._linear_input_buffer = ""
         self._linear_input_parts: list[str] = []
@@ -664,6 +824,11 @@ class PromptInput:
 
     async def read(self, prompt: str = "> ", *, context: str = "") -> str:
         if self.linear_mode:
+            if _WINDOWS_NATIVE_INPUT:
+                await asyncio.sleep(0)
+                if self._windows_linear is None:
+                    self._windows_linear = _WindowsLinearPrompt(self.input_stream, self._input_override)
+                return await self._windows_linear.read(prompt)
             return await self._read_linear(prompt)
         if self._surface is not None:
             return await self._surface.read(prompt, context=context)
@@ -680,14 +845,6 @@ class PromptInput:
         # Keep one byte of slack for a trailing CR until CRLF is resolved.
         storage_limit = MAX_LINEAR_INPUT_BYTES + 1
 
-        def warn_oversized() -> None:
-            print(
-                "Input line exceeded the "
-                f"{MAX_LINEAR_INPUT_BYTES:,} UTF-8 byte limit and was discarded.",
-                file=sys.stderr,
-                flush=True,
-            )
-
         while True:
             sys.stdout.write(safe_prompt)
             sys.stdout.flush()
@@ -697,7 +854,7 @@ class PromptInput:
                 line = self._linear_input_buffer[:newline].rstrip("\r")
                 self._linear_input_buffer = self._linear_input_buffer[newline + 1 :]
                 if len(line.encode("utf-8")) > MAX_LINEAR_INPUT_BYTES:
-                    warn_oversized()
+                    _warn_oversized_linear_input()
                     continue
                 return line
 
@@ -720,7 +877,7 @@ class PromptInput:
                     self._linear_input_discarding = False
                     self._linear_input_parts.clear()
                     self._linear_input_size = 0
-                    warn_oversized()
+                    _warn_oversized_linear_input()
                     continue
                 if self._linear_input_parts:
                     buffered_line = "".join(self._linear_input_parts).rstrip("\r")
@@ -728,7 +885,7 @@ class PromptInput:
                     self._linear_input_size = 0
                     if len(buffered_line.encode("utf-8")) <= MAX_LINEAR_INPUT_BYTES:
                         return buffered_line
-                    warn_oversized()
+                    _warn_oversized_linear_input()
                     continue
                 raise EOFError
 
@@ -776,7 +933,7 @@ class PromptInput:
 
                 if fallback_line is not None:
                     return fallback_line
-                warn_oversized()
+                _warn_oversized_linear_input()
                 continue
 
             loop = asyncio.get_running_loop()
@@ -866,13 +1023,20 @@ class PromptInput:
 
             if completed_line is not None:
                 return completed_line
-            warn_oversized()
+            _warn_oversized_linear_input()
+
+    def _close_windows_linear(self) -> None:
+        if self._windows_linear is not None:
+            current, self._windows_linear = self._windows_linear, None
+            current.close()
 
     def close(self) -> None:
+        self._close_windows_linear()
         if self._surface is not None:
             self._surface.close()
 
     async def aclose(self) -> None:
+        self._close_windows_linear()
         if self._surface is not None:
             await self._surface.aclose()
 
