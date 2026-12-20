@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -215,6 +216,79 @@ def test_interactive_cli_signal_cleans_command_and_records_unknown_outcome(
     interrupt_signal: signal.Signals,
     expected_exit_code: int,
 ) -> None:
+    _assert_interactive_signal_cleanup(
+        tmp_path,
+        interrupt_signal,
+        expected_exit_code,
+        cli=(sys.executable, "-m", "ash"),
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX terminal signal contract")
+def test_installed_interactive_cli_sigint_preserves_recovery(
+    tmp_path: Path,
+    assert_wheel_is_installed: Callable[[str, Path], tuple[str, str]],
+) -> None:
+    python = os.environ.get("ASH_SIGNAL_CANCEL_WHEEL_PYTHON")
+    wheel = os.environ.get("ASH_SIGNAL_CANCEL_WHEEL")
+    if python is None and wheel is None:
+        pytest.skip("requires the freshly installed CI wheel")
+    assert python is not None and wheel is not None
+    python_path = Path(python).absolute()
+    wheel_path = Path(wheel).absolute()
+    cli = python_path.with_name("ash")
+    assert python_path.is_file() and wheel_path.is_file() and cli.is_file()
+    version, digest = assert_wheel_is_installed(str(python_path), wheel_path)
+    model_posts = 0
+
+    class CatalogOnly(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path != "/v1/models":
+                self.send_error(404)
+                return
+            body = b'{"object":"list","data":[{"id":"local-model","max_model_len":32768}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            nonlocal model_posts
+            model_posts += 1
+            self.send_error(500, "This fixture must not request inference")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), CatalogOnly)
+    server.daemon_threads = True
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        _assert_interactive_signal_cleanup(
+            tmp_path,
+            signal.SIGINT,
+            130,
+            cli=(str(cli),),
+            local_api_base=f"http://127.0.0.1:{server.server_port}/v1",
+        )
+        assert model_posts == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+    print(f"Installed active SIGINT recovery: version={version} wheel_sha256={digest}")
+
+
+def _assert_interactive_signal_cleanup(
+    tmp_path: Path,
+    interrupt_signal: signal.Signals,
+    expected_exit_code: int,
+    *,
+    cli: tuple[str, ...],
+    local_api_base: str | None = None,
+) -> None:
     import fcntl
     import pty
     import struct
@@ -248,8 +322,15 @@ def test_interactive_cli_signal_cleans_command_and_records_unknown_outcome(
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+    if local_api_base is not None:
+        environment.pop("PYTHONPATH")
+        environment.pop("OPENAI_API_KEY")
+        environment.update(
+            ASH_MODEL="vllm/local-model",
+            VLLM_API_BASE=local_api_base,
+        )
     trust = subprocess.run(
-        [sys.executable, "-m", "ash", "trust", "add", str(workspace)],
+        [*cli, "trust", "add", str(workspace)],
         cwd=workspace,
         env=environment,
         text=True,
@@ -259,26 +340,35 @@ def test_interactive_cli_signal_cleans_command_and_records_unknown_outcome(
     )
     assert trust.returncode == 0, trust.stderr
 
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "ash",
-            "--db-directory",
-            str(db_directory),
-            "--mode",
-            "auto_approve",
-        ],
-        cwd=workspace,
-        env=environment,
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        close_fds=True,
-    )
-    os.close(slave)
+    def open_terminal(*args: str) -> tuple[int, subprocess.Popen[bytes]]:
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            process = subprocess.Popen(
+                [*cli, "--db-directory", str(db_directory), *args],
+                cwd=workspace,
+                env=environment,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                close_fds=True,
+            )
+        except BaseException:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+        return master, process
+
+    def close_terminal(master: int, process: subprocess.Popen[bytes]) -> None:
+        try:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+        finally:
+            os.close(master)
+
+    master, process = open_terminal("--mode", "auto_approve")
     captured = bytearray()
     try:
         deadline = time.monotonic() + 15
@@ -307,11 +397,19 @@ def test_interactive_cli_signal_cleans_command_and_records_unknown_outcome(
         try:
             process.wait(timeout=8)
         except subprocess.TimeoutExpired:
-            while select.select([master], [], [], 0)[0]:
+            drain_deadline = time.monotonic() + 1
+            while (
+                time.monotonic() < drain_deadline
+                and len(captured) < 128 * 1024
+                and select.select([master], [], [], 0)[0]
+            ):
                 try:
-                    captured.extend(os.read(master, 65_536))
+                    chunk = os.read(master, 65_536)
                 except OSError:
                     break
+                if not chunk:
+                    break
+                captured.extend(chunk)
             pytest.fail(
                 "interactive CLI did not finish cancellation: "
                 f"signal={interrupt_signal.name}, output={bytes(captured[-10000:])!r}"
@@ -347,9 +445,7 @@ def test_interactive_cli_signal_cleans_command_and_records_unknown_outcome(
 
         recovery = subprocess.run(
             [
-                sys.executable,
-                "-m",
-                "ash",
+                *cli,
                 "--db-directory",
                 str(db_directory),
                 "sessions",
@@ -376,8 +472,61 @@ def test_interactive_cli_signal_cleans_command_and_records_unknown_outcome(
         ]
         assert len(calls_after_restart) == 1
         assert store.verify_audit_log(session_id) == []
+
+        if local_api_base is not None:
+            call_id = calls[0].call_id
+
+            def recovered_command_audit():
+                return [
+                    row for row in store.list_audit_logs(session_id)
+                    if row.action_type == "command_run" and row.target_resource == "run_command"
+                    and row.details.get("call_id") == call_id
+                    and row.details.get("recovered") is True
+                ]
+
+            assert reports[0]["unknown_calls"] == [{"call_id": call_id, "tool": "run_command"}]
+            audit = recovered_command_audit()
+            assert len(audit) == 1
+            assert audit[0].result == "FAILURE"
+            assert audit[0].details["dispatched"] is True
+            assert audit[0].details["ambiguous"] is True
+            assert audit[0].details["replayed"] is False
+
+            resume_deadline = time.monotonic() + 20
+            resumed_master, resumed = open_terminal("--session", session_id)
+            resumed_output = bytearray()
+
+            def wait_for(marker: bytes) -> None:
+                while marker not in resumed_output and resumed.poll() is None:
+                    remaining = resume_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if select.select([resumed_master], [], [], min(0.05, remaining))[0]:
+                        chunk = os.read(resumed_master, 65_536)
+                        if not chunk:
+                            break
+                        resumed_output.extend(chunk)
+                assert marker in resumed_output, (marker, resumed.poll(), resumed_output[-3000:])
+
+            try:
+                wait_for(b"\r\n> ")
+                assert b"Saved recovery needs attention" in resumed_output
+                os.write(resumed_master, b"/status\r")
+                wait_for(f"Session: {session_id}".encode())
+                wait_for(b"Recovery attention: 1 unknown tool(s), 0 unresolved file(s)")
+                os.write(resumed_master, b"/exit\r")
+                remaining = resume_deadline - time.monotonic()
+                assert remaining > 0, "shared resume deadline expired before exit"
+                assert resumed.wait(timeout=remaining) == 0
+            finally:
+                close_terminal(resumed_master, resumed)
+
+            reopened_calls = store.load_session(session_id).tool_calls
+            assert len(reopened_calls) == 1
+            assert reopened_calls[0].call_id == call_id
+            assert store.interrupted_recovery_reports(session_id) == reports
+            assert recovered_command_audit() == audit
+            assert store.verify_audit_log(session_id) == []
+            assert not (workspace / "survived.marker").exists()
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-        os.close(master)
+        close_terminal(master, process)

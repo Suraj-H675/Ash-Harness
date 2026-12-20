@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import tomllib
-import zipfile
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -147,45 +147,6 @@ def _stop_pty_cli(master: int, process: subprocess.Popen[bytes]) -> None:
             process.kill()
             process.wait(timeout=5)
     os.close(master)
-
-
-def _assert_wheel_is_installed(
-    python_executable: str,
-    wheel_path: Path,
-) -> tuple[str, str]:
-    identity_code = (
-        "import ash, importlib.metadata, json, pathlib, sys; "
-        "print(json.dumps({'path': str(pathlib.Path(ash.__file__).resolve()), "
-        "'prefix': str(pathlib.Path(sys.prefix).resolve()), "
-        "'version': importlib.metadata.version('ash-ai')}))"
-    )
-    result = subprocess.run(
-        [python_executable, "-I", "-c", identity_code],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    identity = json.loads(result.stdout)
-    package_file = Path(identity["path"])
-    prefix = Path(identity["prefix"])
-    assert package_file.is_relative_to(prefix), (package_file, prefix)
-    assert "site-packages" in package_file.parts, package_file
-
-    package_root = package_file.parent
-    with zipfile.ZipFile(wheel_path) as wheel:
-        members = [
-            name
-            for name in wheel.namelist()
-            if name.startswith("ash/") and not name.endswith("/")
-        ]
-        assert members
-        for name in members:
-            installed = package_root / Path(name).relative_to("ash")
-            assert installed.read_bytes() == wheel.read(name), name
-
-    return str(identity["version"]), hashlib.sha256(wheel_path.read_bytes()).hexdigest()
 
 
 def _installed_session_snapshot(
@@ -1591,7 +1552,9 @@ def test_first_run_local_provider_picker_ctrl_c_cancels_setup(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
-def test_installed_setup_picker_can_cancel_without_saving(tmp_path: Path) -> None:
+def test_installed_setup_picker_can_cancel_without_saving(
+    tmp_path: Path, assert_wheel_is_installed: Callable[[str, Path], tuple[str, str]],
+) -> None:
     """Cancel the installed setup picker before any provider is selected."""
     import errno
     import socket
@@ -1605,7 +1568,7 @@ def test_installed_setup_picker_can_cancel_without_saving(tmp_path: Path) -> Non
     wheel = Path(wheel_value).absolute()
     cli = python_executable.with_name("ash")
     assert python_executable.is_file() and wheel.is_file() and cli.is_file()
-    version, digest = _assert_wheel_is_installed(str(python_executable), wheel)
+    version, digest = assert_wheel_is_installed(str(python_executable), wheel)
 
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
@@ -1682,7 +1645,7 @@ def test_installed_setup_picker_can_cancel_without_saving(tmp_path: Path) -> Non
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pseudo-terminal contract")
 def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
-    tmp_path: Path,
+    tmp_path: Path, assert_wheel_is_installed: Callable[[str, Path], tuple[str, str]],
 ) -> None:
     """One real first-run TTY journey; CI can target the installed wheel."""
     python_executable = sys.executable
@@ -1734,7 +1697,7 @@ def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
             / "public-v0.5.1-wheel.sha256"
         ).read_text(encoding="ascii").strip()
         assert old_digest == expected_digest, old_digest
-        old_version, installed_old_digest = _assert_wheel_is_installed(
+        old_version, installed_old_digest = assert_wheel_is_installed(
             python_executable, old_wheel
         )
         assert installed_old_digest == old_digest
@@ -2106,7 +2069,7 @@ def test_fresh_cli_setup_reaches_approved_edit_test_and_safe_resume(
                 installation.stderr,
             )
 
-            candidate_version, candidate_digest = _assert_wheel_is_installed(
+            candidate_version, candidate_digest = assert_wheel_is_installed(
                 python_executable, upgrade_wheel
             )
             # The candidate must match the checkout's intended package version,

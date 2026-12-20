@@ -76,6 +76,22 @@ jobs:
           uv run --locked pytest -s -q \
             tests/e2e/test_cli_terminal_fallbacks.py::test_installed_setup_picker_can_cancel_without_saving \
             --timeout=90 --timeout-method=thread
+      - name: Installed wheel active command SIGINT and resume
+        # Shared 20s reopen deadline plus cleanup; keep the fatal watchdog last.
+        env:
+          ASH_SIGNAL_CANCEL_WHEEL_PYTHON: ${{ github.workspace }}/.smoke-venv/bin/python
+        shell: bash
+        run: |
+          set -eu
+          set -- "$GITHUB_WORKSPACE"/dist/ash_ai-*.whl
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo >&2 "Expected exactly one Ash candidate wheel"
+            exit 1
+          fi
+          export ASH_SIGNAL_CANCEL_WHEEL="$1"
+          uv run --locked pytest -s -q \
+            tests/e2e/test_cli_sigterm_command_cleanup.py::test_installed_interactive_cli_sigint_preserves_recovery \
+            --timeout=150 --timeout-method=thread
       - name: Installed wheel upper-bound Python smoke
         shell: bash
         run: |
