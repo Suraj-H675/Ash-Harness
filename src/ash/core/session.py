@@ -32,6 +32,10 @@ from ash.core.goals import (
     bounded_goal_text,
     validate_goal_continuation_limit,
 )
+from ash.core.windows_session_coordination import (
+    WindowsSessionCoordinationDirectory,
+    WindowsSessionFileLease,
+)
 from ash.providers.identifiers import MAX_MODEL_IDENTIFIER_BYTES
 
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
@@ -53,6 +57,7 @@ from ash.sqlite_utils import (
 if TYPE_CHECKING:
     from ash.safety.guard import SafetyGuard
     from ash.safety.policy import PermissionPolicy
+    from ash.safety.windows_anchored_read import WindowsStorageIdentity
 
 try:
     import fcntl
@@ -706,12 +711,14 @@ class _DatabaseCoordinationState:
 
 
 _db_coordination_states_guard = threading.Lock()
-_db_coordination_states: dict[str, _DatabaseCoordinationState] = {}
+_db_coordination_states: dict[str | tuple[WindowsStorageIdentity, str], _DatabaseCoordinationState] = {}
 
 
-def _database_coordination_state(db_path: str) -> _DatabaseCoordinationState:
+def _database_coordination_state(
+    key: str | tuple[WindowsStorageIdentity, str],
+) -> _DatabaseCoordinationState:
     with _db_coordination_states_guard:
-        return _db_coordination_states.setdefault(db_path, _DatabaseCoordinationState())
+        return _db_coordination_states.setdefault(key, _DatabaseCoordinationState())
 
 
 def _database_coordination_lock_path(db_path: str) -> Path:
@@ -767,8 +774,12 @@ def _acquire_database_coordination(
     *,
     exclusive: bool,
     coordination_parent_descriptor: int | None = None,
-) -> Any:
-    state = _database_coordination_state(db_path)
+    windows_directory: WindowsSessionCoordinationDirectory | None = None,
+) -> Callable[[], None]:
+    if windows_directory is not None and (os.name != "nt" or coordination_parent_descriptor is not None):
+        raise SessionStorageError("Conflicting session database coordination authority")
+    key = db_path if windows_directory is None else windows_directory.coordination_key(db_path)
+    state = _database_coordination_state(key)
     thread_id = threading.get_ident()
     with state.condition:
         if exclusive:
@@ -802,15 +813,22 @@ def _acquire_database_coordination(
             state.reader_threads[thread_id] = current_thread_readers + 1
 
     descriptor: int | None = None
+    native_lease: WindowsSessionFileLease | None = None
     try:
-        descriptor = _open_database_coordination_file(
-            db_path,
-            parent_descriptor=coordination_parent_descriptor,
-        )
-        lock_release = lock_session_database_file(descriptor, exclusive=exclusive)
+        if windows_directory is None:
+            descriptor = _open_database_coordination_file(
+                db_path,
+                parent_descriptor=coordination_parent_descriptor,
+            )
+            lock_release = lock_session_database_file(descriptor, exclusive=exclusive)
+        else:
+            native_lease = WindowsSessionFileLease(db_path, windows_directory, exclusive=exclusive)
+            native_lease.acquire()
     except BaseException as exc:
         try:
-            if descriptor is not None:
+            if native_lease is not None:
+                native_lease.close()
+            elif descriptor is not None:
                 os.close(descriptor)
         except OSError:
             exc.add_note("Session database coordination descriptor cleanup also failed.")
@@ -838,7 +856,10 @@ def _acquire_database_coordination(
         released = True
         release_error: BaseException | None = None
         try:
-            close_session_lock_file(descriptor, lock_release)
+            if native_lease is not None:
+                native_lease.close()
+            elif descriptor is not None:
+                close_session_lock_file(descriptor, lock_release)
         except BaseException as exc:  # pragma: no cover - OS-level failure.
             release_error = exc
         with state.condition:
@@ -854,11 +875,26 @@ def _acquire_database_coordination(
                     state.reader_threads.pop(thread_id, None)
             state.condition.notify_all()
         if release_error is not None:
+            if native_lease is not None and not isinstance(release_error, Exception):
+                raise release_error
             raise SessionStorageError(
                 f"Could not release session database coordination lock: {release_error}"
             ) from release_error
 
     return release
+
+
+def _acquire_database_coordination_from_parent(
+    db_path: str, *, exclusive: bool,
+    parent: AnchoredDirectory | WindowsSessionCoordinationDirectory,
+) -> Callable[[], None]:
+    if isinstance(parent, WindowsSessionCoordinationDirectory):
+        return _acquire_database_coordination(
+            db_path, exclusive=exclusive, windows_directory=parent,
+        )
+    return _acquire_database_coordination(
+        db_path, exclusive=exclusive, coordination_parent_descriptor=parent.descriptor,
+    )
 
 
 @contextmanager
@@ -1817,10 +1853,8 @@ def get_db_connection(
     conn: sqlite3.Connection | None = None
     try:
         with database.parent_directory(label="session database") as parent:
-            release = _acquire_database_coordination(
-                str(normalized_path),
-                exclusive=False,
-                coordination_parent_descriptor=parent.descriptor,
+            release = _acquire_database_coordination_from_parent(
+                str(normalized_path), exclusive=False, parent=parent,
             )
             conn = database.connect(
                 label="session database",

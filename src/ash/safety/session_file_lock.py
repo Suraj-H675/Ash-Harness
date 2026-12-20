@@ -59,6 +59,12 @@ def _try_windows_lock(
     if not stat.S_ISREG(os.fstat(descriptor).st_mode) or os.get_inheritable(descriptor):
         raise OSError(errno.EINVAL, "session lock needs a regular, non-inheritable handle")
     handle = getattr(msvcrt, "get_osfhandle")(descriptor)
+    return _try_windows_handle_lock(handle, exclusive=exclusive)
+
+
+def _try_windows_handle_lock(
+    handle: int, *, exclusive: bool,
+) -> Callable[[], None] | None:
     lock, unlock = _windows_lock_functions()
     # Reserve byte zero of the dedicated lock file, even when the file is empty.
     # Never submit pending overlapped I/O just to wait for another owner.
@@ -106,9 +112,29 @@ def try_lock_session_file(descriptor: int) -> Callable[[], None] | None:
 def _wait_windows_database_lock(
     descriptor: int, *, exclusive: bool,
 ) -> Callable[[], None]:
+    return _wait_windows_lock(lambda: _try_windows_lock(descriptor, exclusive=exclusive))
+
+
+def lock_windows_session_database_handle(
+    handle: int, *, exclusive: bool,
+) -> Callable[[], None]:
+    """Lock a borrowed dedicated HANDLE already verified by the Windows opener.
+
+    The original owner must keep the non-inheritable synchronous handle live
+    through unlock. This primitive has no ownership transfer or path fallback.
+    """
+
+    if os.name != "nt":
+        raise OSError(errno.ENOSYS, "Windows database coordination locking is unavailable")
+    return _wait_windows_lock(lambda: _try_windows_handle_lock(handle, exclusive=exclusive))
+
+
+def _wait_windows_lock(
+    attempt: Callable[[], Callable[[], None] | None],
+) -> Callable[[], None]:
     deadline = time.monotonic() + _WINDOWS_COORDINATION_WAIT_SECONDS
     while time.monotonic() < deadline:
-        release = _try_windows_lock(descriptor, exclusive=exclusive)
+        release = attempt()
         if release is not None:
             return release
         remaining = deadline - time.monotonic()

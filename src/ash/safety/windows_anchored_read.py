@@ -190,10 +190,37 @@ class _WindowsReadApi:
         )
 
     def duplicate_reference(self, reference: int) -> int:
+        duplicate = ctypes.c_void_p()
+        self._duplicate_reference_into(reference, duplicate)
+        assert duplicate.value is not None
+        return duplicate.value
+
+    @contextmanager
+    def own_reference_duplicate(self, reference: int) -> Iterator[int]:
+        # The duplicate output is close-owned before the native call. Do not
+        # transfer ownership across a Python return/assignment boundary.
+        duplicate = ctypes.c_void_p()
+        primary: BaseException | None = None
+        try:
+            self._duplicate_reference_into(reference, duplicate)
+            assert duplicate.value is not None
+            yield duplicate.value
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            if duplicate.value and duplicate.value != ctypes.c_void_p(-1).value:
+                try:
+                    self.close(duplicate.value)
+                except OSError:
+                    if primary is None:
+                        raise
+                    primary.add_note("Closing the Windows storage directory reference also failed.")
+
+    def _duplicate_reference_into(self, reference: int, duplicate: ctypes.c_void_p) -> None:
         # Keep the proven object alive without closing the caller's handle,
         # granting extra rights, or inheriting the new reference.
         owner_process = self._current_process()
-        duplicate = ctypes.c_void_p()
         if not self._duplicate(
             owner_process, reference, owner_process, ctypes.byref(duplicate),
             0, False, _DUPLICATE_SAME_ACCESS,
@@ -201,7 +228,6 @@ class _WindowsReadApi:
             raise self._last_error()
         if not duplicate.value or duplicate.value == ctypes.c_void_p(-1).value:
             raise OSError("Windows storage could not retain a live reference handle")
-        return duplicate.value
 
     def open_relative(self, parent: int, name: bytes) -> int:
         buffer = ctypes.create_string_buffer(name, len(name) + 2)
@@ -289,3 +315,20 @@ def open_existing_pinned_windows_child(
             api.close(child)
     finally:
         api.close(reference)
+
+
+@contextmanager
+def retain_pinned_windows_directory(
+    directory_handle: int, *, directory_identity: WindowsStorageIdentity,
+) -> Iterator[int]:
+    """Keep the exact ordinary directory live in one non-inheritable owner scope.
+
+    The caller keeps its trusted directory handle live until duplication.
+    The yielded duplicate is borrowed and must not be closed by the caller.
+    This retains identity and the original open, not an ACL or content snapshot.
+    """
+
+    api = _windows_read_api()
+    with api.own_reference_duplicate(directory_handle) as duplicate:
+        _check_handle(api.info(duplicate), directory=True, expected=directory_identity)
+        yield duplicate

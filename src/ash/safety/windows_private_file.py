@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import cache
+from pathlib import PureWindowsPath
 
 from ash.safety.windows_anchored_read import (
     _FILE_STANDARD_INFO,
@@ -70,8 +71,9 @@ class _AceHeader(ctypes.Structure):
 
 def _check_private_dacl(
     *, user_owns_file: bool, control: int, entries: list[tuple[str, int, int, int]],
+    entry_flags: int = 0,
 ) -> None:
-    expected = [(role, 0, 0, _FILE_ALL_ACCESS) for role in ("owner", "system")]
+    expected = [(role, 0, entry_flags, _FILE_ALL_ACCESS) for role in ("owner", "system")]
     if (
         not user_owns_file
         or control & (_DACL_PRESENT | _DACL_PROTECTED) != (_DACL_PRESENT | _DACL_PROTECTED)
@@ -194,6 +196,9 @@ class _WindowsPrivateFileApi:
             yield _PrivateSecurity(user, system.value, descriptor.value)
 
     def require_local_ntfs(self, directory: int) -> None:
+        self.local_ntfs_path(directory)
+
+    def local_ntfs_path(self, directory: int) -> PureWindowsPath:
         path = ctypes.create_unicode_buffer(32768)
         returned = self._final_name(directory, ctypes.addressof(path), len(path), 0)
         self._require_success(returned)
@@ -207,6 +212,7 @@ class _WindowsPrivateFileApi:
         self._require_success(self._volume(directory, None, 0, None, None, None, ctypes.addressof(fs), len(fs)))
         if fs.value != "NTFS":
             raise OSError("Windows private file creation requires a local fixed NTFS volume")
+        return PureWindowsPath(path.value[len(prefix):])
 
     @contextmanager
     def security_info(
@@ -232,6 +238,14 @@ class _WindowsPrivateFileApi:
                 raise OSError("Windows private file directory is not owned by the current user")
 
     def verify_file(self, handle: int, security: _PrivateSecurity) -> None:
+        self.verify_protected_acl(handle, security)
+        standard = self.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo)
+        if standard.end_of_file != 0:
+            raise OSError("new Windows private file is not empty")
+
+    def verify_protected_acl(
+        self, handle: int, security: _PrivateSecurity, *, entry_flags: int = 0,
+    ) -> None:
         with self.security_info(handle, include_dacl=True) as (owner, dacl, descriptor):
             if not owner.value or not dacl.value or not self._valid_acl(dacl):
                 raise OSError("Windows private file owner or ACL could not be verified")
@@ -259,11 +273,8 @@ class _WindowsPrivateFileApi:
                 entries.append((role, header.kind, header.flags, mask))
             _check_private_dacl(
                 user_owns_file=bool(self._equal_sid(owner, security.user)),
-                control=flags.value, entries=entries,
+                control=flags.value, entries=entries, entry_flags=entry_flags,
             )
-        standard = self.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo)
-        if standard.end_of_file != 0:
-            raise OSError("new Windows private file is not empty")
 
     def create_relative(self, parent: int, name: bytes, security: _PrivateSecurity) -> int:
         handle = ctypes.c_void_p()
@@ -420,3 +431,24 @@ def open_private_windows_database_lock(
         with api.open_coordination_lock_relative(directory, leaf, security) as handle:
             _verify_private_child(api, directory, directory_identity, handle, security)
             yield handle
+
+def verify_private_windows_database_directory(
+    directory: int, *, directory_identity: WindowsStorageIdentity, expected_path: PureWindowsPath,
+) -> None:
+    """Verify a live Windows database parent, without opening a pathname.
+
+    The caller already owns the directory handle and must keep it live.
+    This checks an exact physical local NTFS name and rejects a DACL that
+    could let later SQLite sidecars inherit broader access.
+    """
+
+    api = _windows_private_api()
+    with api.private_security() as security:
+        _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
+        # PureWindowsPath equality folds case; a case-sensitive NTFS directory
+        # could then compare equal to a different name. Require the held name.
+        if api.local_ntfs_path(directory).parts != expected_path.parts:
+            raise OSError("Windows session database parent path does not match its held directory")
+        # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, owner and SYSTEM only.
+        api.verify_protected_acl(directory, security, entry_flags=0x03)
+        _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
