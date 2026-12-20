@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes as c
+import errno
 import os
 
 import pytest
@@ -192,7 +194,8 @@ def test_new_job_is_unnamed_noninherited_and_has_only_kill_on_close(monkeypatch)
     assert calls == [0x2000]
 
 
-def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monkeypatch):
+@pytest.mark.parametrize("capture", [False, True])
+def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monkeypatch, capture):
     api = native._WindowsJobApi.__new__(native._WindowsJobApi)
     events = []
     lists = {}
@@ -201,6 +204,13 @@ def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monk
         handle = 44 if readable else 55
         owned.callback(events.append, ("close", handle))
         return handle
+
+    def pipe_writer(fd, owned):
+        handle = {6: 66, 7: 77}[fd]
+        owned.callback(events.append, ("close", handle))
+        return handle
+
+    expected_writers = [66, 77] if capture else [55]
 
     def init(buffer, slots, flags, output):
         assert slots == 2 and flags == 0
@@ -220,12 +230,14 @@ def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monk
         assert c.wstring_at(args) == _EXE and c.wstring_at(env) == "SystemRoot=C:\\Windows"
         assert set(lists) == {0x0002000D, 0x00020002}
         assert list(lists[0x0002000D][0]) == [11]
-        assert list(lists[0x00020002][0]) == [44, 55]
+        assert list(lists[0x00020002][0]) == [44, *expected_writers]
         assert lists[0x0002000D][1] == c.sizeof(c.c_void_p)
-        assert lists[0x00020002][1] == 2 * c.sizeof(c.c_void_p)
+        assert lists[0x00020002][1] == (1 + len(expected_writers)) * c.sizeof(c.c_void_p)
         cfg = c.cast(startup, c.POINTER(native._StartupInfoEx)).contents
         assert cfg.attributes and cfg.info.size == c.sizeof(native._StartupInfoEx)
-        assert (cfg.info.flags, cfg.info.stdin, cfg.info.stdout, cfg.info.stderr) == (0x100, 44, 55, 55)
+        assert (cfg.info.flags, cfg.info.stdin, cfg.info.stdout, cfg.info.stderr) == (
+            0x100, 44, expected_writers[0], expected_writers[-1],
+        )
         info = c.cast(output, c.POINTER(native._ProcessInformation)).contents
         info.process, info.thread, info.pid = 22, 33, 101
         events.append(("created-suspended", 22))
@@ -233,16 +245,18 @@ def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monk
 
     monkeypatch.setattr(c, "get_last_error", lambda: 122, raising=False)
     monkeypatch.setattr(api, "_null", null)
+    monkeypatch.setattr(api, "_pipe_writer", pipe_writer)
     monkeypatch.setattr(api, "_init_attributes", init, raising=False)
     monkeypatch.setattr(api, "_update_attribute", update, raising=False)
     monkeypatch.setattr(api, "_create", create, raising=False)
     monkeypatch.setattr(api, "require_no_thread_token", lambda: events.append(("thread-check", None)))
     monkeypatch.setattr(api, "_delete_attributes", lambda _: events.append(("attrs", "freed")), raising=False)
     process = native._ProcessInformation()
-    api.create_suspended(11, _EXE, _EXE, _CWD, "SystemRoot=C:\\Windows\0", process)
+    api.create_suspended(11, _EXE, _EXE, _CWD, "SystemRoot=C:\\Windows\0", process, (6, 7) if capture else None)
     assert (process.process, process.thread, process.pid) == (22, 33, 101)
     assert events == [
-        ("thread-check", None), ("created-suspended", 22), ("attrs", "freed"), ("close", 55), ("close", 44),
+        ("thread-check", None), ("created-suspended", 22), ("attrs", "freed"),
+        *(("close", handle) for handle in reversed(expected_writers)), ("close", 44),
     ]
 
 
@@ -316,3 +330,290 @@ def test_unsupported_host_never_launches_native_job():
     with pytest.raises(native.WindowsJobError, match="unavailable"):
         with _open():
             pytest.fail("unsupported platform started a job")
+
+
+class _CaptureApi(_FakeApi):
+    def __init__(self, *, hold_output=False, data=(b"fixture out", b"fixture err")):
+        super().__init__(root_exited=True)
+        self.hold_output = hold_output
+        self.data = data
+        self.members = 2 if hold_output else 0
+        self.writers = ()
+        self.held = []
+
+    def create_suspended(self, job, exe, args, cwd, env, out, writers):
+        super().create_suspended(job, exe, args, cwd, env, out)
+        self.writers = writers
+        for fd, data in zip(writers, self.data, strict=True):
+            assert not os.get_inheritable(fd) and os.get_blocking(fd)
+            assert os.write(fd, data) == len(data)
+            if self.hold_output:
+                self.held.append(os.dup(fd))
+
+    def resume(self, thread):
+        for fd in self.writers:
+            with pytest.raises(OSError) as error:
+                os.fstat(fd)
+            assert error.value.errno == errno.EBADF
+        super().resume(thread)
+
+    def stop_job(self, job):
+        for fd in self.held:
+            os.close(fd)
+        self.held.clear()
+        super().stop_job(job)
+
+
+def _capture(*, limit=64, timeout=2.0):
+    return native.capture_windows_owned_job_output(
+        _EXE, ["one argument"], cwd=_CWD, environment=_ENV,
+        timeout=timeout, max_output_bytes=limit,
+    )
+
+
+@pytest.mark.asyncio
+async def test_captured_streams_are_distinct_and_same_job_settles(monkeypatch):
+    api = _CaptureApi()
+    monkeypatch.setattr(native, "_windows_job_api", lambda: api)
+    captured = await _capture()
+    assert captured == native.WindowsOwnedJobCapture(
+        b"fixture out", b"fixture err", native.WindowsJobObservation(9, True, 0),
+    )
+    assert ("stop-job", 11) not in api.events
+    assert api.events[-2:] == [("close", 11), ("close", 22)]
+
+
+@pytest.mark.asyncio
+async def test_output_limit_stops_owned_job_even_with_signaled_root(monkeypatch):
+    from ash.sandbox.process_utils import ProcessOutputLimitExceeded
+
+    api = _CaptureApi(hold_output=True, data=(b"abcdefghijkl", b""))
+    monkeypatch.setattr(native, "_windows_job_api", lambda: api)
+    with pytest.raises(ProcessOutputLimitExceeded) as error:
+        await _capture(limit=5)
+    assert (error.value.stdout, error.value.stderr) == (b"abcde", b"")
+    assert error.value.interrupted is True
+    assert api.events.count(("stop-job", 11)) == 1
+    assert not api.held and api.members == 0
+    assert api.events[-2:] == [("close", 11), ("close", 22)]
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_settles_job_before_unwinding_read_ends(monkeypatch):
+    api = _CaptureApi(hold_output=True)
+    resume, cleanup, permit = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_resume, original_stop, original_active = api.resume, api.stop_job, api.active
+
+    def on_resume(thread):
+        original_resume(thread)
+        resume.set()
+
+    def on_stop(job):
+        assert job == 11
+        cleanup.set()
+
+    def active(job):
+        if cleanup.is_set() and permit.is_set() and api.members:
+            original_stop(job)
+        return original_active(job)
+
+    monkeypatch.setattr(api, "resume", on_resume)
+    monkeypatch.setattr(api, "stop_job", on_stop)
+    monkeypatch.setattr(api, "active", active)
+    monkeypatch.setattr(native, "_windows_job_api", lambda: api)
+    task = asyncio.create_task(_capture())
+    try:
+        await asyncio.wait_for(resume.wait(), 2)
+        task.cancel("primary")
+        await asyncio.wait_for(cleanup.wait(), 2)
+        task.cancel("repeat")
+        await asyncio.sleep(0)
+    finally:
+        permit.set()
+    with pytest.raises(asyncio.CancelledError, match="primary") as error:
+        await task
+    assert any("repeated cancellation" in note for note in error.value.__notes__)
+    assert api.events.count(("stop-job", 11)) == 1
+    assert not api.held and api.members == 0
+    assert api.events[-2:] == [("close", 11), ("close", 22)]
+
+
+@pytest.mark.asyncio
+async def test_job_timeout_settles_without_waiting_for_output_eof(monkeypatch):
+    api = _CaptureApi(hold_output=True)
+    monkeypatch.setattr(native, "_windows_job_api", lambda: api)
+    with pytest.raises(TimeoutError):
+        await _capture(timeout=0.05)
+    assert api.events.count(("stop-job", 11)) == 1
+    assert not api.held and api.members == 0
+    assert api.events[-2:] == [("close", 11), ("close", 22)]
+
+
+@pytest.mark.asyncio
+async def test_invalid_output_limit_does_not_obtain_native_api(monkeypatch):
+    monkeypatch.setattr(native, "_windows_job_api", lambda: pytest.fail("capture entered native code"))
+    with pytest.raises(ValueError, match="output budget"):
+        await _capture(limit=0)
+
+
+def test_capture_duplicates_only_explicit_pipe_writer(monkeypatch):
+    from contextlib import ExitStack
+
+    api = native._WindowsJobApi.__new__(native._WindowsJobApi)
+    closed = []
+    monkeypatch.setattr(api, "close", closed.append)
+    monkeypatch.setattr(api, "_process", lambda: 101, raising=False)
+    monkeypatch.setattr(api, "_file_type", lambda handle: 3 if handle in (701, 702) else 2, raising=False)
+    monkeypatch.setattr(native, "_descriptor_handle", lambda fd: {13: 701, 14: 703}[fd])
+
+    def duplicate(source, handle, target, output, access, inherit, flags):
+        assert (source, handle, target, access, inherit, flags) == (101, 701, 101, 0, True, 2)
+        c.cast(output, c.POINTER(c.c_void_p)).contents.value = 702
+        return True
+
+    def handle_info(handle, result):
+        assert handle == 702
+        c.cast(result, c.POINTER(c.c_uint32)).contents.value = 1
+        return True
+
+    monkeypatch.setattr(api, "_duplicate", duplicate, raising=False)
+    monkeypatch.setattr(api, "_handle_information", handle_info, raising=False)
+    with ExitStack() as owned:
+        with pytest.raises(native.WindowsJobError, match="anonymous pipe"):
+            api._pipe_writer(14, owned)
+        assert api._pipe_writer(13, owned) == 702
+        assert closed == []
+    assert closed == [702]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_async_cleanup_preserves_primary_timeout(monkeypatch):
+    api = _CaptureApi(hold_output=True)
+
+    def accepted_without_observation(job):
+        api.events.append(("stop-job", job))
+
+    monkeypatch.setattr(api, "stop_job", accepted_without_observation)
+    monkeypatch.setattr(native, "_windows_job_api", lambda: api)
+    try:
+        with pytest.raises(TimeoutError) as error:
+            await native.capture_windows_owned_job_output(
+                _EXE, ["one argument"], cwd=_CWD, environment=_ENV,
+                timeout=0.02, cleanup_timeout=0.02, max_output_bytes=64,
+            )
+        assert any("settlement is unconfirmed" in note for note in error.value.__notes__)
+        assert api.events.count(("stop-job", 11)) == 1
+        assert api.members == 2  # Context exit is not a second settlement proof.
+        assert api.events[-2:] == [("close", 11), ("close", 22)]
+    finally:
+        for fd in api.held:
+            os.close(fd)
+
+
+@pytest.mark.asyncio
+async def test_pending_direct_caller_cancellation_prevents_any_launch(monkeypatch):
+    monkeypatch.setattr(native, "_windows_job_api", lambda: pytest.fail("pending cancel entered native code"))
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel("pending before direct await")
+    with pytest.raises(asyncio.CancelledError, match="pending before direct await"):
+        await _capture()
+    task.uncancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["resume", "thread-close"])
+async def test_capture_failed_start_with_owned_job_yields_during_rollback(monkeypatch, phase):
+    api = _CaptureApi(hold_output=True)
+    requested, permitted = asyncio.Event(), asyncio.Event()
+    startup_error = OSError("fixture startup failure")
+    original_resume, original_close, original_stop, original_active = (
+        api.resume, api.close, api.stop_job, api.active,
+    )
+
+    def resume(thread):
+        if phase == "resume":
+            raise startup_error
+        original_resume(thread)
+
+    def close(handle):
+        if handle == 33 and phase == "thread-close":
+            raise startup_error
+        original_close(handle)
+
+    def request(job):
+        assert job == 11
+        requested.set()
+
+    def active(job):
+        if requested.is_set() and permitted.is_set() and api.members:
+            original_stop(job)
+        return original_active(job)
+
+    def refuse_synchronous_cleanup(*_):
+        pytest.fail("captured startup attempted synchronous job polling")
+
+    monkeypatch.setattr(api, "resume", resume)
+    monkeypatch.setattr(api, "close", close)
+    monkeypatch.setattr(api, "stop_job", request)
+    monkeypatch.setattr(api, "active", active)
+    monkeypatch.setattr(native.WindowsOwnedJobProcess, "_close", refuse_synchronous_cleanup)
+    monkeypatch.setattr(native, "_windows_job_api", lambda: api)
+    task = asyncio.create_task(_capture())
+    try:
+        try:
+            await asyncio.wait_for(requested.wait(), 1)
+            assert not task.done()
+            assert ("close", 22) not in api.events and api.members > 0
+        finally:
+            permitted.set()
+        with pytest.raises(OSError, match="fixture startup failure") as error:
+            await task
+        assert error.value is startup_error
+        assert api.events.count(("stop-job", 11)) == 1
+        assert not api.held and api.members == 0
+        assert api.events[-2:] == [("close", 11), ("close", 22)]
+    finally:
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            for fd in api.held:
+                os.close(fd)
+
+
+@pytest.mark.asyncio
+async def test_capture_unverified_suspended_root_rolls_back_asynchronously(monkeypatch):
+    api = _CaptureApi()
+    requested, permitted = asyncio.Event(), asyncio.Event()
+    startup_error = OSError("fixture membership failure")
+
+    def fail_membership(process, job):
+        assert (process, job) == (22, 11)
+        raise startup_error
+
+    def request_root(process):
+        assert process == 22
+        requested.set()
+
+    def exited(process, milliseconds=0):
+        assert process == 22 and milliseconds == 0
+        return permitted.is_set()
+
+    def fail_blocking(*_):
+        pytest.fail("captured startup attempted synchronous root wait")
+
+    monkeypatch.setattr(api, "verify_member", fail_membership)
+    monkeypatch.setattr(api, "request_stop_unresumed_root", request_root, raising=False)
+    monkeypatch.setattr(api, "root_exited", exited)
+    monkeypatch.setattr(api, "stop_unresumed_root", fail_blocking)
+    monkeypatch.setattr(native, "_windows_job_api", lambda: api)
+    task = asyncio.create_task(_capture())
+    try:
+        await asyncio.wait_for(requested.wait(), 1)
+        assert not task.done() and ("close", 22) not in api.events
+    finally:
+        permitted.set()
+        outcomes = await asyncio.gather(task, return_exceptions=True)
+    assert outcomes == [startup_error]
+    assert not any(event == "resume" for event, _ in api.events)
+    assert api.events[-3:] == [("close", 33), ("close", 22), ("close", 11)]

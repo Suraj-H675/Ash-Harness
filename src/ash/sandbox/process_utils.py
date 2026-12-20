@@ -12,11 +12,11 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, IO, TypeVar
+from typing import Any, IO, Protocol, TypeVar
 
 from ash.safe_io import descriptor_path
 from ash.safety.environment import build_scrubbed_environment, resolve_host_executable
@@ -1374,23 +1374,7 @@ async def communicate_process(
                     f"{type(cleanup_error).__name__}: {cleanup_error}"
                 )
 
-    if max_output_bytes is not None and max_output_bytes < 1:
-        raise ValueError("max_output_bytes must be positive")
-    if max_drain_bytes is not None and (
-        max_output_bytes is None or max_drain_bytes < max_output_bytes
-    ):
-        raise ValueError("max_drain_bytes must be at least max_output_bytes")
-    output_limit_exceeded = False
-    captured_total = 0
-    read_total = 0
-    termination_started = False
-    process_tree_interrupted = False
-
-    async def terminate_after_output_limit() -> None:
-        nonlocal termination_started, process_tree_interrupted
-        if termination_started:
-            return
-        termination_started = True
+    async def stop_after_capture_limit() -> bool:
         if process.returncode is None:
             deadline = (
                 asyncio.get_running_loop().time()
@@ -1402,19 +1386,71 @@ async def communicate_process(
             ):
                 await asyncio.sleep(0.005)
         if process.returncode is not None and process_tree_plan is None:
+            return False
+        await terminate_process_tree(process, plan=process_tree_plan)
+        return True
+
+    async def wait_for_returncode() -> None:
+        # Threaded child watchers can lose a waiter's wakeup in PID namespaces
+        # even after the transport records the exit code. Polling avoids that race.
+        while process.returncode is None:
+            await asyncio.sleep(0.01)
+
+
+    return await collect_process_streams(
+        process.stdout, process.stderr, wait_for_returncode=wait_for_returncode,
+        write_stdin=write_stdin, stop_after_capture_limit=stop_after_capture_limit,
+        stream_callback=stream_callback, max_output_bytes=max_output_bytes,
+        max_drain_bytes=max_drain_bytes,
+    )
+
+
+class ProcessPipeReader(Protocol):
+    async def read(self, n: int, /) -> bytes: ...
+
+
+async def collect_process_streams(
+    stdout: ProcessPipeReader | None,
+    stderr: ProcessPipeReader | None,
+    *,
+    wait_for_returncode: Callable[[], Coroutine[Any, Any, None]],
+    write_stdin: Callable[[], Coroutine[Any, Any, None]],
+    stop_after_capture_limit: Callable[[], Coroutine[Any, Any, bool]],
+    stream_callback: ProcessStreamCallback | None = None,
+    max_output_bytes: int | None = None,
+    max_drain_bytes: int | None = None,
+) -> tuple[bytes, bytes]:
+    """Capture bounded output and keep the chosen owner's stop semantics."""
+
+    if max_output_bytes is not None and max_output_bytes < 1:
+        raise ValueError("max_output_bytes must be positive")
+    if max_drain_bytes is not None and (
+        max_output_bytes is None or max_drain_bytes < max_output_bytes
+    ):
+        raise ValueError("max_drain_bytes must be at least max_output_bytes")
+    output_limit_exceeded = False
+    captured_total = 0
+    read_total = 0
+    process_tree_interrupted = False
+
+    termination_started = False
+
+    async def terminate_after_output_limit() -> None:
+        nonlocal termination_started, process_tree_interrupted
+        if termination_started:
             return
-        process_tree_interrupted = True
+        termination_started = True
         try:
-            await terminate_process_tree(process, plan=process_tree_plan)
+            process_tree_interrupted = await stop_after_capture_limit()
         except ProcessTreeError as exc:
             raise ProcessOutputLimitExceeded(
                 f"subprocess output exceeded {max_output_bytes} bytes",
                 cleanup_error=exc,
-                interrupted=process_tree_interrupted,
+                interrupted=True,
             ) from exc
 
     async def read_stream(
-        stream: asyncio.StreamReader | None,
+        stream: ProcessPipeReader | None,
         stream_name: str,
     ) -> bytes:
         nonlocal captured_total, output_limit_exceeded, read_total
@@ -1460,15 +1496,9 @@ async def communicate_process(
                     pass
         return b"".join(chunks)
 
-    async def wait_for_returncode() -> None:
-        # Threaded child watchers can lose a waiter's wakeup in PID namespaces
-        # even after the transport records the exit code. Polling avoids that race.
-        while process.returncode is None:
-            await asyncio.sleep(0.01)
-
     tasks = [
-        asyncio.create_task(read_stream(process.stdout, "stdout")),
-        asyncio.create_task(read_stream(process.stderr, "stderr")),
+        asyncio.create_task(read_stream(stdout, "stdout")),
+        asyncio.create_task(read_stream(stderr, "stderr")),
         asyncio.create_task(write_stdin()),
         asyncio.create_task(wait_for_returncode()),
     ]
@@ -1509,14 +1539,14 @@ async def communicate_process(
             )
             raise cancellation from primary_error
         raise
-    stdout, stderr, _, _ = gathered
-    if not isinstance(stdout, bytes) or not isinstance(stderr, bytes):
+    stdout_bytes, stderr_bytes, _, _ = gathered
+    if not isinstance(stdout_bytes, bytes) or not isinstance(stderr_bytes, bytes):
         raise RuntimeError("subprocess stream reader returned invalid data")
     if output_limit_exceeded:
         raise ProcessOutputLimitExceeded(
             f"subprocess output exceeded {max_output_bytes} bytes",
-            stdout=stdout,
-            stderr=stderr,
+            stdout=stdout_bytes,
+            stderr=stderr_bytes,
             interrupted=process_tree_interrupted,
         )
-    return stdout, stderr
+    return stdout_bytes, stderr_bytes

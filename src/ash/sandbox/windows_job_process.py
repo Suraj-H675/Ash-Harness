@@ -6,17 +6,24 @@ primitive is not wired to the Windows CLI or to an isolation backend.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes as c
 import math
 import ntpath
 import os
 import subprocess
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from functools import cache
+from dataclasses import dataclass, field
+from functools import cache, partial
 from typing import Any, TypeGuard
+
+from ash.sandbox.process_utils import (
+    ProcessTreeTerminationError,
+    _drain_process_start_task,
+    collect_process_streams,
+)
 
 
 _DWORD, _BOOL, _HANDLE, _SIZE = c.c_uint32, c.c_int32, c.c_void_p, c.c_size_t
@@ -123,6 +130,12 @@ def _valid_handle(value: int | None) -> TypeGuard[int]:
     return value not in (None, 0, _INVALID_HANDLE)
 
 
+def _descriptor_handle(fd: int) -> int:
+    import msvcrt
+
+    return int(getattr(msvcrt, "get_osfhandle")(fd))
+
+
 class _WindowsJobApi:
     def __init__(self) -> None:
         if os.name != "nt":
@@ -156,6 +169,7 @@ class _WindowsJobApi:
         self._file = _api(kernel, "CreateFileW", h, c.c_wchar_p, d, d, p(_SecurityAttributes), d, d, h)
         self._file_type = _api(kernel, "GetFileType", d, h)
         self._handle_information = _api(kernel, "GetHandleInformation", b, h, p(d))
+        self._duplicate = _api(kernel, "DuplicateHandle", b, h, h, h, p(h), d, b, d)
         self._resume = _api(kernel, "ResumeThread", d, h)
 
     def require_no_thread_token(self) -> None:
@@ -215,15 +229,38 @@ class _WindowsJobApi:
             raise WindowsJobError("Windows Job Object requires an inheritable character-device stream")
         return handle
 
+    def _pipe_writer(self, fd: int, owned: ExitStack) -> int:
+        original = _descriptor_handle(fd)
+        if not _valid_handle(original) or self._file_type(original) != 3:
+            raise WindowsJobError("Windows output capture requires an anonymous pipe")
+        own_process = self._process()
+        copied = _HANDLE()
+        _require(self._duplicate(
+            own_process, original, own_process, c.byref(copied), 0, True, 2,
+        ), "output writer duplication")
+        handle = copied.value
+        if not _valid_handle(handle):
+            raise WindowsJobError("Windows output capture returned an invalid writer")
+        owned.callback(self.close, handle)
+        flags = _DWORD()
+        _require(self._handle_information(handle, c.byref(flags)), "output handle verification")
+        if flags.value & 1 != 1 or self._file_type(handle) != 3:
+            raise WindowsJobError("Windows output capture did not obtain an inheritable pipe writer")
+        return handle
+
     def create_suspended(
         self, job: int, executable: str, command_line: str, cwd: str, environment: str,
         process: _ProcessInformation,
+        writers: tuple[int, int] | None = None,
     ) -> None:
         # The caller owns the output structure before this call; even teardown
         # failure after CreateProcess cannot hide the suspended child handles.
         with ExitStack() as owned:
             incoming = self._null(readable=True, owned=owned)
-            outgoing = self._null(readable=False, owned=owned)
+            if writers is None:
+                output = error = self._null(readable=False, owned=owned)
+            else:
+                output, error = (self._pipe_writer(fd, owned) for fd in writers)
             size = _SIZE()
             if self._init_attributes(None, 2, 0, c.byref(size)):
                 raise WindowsJobError("unexpected Windows startup attribute sizing result")
@@ -232,7 +269,8 @@ class _WindowsJobApi:
             attributes = c.create_string_buffer(size.value)
             _require(self._init_attributes(attributes, 2, 0, c.byref(size)), "startup attribute initialization")
             owned.callback(self._delete_attributes, attributes)
-            jobs, handles = (_HANDLE * 1)(job), (_HANDLE * 2)(incoming, outgoing)
+            inherited = (incoming, output) if writers is None else (incoming, output, error)
+            jobs, handles = (_HANDLE * 1)(job), (_HANDLE * len(inherited))(*inherited)
             _require(self._update_attribute(
                 attributes, 0, _JOB_LIST, jobs, c.sizeof(jobs), None, None,
             ), "atomic job assignment")
@@ -242,7 +280,7 @@ class _WindowsJobApi:
             startup = _StartupInfoEx()
             startup.info.size = c.sizeof(startup)
             startup.info.flags = 0x100  # STARTF_USESTDHANDLES
-            startup.info.stdin, startup.info.stdout, startup.info.stderr = incoming, outgoing, outgoing
+            startup.info.stdin, startup.info.stdout, startup.info.stderr = incoming, output, error
             startup.attributes = c.addressof(attributes)
             args, env = c.create_unicode_buffer(command_line), c.create_unicode_buffer(environment)
             self.require_no_thread_token()
@@ -283,9 +321,12 @@ class _WindowsJobApi:
     def stop_job(self, job: int) -> None:
         _require(self._kill_job(job, _CANCEL_EXIT), "termination")
 
-    def stop_unresumed_root(self, process: int) -> None:
+    def request_stop_unresumed_root(self, process: int) -> None:
         if not self.root_exited(process):
             _require(self._kill_process(process, _CANCEL_EXIT), "unresumed-root termination")
+
+    def stop_unresumed_root(self, process: int) -> None:
+        self.request_stop_unresumed_root(process)
         if not self.root_exited(process, 1000):
             raise WindowsJobError("unresumed Windows process could not be confirmed stopped")
 
@@ -352,15 +393,34 @@ class WindowsOwnedJobProcess:
         self._api, self._job, self._process, self.pid = api, job, process, pid
         self._termination_requested = False
 
+    def _observe_settlement(self) -> WindowsJobObservation | None:
+        if self._job == 0:
+            raise WindowsJobError("Windows owned job is already closed")
+        active = self._api.active(self._job)
+        if active == 0 and self._api.root_exited(self._process):
+            return WindowsJobObservation(self._api.exit_code(self._process), True, active)
+        return None
+
+    def _request_termination(self) -> bool:
+        if self._job == 0:
+            raise WindowsJobError("Windows owned job is already closed")
+        if self._termination_requested:
+            return True
+        if self._api.active(self._job) == 0:
+            return False
+        self._termination_requested = True
+        self._api.stop_job(self._job)
+        return True
+
     def wait(self, timeout: float) -> WindowsJobObservation:
         """Observe a signaled root and zero job accounting with bounded polling."""
         if self._job == 0:
             raise WindowsJobError("Windows owned job is already closed")
         deadline = time.monotonic() + _bounded_seconds(timeout)
         while True:
-            active = self._api.active(self._job)
-            if active == 0 and self._api.root_exited(self._process):
-                return WindowsJobObservation(self._api.exit_code(self._process), True, active)
+            observed = self._observe_settlement()
+            if observed is not None:
+                return observed
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Windows job empty-accounting/root-exit observation was not confirmed")
@@ -372,30 +432,53 @@ class WindowsOwnedJobProcess:
         if self._job == 0:
             raise WindowsJobError("Windows owned job is already closed")
         try:
-            if not self._termination_requested and self._api.active(self._job):
-                self._termination_requested = True
-                self._api.stop_job(self._job)
+            self._request_termination()
             return self.wait(timeout)
         except OSError as error:
             raise WindowsJobSettlementUnconfirmed(
                 "Windows job cancellation settlement is unconfirmed"
             ) from error
 
-    def _close(self, timeout: float) -> None:
+    def _release_handles(self, primary: BaseException | None = None) -> None:
         if self._job == 0:
             return
         job, process = self._job, self._process
+        self._job = self._process = 0
+        _finish((lambda: self._api.close(job), lambda: self._api.close(process)), primary=primary)
+
+    def _close(self, timeout: float) -> None:
+        if self._job == 0:
+            return
         try:
             self.terminate(timeout)
         except BaseException as original:
-            # Last-handle close asks Windows to kill job members; it never
-            # supplies completion evidence when the preceding observation failed.
-            _finish((lambda: self._api.close(job), lambda: self._api.close(process)), primary=original)
+            # Last-handle close never supplies a failed settlement observation.
+            self._release_handles(primary=original)
             raise
         else:
-            _finish((lambda: self._api.close(job), lambda: self._api.close(process)))
-        finally:
-            self._job = self._process = 0
+            self._release_handles()
+
+    async def _wait_async(self) -> WindowsJobObservation:
+        while (observation := self._observe_settlement()) is None:
+            await asyncio.sleep(0.01)
+        return observation
+
+    async def _close_async(self, timeout: float) -> None:
+        try:
+            self._request_termination()
+            async with asyncio.timeout(timeout):
+                await self._wait_async()
+        except OSError as error:
+            unconfirmed = WindowsJobSettlementUnconfirmed(
+                "Windows job cancellation settlement is unconfirmed"
+            )
+            self._release_handles(primary=unconfirmed)
+            raise unconfirmed from error
+        except BaseException as original:
+            self._release_handles(primary=original)
+            raise
+        else:
+            self._release_handles()
 
 
 @contextmanager
@@ -420,7 +503,150 @@ def open_windows_owned_job_process(
     than letting CreateProcessW switch to an unexpected authority.
     """
 
-    _bounded_seconds(cleanup_timeout)
+    with _open_owned_job(
+        executable, arguments, cwd=cwd, environment=environment,
+        cleanup_timeout=cleanup_timeout,
+    ) as owner:
+        yield owner
+
+
+class _NonblockingPipeReader:
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+    async def read(self, n: int, /) -> bytes:
+        # Give the other reader and cancellation a turn even under constant output.
+        await asyncio.sleep(0)
+        while True:
+            try:
+                return os.read(self.fd, n)
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+
+
+class _OutputPipes:
+    def __init__(self, readers: ExitStack) -> None:
+        self._readers = readers
+        self.stdout: _NonblockingPipeReader | None = None
+        self.stderr: _NonblockingPipeReader | None = None
+
+    @contextmanager
+    def open_writers(self) -> Iterator[tuple[int, int]]:
+        writers: list[int] = []
+        try:
+            for name in ("stdout", "stderr"):
+                reader, writer = os.pipe()
+                writers.append(writer)
+                self._readers.callback(os.close, reader)
+                if os.get_inheritable(reader) or os.get_inheritable(writer):
+                    raise WindowsJobError("Anonymous pipe handles unexpectedly inherit")
+                os.set_blocking(reader, False)
+                if os.get_blocking(reader):
+                    raise WindowsJobError("Unexpected mode for an owned anonymous output pipe")
+                setattr(self, name, _NonblockingPipeReader(reader))
+            yield writers[0], writers[1]
+        except BaseException as error:
+            _finish(tuple(partial(os.close, fd) for fd in writers), primary=error)
+            raise
+        else:
+            _finish(tuple(partial(os.close, fd) for fd in writers))
+
+
+@contextmanager
+def _capture_pipes() -> Iterator[_OutputPipes]:
+    readers = ExitStack()
+    try:
+        yield _OutputPipes(readers)
+    except BaseException as error:
+        _finish((readers.close,), primary=error)
+        raise
+    else:
+        readers.close()
+
+
+@dataclass
+class _OwnedJobStartup:
+    api: _WindowsJobApi
+    job: int
+    executable: str
+    command: str
+    cwd: str
+    environment: str
+    process: _ProcessInformation = field(default_factory=_ProcessInformation)
+    owner: WindowsOwnedJobProcess | None = None
+
+    def start(self, output: _OutputPipes | None = None) -> WindowsOwnedJobProcess:
+        if output is None:
+            self.api.create_suspended(
+                self.job, self.executable, self.command, self.cwd, self.environment, self.process,
+            )
+        else:
+            with output.open_writers() as writers:
+                self.api.create_suspended(
+                    self.job, self.executable, self.command, self.cwd,
+                    self.environment, self.process, writers,
+                )
+        process, thread = self.process.process, self.process.thread
+        if not _valid_handle(process) or not _valid_handle(thread) or not self.process.pid:
+            raise WindowsJobError("Windows Job Object startup returned incomplete process ownership")
+        self.api.verify_member(process, self.job)
+        owner = WindowsOwnedJobProcess(self.api, self.job, process, self.process.pid)
+        self.owner = owner
+        self.api.resume(thread)
+        self._close_thread()
+        return owner
+
+    def _close_thread(self) -> None:
+        thread, self.process.thread = self.process.thread, None
+        if _valid_handle(thread):
+            self.api.close(thread)
+
+    def _release_without_owner(self, original: BaseException) -> None:
+        root = self.process.process
+        actions: list[Callable[[], None]] = []
+        if _valid_handle(root):
+            actions.append(partial(self.api.close, root))
+        actions.append(partial(self.api.close, self.job))
+        _finish(actions, primary=original)
+
+    def rollback(self, timeout: float, original: BaseException) -> None:
+        _finish((self._close_thread,), primary=original)
+        if self.owner is not None:
+            _finish((partial(self.owner._close, timeout),), primary=original)
+            return
+        try:
+            root = self.process.process
+            if _valid_handle(root):
+                _finish((partial(self.api.stop_unresumed_root, root),), primary=original)
+        finally:
+            self._release_without_owner(original)
+
+    async def rollback_async(self, timeout: float, original: BaseException) -> None:
+        _finish((self._close_thread,), primary=original)
+        if self.owner is not None:
+            await self.owner._close_async(timeout)
+            return
+        try:
+            root = self.process.process
+            if _valid_handle(root):
+                self.api.request_stop_unresumed_root(root)
+                async with asyncio.timeout(timeout):
+                    while not self.api.root_exited(root):
+                        await asyncio.sleep(0.01)
+        except OSError as error:
+            raise WindowsJobSettlementUnconfirmed(
+                "Unresumed Windows process termination is unconfirmed"
+            ) from error
+        finally:
+            self._release_without_owner(original)
+
+
+def _prepare_owned_job(
+    executable: str,
+    arguments: Sequence[str],
+    cwd: str,
+    environment: Mapping[str, str],
+) -> _OwnedJobStartup:
     if not _ordinary_local_path(executable) or not executable.lower().endswith(".exe"):
         raise ValueError("Windows Job Object launch requires an absolute local executable")
     if not _ordinary_local_path(cwd) or any("\x00" in argument for argument in arguments):
@@ -429,31 +655,127 @@ def open_windows_owned_job_process(
     block = _environment_block(environment)
     api = _windows_job_api()
     api.require_primary_caller()
-    job = api.create_job()
-    process = _ProcessInformation()
-    owner = None
+    startup = _OwnedJobStartup(api, 0, executable, command, cwd, block)
+    startup.job = api.create_job()
+    return startup
+
+
+@contextmanager
+def _open_owned_job(
+    executable: str,
+    arguments: Sequence[str],
+    *,
+    cwd: str,
+    environment: Mapping[str, str],
+    cleanup_timeout: float,
+) -> Iterator[WindowsOwnedJobProcess]:
+    _bounded_seconds(cleanup_timeout)
+    startup = _prepare_owned_job(executable, arguments, cwd, environment)
     try:
-        api.create_suspended(job, executable, command, cwd, block, process)
-        if not _valid_handle(process.process) or not _valid_handle(process.thread) or not process.pid:
-            raise WindowsJobError("Windows Job Object startup returned incomplete process ownership")
-        api.verify_member(process.process, job)
-        owner = WindowsOwnedJobProcess(api, job, process.process, process.pid)
-        api.resume(process.thread)
-        thread, process.thread = process.thread, None
-        api.close(thread)
+        owner = startup.start()
         yield owner
     except BaseException as original:
-        actions = []
-        if _valid_handle(process.thread):
-            actions.append(lambda: api.close(process.thread))
-        if owner is not None:
-            actions.append(lambda: owner._close(cleanup_timeout))
-        else:
-            if _valid_handle(process.process):
-                # No resume was allowed before membership was verified.
-                actions.extend((lambda: api.stop_unresumed_root(process.process), lambda: api.close(process.process)))
-            actions.append(lambda: api.close(job))
-        _finish(actions, primary=original)
+        startup.rollback(cleanup_timeout, original)
         raise
     else:
         owner._close(cleanup_timeout)
+
+
+async def _settle_failed_capture(
+    rollback: Coroutine[Any, Any, None], original: BaseException,
+) -> None:
+    cleanup = asyncio.create_task(rollback)
+    repeated = await _drain_process_start_task(cleanup)
+    try:
+        cleanup.result()
+    except WindowsJobSettlementUnconfirmed:
+        original.add_note(
+            "Windows job cancellation settlement is unconfirmed; job close is not confirmation"
+        )
+    except Exception as error:
+        original.add_note(f"Windows owned-job cleanup failed: {type(error).__name__}")
+    if repeated:
+        original.add_note("Windows owned-job cleanup absorbed repeated cancellation")
+
+
+@dataclass(frozen=True)
+class WindowsOwnedJobCapture:
+    """Bounded bytes and a same-owner root/aggregate completion observation."""
+
+    stdout: bytes
+    stderr: bytes
+    settlement: WindowsJobObservation
+
+
+async def capture_windows_owned_job_output(
+    executable: str,
+    arguments: Sequence[str],
+    *,
+    cwd: str,
+    environment: Mapping[str, str],
+    timeout: float,
+    max_output_bytes: int,
+    cleanup_timeout: float = 2.0,
+    max_drain_bytes: int | None = None,
+) -> WindowsOwnedJobCapture:
+    """Capture one admitted noninteractive command; Windows CLI remains guarded.
+
+    The caller supplies only trusted absolute paths and a scrubbed environment.
+    Parent read ends use documented CPython nonblocking pipes, with no daemon,
+    listener, or private proactor object. Only NUL input and the exact blocking
+    output duplicates are in the job launch's handle allowlist. As with stdlib
+    STARTUPINFO handle lists, callers must not spawn an unrestricted inheriting
+    subprocess concurrently. Neither this owner nor output capture is a sandbox.
+    """
+    _bounded_seconds(timeout)
+    _bounded_seconds(cleanup_timeout)
+    if max_output_bytes < 1 or (
+        max_drain_bytes is not None and max_drain_bytes < max_output_bytes
+    ):
+        raise ValueError("Invalid Windows command output budget")
+
+    # Deliver already-pending caller cancellation before entering any OS boundary.
+    await asyncio.sleep(0)
+    with _capture_pipes() as pipes:
+        startup = _prepare_owned_job(executable, arguments, cwd, environment)
+        try:
+            owner = startup.start(pipes)
+        except BaseException as original:
+            await _settle_failed_capture(startup.rollback_async(cleanup_timeout, original), original)
+            raise
+
+        observation = None
+
+        async def wait_for_job() -> None:
+            nonlocal observation
+            observation = await owner._wait_async()
+
+        async def no_stdin() -> None:
+            pass
+
+        async def stop_after_limit() -> bool:
+            try:
+                return owner._request_termination()
+            except OSError as error:
+                raise ProcessTreeTerminationError(
+                    "Windows job output-limit termination is unconfirmed"
+                ) from error
+
+        try:
+            if pipes.stdout is None or pipes.stderr is None:
+                raise WindowsJobError("Windows command capture did not obtain both read ends")
+            async with asyncio.timeout(timeout):
+                stdout, stderr = await collect_process_streams(
+                    pipes.stdout, pipes.stderr, wait_for_returncode=wait_for_job,
+                    write_stdin=no_stdin, stop_after_capture_limit=stop_after_limit,
+                    max_output_bytes=max_output_bytes, max_drain_bytes=max_drain_bytes,
+                )
+            if observation is None:
+                raise WindowsJobError("Windows command completion was not observed")
+        except BaseException as original:
+            await _settle_failed_capture(owner._close_async(cleanup_timeout), original)
+            raise
+        else:
+            # Collector already observed root signal and no job members.
+            owner._release_handles()
+            return WindowsOwnedJobCapture(stdout, stderr, observation)
