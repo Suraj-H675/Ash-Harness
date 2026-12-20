@@ -784,6 +784,7 @@ async def test_resume_shows_recovery_attention_after_loading_transcript(
     store = SessionStore(tmp_path / "sessions.db")
     current = store.create_session(str(tmp_path), model="ollama/test-model")
     interrupted = store.create_session(str(tmp_path), model="ollama/test-model")
+    _save_attention_report(store, interrupted.session_id, "recovered-this-time")
     summary = RecoverySummary(
         interrupted_turns=1,
         unknown_calls=("run_command",),
@@ -801,8 +802,186 @@ async def test_resume_shows_recovery_attention_after_loading_transcript(
     output = capsys.readouterr()
     assert "Resumed chat." in output.out
     assert "1 unknown tool outcome(s)" in output.err
-    assert "Run /recovery" in output.err
+    assert output.err.count("Run /recovery") == 1
+    assert "Saved recovery needs attention" not in output.err
     assert "before retrying side effects" in output.err
+
+
+def _save_attention_report(
+    store: SessionStore, session_id: str, turn_id: str, *, status: str = "needs_attention",
+) -> None:
+    store.start_turn(session_id, turn_id, "synthetic interrupted action")
+    store.finalize_interrupted_recovery(
+        session_id,
+        turn_id,
+        call_errors={},
+        restored_checkpoint_ids=[],
+        recovery={
+            "turn_id": turn_id,
+            "status": status,
+            "unknown_calls": (
+                [{"call_id": "private-fixture-call", "tool": "run_command"}]
+                if status == "needs_attention" else []
+            ),
+            "unresolved_files": (
+                ["private-fixture-path.txt"] if status == "needs_attention" else []
+            ),
+        },
+        recovered_calls=[],
+    )
+
+
+@pytest.mark.parametrize("entry", ["startup", "resume", "status"])
+@pytest.mark.asyncio
+async def test_repl_surfaces_saved_recovery_attention_without_replaying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, entry: str,
+) -> None:
+    store = SessionStore(tmp_path / "sessions.db")
+    clean = store.create_session(str(tmp_path), model="ollama/test-model")
+    affected = store.create_session(str(tmp_path), model="ollama/test-model")
+    other_project = tmp_path / "other-project"
+    other_project.mkdir()
+    foreign = store.create_session(str(other_project), model="ollama/test-model")
+    _save_attention_report(store, affected.session_id, "earlier")
+    _save_attention_report(store, affected.session_id, "unrelated", status="interrupted")
+    _save_attention_report(store, foreign.session_id, "foreign")
+    store.start_turn(affected.session_id, "later-completed", "later completed objective")
+    store.complete_turn("later-completed")
+    assert store.recoverable_turns(affected.session_id) == []
+    saved = store.interrupted_recovery_reports(affected.session_id)
+    db_before = Path(store.db_path).read_bytes()
+    prompts: list[str] = []
+    turn_inputs: list[str] = []
+    session_loads: list[tuple[str, list[str]]] = []
+
+    def input_lines():
+        prompts.append(capsys.readouterr().err)
+        if entry == "resume":
+            yield f"/resume {affected.session_id}"
+            prompts.append(capsys.readouterr().err)
+        yield "/status"
+        yield f"/resume {clean.session_id}"
+        yield "/status"
+        yield "/exit"
+
+    assert await _run_repl(
+        tmp_path,
+        monkeypatch,
+        input_lines(),
+        session_store=store,
+        current_session=clean if entry == "resume" else affected,
+        turn_inputs=turn_inputs,
+        session_loads=session_loads,
+    ) == 0
+
+    captured = capsys.readouterr()
+    warnings = "".join(prompts)
+    assert turn_inputs == []
+    seen_session_ids = [clean.session_id] if entry == "resume" else []
+    seen_session_ids += [affected.session_id, clean.session_id]
+    assert [session_id for session_id, _ in session_loads] == seen_session_ids
+    assert store.recoverable_turns(affected.session_id) == []
+    assert store.interrupted_recovery_reports(affected.session_id) == saved
+    assert Path(store.db_path).read_bytes() == db_before
+    assert "private-fixture-call" not in warnings + captured.out + captured.err
+    assert "private-fixture-path.txt" not in warnings + captured.out + captured.err
+    if entry in {"startup", "resume"}:
+        if entry == "resume":
+            assert "Run /recovery" not in prompts[0]
+        assert "1 unknown tool outcome(s); 1 unresolved file(s)" in prompts[-1]
+        assert "Run /recovery" in prompts[-1]
+        assert "before retrying side effects" in prompts[-1]
+    else:
+        assert (
+            "Recovery attention: 1 unknown tool(s), 1 unresolved file(s)" in captured.out
+        )
+        assert captured.out.count("Recovery attention: none") == 1
+
+
+@pytest.mark.parametrize("entry", ["startup", "resume"])
+@pytest.mark.asyncio
+async def test_repl_handles_malformed_saved_recovery_without_guessing_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, entry: str,
+) -> None:
+    store = SessionStore(tmp_path / "sessions.db")
+    clean = store.create_session(str(tmp_path), model="ollama/test-model")
+    affected = store.create_session(str(tmp_path), model="ollama/test-model")
+    store.start_turn(affected.session_id, "malformed", "synthetic interrupted action")
+    report = {
+        "turn_id": "malformed",
+        "status": "needs_attention",
+        "unknown_calls": None if entry == "startup" else [],
+        "unresolved_files": (
+            [] if entry == "startup" else "private-fixture-malformed-value"
+        ),
+    }
+    store.finalize_interrupted_recovery(
+        affected.session_id,
+        "malformed",
+        call_errors={},
+        restored_checkpoint_ids=[],
+        recovery=report,
+        recovered_calls=[],
+    )
+    assert store.interrupted_recovery_reports(affected.session_id) == [report]
+    assert store.recoverable_turns(affected.session_id) == []
+    database = Path(store.db_path)
+    before = database.read_bytes()
+    turns: list[str] = []
+    commands = ["/status", "/settings", "/exit"]
+    if entry == "resume":
+        commands.insert(0, f"/resume {affected.session_id}")
+
+    assert await _run_repl(
+        tmp_path,
+        monkeypatch,
+        iter(commands),
+        session_store=store,
+        current_session=affected if entry == "startup" else clean,
+        turn_inputs=turns,
+    ) == 0
+
+    output = capsys.readouterr()
+    assert output.err.count("Saved recovery reports are unavailable") == 1
+    assert "Recovery attention: unavailable (see /recovery)" in output.out
+    assert "Recovery attention: none" not in output.out
+    assert "private-fixture-malformed-value" not in output.out + output.err
+    assert "Active runtime settings:" in output.out
+    if entry == "resume":
+        assert "Resumed chat." in output.out
+    assert turns == []
+    assert store.interrupted_recovery_reports(affected.session_id) == [report]
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("storage_error", [False, True])
+@pytest.mark.asyncio
+async def test_saved_recovery_lookup_failure_does_not_claim_no_attention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, storage_error: bool,
+) -> None:
+    from sqlite3 import OperationalError
+
+    store = SessionStore(tmp_path / "sessions.db")
+    active = store.create_session(str(tmp_path), model="ollama/test-model")
+
+    def unavailable(session_id: str):
+        assert session_id == active.session_id
+        error = SessionStorageError if storage_error else OperationalError
+        raise error("private-fixture-database-detail")
+
+    monkeypatch.setattr(store, "interrupted_recovery_reports", unavailable)
+    assert await _run_repl(
+        tmp_path,
+        monkeypatch,
+        iter(("/status", "/settings", "/exit")),
+        session_store=store,
+        current_session=active,
+    ) == 0
+    output = capsys.readouterr()
+    assert "Saved recovery reports are unavailable" in output.err
+    assert "Recovery attention: unavailable (see /recovery)" in output.out
+    assert "Recovery attention: none" not in output.out
+    assert "private-fixture-database-detail" not in output.out + output.err
 
 
 @pytest.mark.asyncio

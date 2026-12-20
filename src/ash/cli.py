@@ -19,7 +19,7 @@ import re
 import sys
 import webbrowser
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 from ash.core.redaction import redact_text
 from ash.safe_io import read_bounded_bytes, read_bounded_text, strict_json_loads
@@ -31,6 +31,7 @@ from ash.ui.input_signals import PromptInterrupted
 if TYPE_CHECKING:
     from ash.config import AshConfig
     from ash.core.loop import AshLoop
+    from ash.core.session import SessionStore
     from ash.safety.guard import SafetyGuard
 
 
@@ -1224,7 +1225,45 @@ async def _handle_browser_command(
     return _render_browser_runtime_status(status)
 
 
+class _SavedRecoveryAttention(TypedDict):
+    needs_attention: bool
+    interrupted_turns: int
+    unknown_calls: int
+    unresolved_files: int
+
+
+def _saved_recovery_attention(
+    store: SessionStore, session_id: str,
+) -> _SavedRecoveryAttention | None:
+    """Summarize saved reports without rerunning recovery or showing their details."""
+
+    from ash.core.session import SessionStorageError
+
+    interrupted_turns = unknown_calls = unresolved_files = 0
+    for report in store.interrupted_recovery_reports(session_id):
+        if report.get("status") != "needs_attention":
+            continue
+        unknown = report.get("unknown_calls")
+        unresolved = report.get("unresolved_files")
+        if not isinstance(unknown, list) or not isinstance(unresolved, list):
+            raise SessionStorageError("saved recovery report has invalid attention fields")
+        interrupted_turns += 1
+        unknown_calls += len(unknown)
+        unresolved_files += len(unresolved)
+
+    if not interrupted_turns:
+        return None
+    return {
+        "needs_attention": True,
+        "interrupted_turns": interrupted_turns,
+        "unknown_calls": unknown_calls,
+        "unresolved_files": unresolved_files,
+    }
+
+
 async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
+    from sqlite3 import Error as SQLiteError
+
     from ash.core.session import SessionRuntimeBusyError, SessionStorageError
     from ash.providers.base import ClosedProviderCandidateRejection
     from ash.ui.terminal import TerminalUI
@@ -1330,20 +1369,41 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
 
     def show_recovery_status() -> None:
         summary = getattr(loop, "recovery_summary", None)
-        if summary is None or not getattr(loop, "recovered_turns", False):
-            return
-        terminal_ui.write_status(
-            "Recovered "
-            f"{summary.interrupted_turns} interrupted turn(s): "
-            f"{summary.compensated_calls} tool call(s) compensated; "
-            f"{len(summary.unknown_calls)} unknown tool outcome(s); "
-            f"{len(summary.unresolved_files)} unresolved file(s).",
-            error=summary.needs_attention,
-        )
-        if summary.needs_attention:
+        if summary is not None and getattr(loop, "recovered_turns", False):
             terminal_ui.write_status(
-                "Run /recovery to inspect unresolved files and ambiguous external "
-                "outcomes before retrying side effects.",
+                "Recovered "
+                f"{summary.interrupted_turns} interrupted turn(s): "
+                f"{summary.compensated_calls} tool call(s) compensated; "
+                f"{len(summary.unknown_calls)} unknown tool outcome(s); "
+                f"{len(summary.unresolved_files)} unresolved file(s).",
+                error=summary.needs_attention,
+            )
+            if summary.needs_attention:
+                terminal_ui.write_status(
+                    "Run /recovery to inspect unresolved files and ambiguous external "
+                    "outcomes before retrying side effects.",
+                    error=True,
+                )
+                return
+
+        session = loop.current_session
+        if session is None:
+            return
+        try:
+            attention = _saved_recovery_attention(loop.session_store, session.session_id)
+        except (SessionStorageError, SQLiteError):
+            terminal_ui.write_status(
+                "Saved recovery reports are unavailable. Before retrying side "
+                "effects, check /recovery.",
+                error=True,
+            )
+            return
+        if attention is not None:
+            terminal_ui.write_status(
+                "Saved recovery needs attention: "
+                f"{attention['unknown_calls']} unknown tool outcome(s); "
+                f"{attention['unresolved_files']} unresolved file(s). "
+                "Run /recovery before retrying side effects.",
                 error=True,
             )
 
@@ -1687,6 +1747,21 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                     if session is not None
                     else None
                 )
+                try:
+                    attention = (
+                        _saved_recovery_attention(loop.session_store, session.session_id)
+                        if session is not None
+                        else None
+                    )
+                except (SessionStorageError, SQLiteError):
+                    recovery_status = "unavailable (see /recovery)"
+                else:
+                    recovery_status = (
+                        f"{attention['unknown_calls']} unknown tool(s), "
+                        f"{attention['unresolved_files']} unresolved file(s)"
+                        if attention is not None
+                        else "none"
+                    )
                 goal = loop.current_goal
                 capabilities = loop.provider.capabilities
                 active_model = str(loop.active_model_id)
@@ -1734,14 +1809,7 @@ async def _repl(loop: AshLoop, config: AshConfig, sandbox_manager: Any) -> int:
                                 else "none"
                             ),
                             f"Recovered interrupted turns: {loop.recovered_turns}",
-                            "Recovery attention: "
-                            + (
-                                f"{len(loop.recovery_summary.unknown_calls)} unknown tool(s), "
-                                f"{len(loop.recovery_summary.unresolved_files)} unresolved file(s)"
-                                if loop.recovery_summary is not None
-                                and loop.recovery_summary.needs_attention
-                                else "none"
-                            ),
+                            f"Recovery attention: {recovery_status}",
                             "Capabilities: "
                             + ", ".join(
                                 label
@@ -6446,29 +6514,9 @@ async def _bootstrap_and_headless(
         startup_recovery = (
             loop.recovery_summary if getattr(loop, "recovered_turns", 0) else None
         )
-        attention_reports = (
-            [
-                report
-                for report in loop.session_store.interrupted_recovery_reports(
-                    session.session_id
-                )
-                if report.get("status") == "needs_attention"
-            ]
-            if session_id is not None
-            else []
-        )
         recovery_attention = (
-            {
-                "needs_attention": True,
-                "interrupted_turns": len(attention_reports),
-                "unknown_calls": sum(
-                    len(report.get("unknown_calls", ())) for report in attention_reports
-                ),
-                "unresolved_files": sum(
-                    len(report.get("unresolved_files", ())) for report in attention_reports
-                ),
-            }
-            if attention_reports
+            _saved_recovery_attention(loop.session_store, session.session_id)
+            if session_id is not None
             else None
         )
         if recovery_attention is not None and ui.output_format == "text":
