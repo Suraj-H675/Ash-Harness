@@ -104,6 +104,12 @@ def _install_fake_repl_frontend(
     return FakeTerminalUI
 
 
+@pytest.fixture
+def repl_session_store(tmp_path: Path) -> SessionStore:
+    """Back active MCP REPL fixtures with the normal saved-report reader."""
+    return SessionStore(tmp_path / "mcp-repl-sessions.db")
+
+
 @pytest.mark.asyncio
 async def test_repl_preserves_normal_prompt_indentation(
     tmp_path: Path,
@@ -484,6 +490,7 @@ async def test_repl_permission_mode_audit_records_actual_previous_mode(
 async def test_repl_reports_targetless_reload_errors_and_redacts_cancel_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    repl_session_store: SessionStore,
     capsys,
     exclude_skills: bool,
 ) -> None:
@@ -542,7 +549,8 @@ async def test_repl_reports_targetless_reload_errors_and_redacts_cancel_failure(
             "activate_skill": ActivateSkillTool(guard, skill_catalog),
             "read_skill_resource": ReadSkillResourceTool(guard, skill_catalog),
         },
-        current_session=SimpleNamespace(session_id="session"),
+        current_session=repl_session_store.create_session(str(tmp_path)),
+        session_store=repl_session_store,
         _emit_event=lambda event: None,
     )
 
@@ -596,6 +604,7 @@ async def test_repl_reports_targetless_reload_errors_and_redacts_cancel_failure(
 async def test_repl_plugin_reload_failure_preserves_simple_live_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    repl_session_store: SessionStore,
     capsys,
 ) -> None:
     commands = iter(("/reload-plugins", "/exit"))
@@ -623,7 +632,8 @@ async def test_repl_plugin_reload_failure_preserves_simple_live_state(
             "read_skill_resource": read_skill,
         },
         hooks=old_hooks,
-        current_session=SimpleNamespace(session_id="session"),
+        current_session=repl_session_store.create_session(str(tmp_path)),
+        session_store=repl_session_store,
         _emit_event=lambda event: None,
     )
 
@@ -669,6 +679,7 @@ async def test_repl_plugin_reload_failure_preserves_simple_live_state(
 async def test_repl_plugin_reload_refuses_replaced_workspace_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    repl_session_store: SessionStore,
     capsys,
 ) -> None:
     commands = iter(("/reload-plugins", "/exit"))
@@ -703,7 +714,8 @@ async def test_repl_plugin_reload_refuses_replaced_workspace_root(
             "read_skill_resource": read_skill,
         },
         hooks=object(),
-        current_session=SimpleNamespace(session_id="session"),
+        current_session=repl_session_store.create_session(str(workspace)),
+        session_store=repl_session_store,
         _emit_event=lambda event: None,
     )
 
@@ -761,6 +773,7 @@ async def test_repl_plugin_reload_refuses_replaced_workspace_root(
 async def test_repl_mcp_reload_exception_commits_other_plugin_state_and_reports_partial(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    repl_session_store: SessionStore,
     capsys,
     exclude_skills: bool,
 ) -> None:
@@ -806,7 +819,8 @@ async def test_repl_mcp_reload_exception_commits_other_plugin_state_and_reports_
             "read_skill_resource": read_skill,
         },
         hooks=old_hooks,
-        current_session=SimpleNamespace(session_id="session"),
+        current_session=repl_session_store.create_session(str(tmp_path)),
+        session_store=repl_session_store,
         _emit_event=lambda event: None,
     )
 
@@ -859,6 +873,7 @@ async def test_repl_mcp_reload_exception_commits_other_plugin_state_and_reports_
 async def test_repl_plugin_action_reports_persisted_state_when_reload_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    repl_session_store: SessionStore,
     capsys,
 ) -> None:
     commands = iter(("/plugins disable demo", "/exit"))
@@ -896,7 +911,8 @@ async def test_repl_plugin_action_reports_persisted_state_when_reload_fails(
             "read_skill_resource": ReadSkillResourceTool(guard, old_catalog),
         },
         hooks=object(),
-        current_session=SimpleNamespace(session_id="session"),
+        current_session=repl_session_store.create_session(str(tmp_path)),
+        session_store=repl_session_store,
         _emit_event=lambda event: None,
     )
 
