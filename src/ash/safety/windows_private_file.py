@@ -1,7 +1,7 @@
-"""Windows exclusive private-file creation on a caller-owned directory handle.
+"""Windows private empty-file primitives on a caller-owned directory handle.
 
-This is an empty-file storage primitive. It does not provision a private
-directory, open existing files for mutation, or enable the Windows runtime.
+These helpers do not provision a private directory, open existing files for
+data mutation, or enable the Windows runtime.
 """
 
 from __future__ import annotations
@@ -32,8 +32,12 @@ from ash.safety.windows_anchored_read import (
 _DACL_PRESENT = 0x0004
 _DACL_PROTECTED = 0x1000
 _FILE_ALL_ACCESS = 0x1F01FF
+_FILE_OPENED = 1
 _FILE_CREATED = 2
 _FILE_CREATE = 2
+_FILE_OPEN_IF = 3
+_FILE_METADATA_READ = 0x120080
+_FILE_GENERIC_READ = 0x120089
 _STATUS_OBJECT_NAME_COLLISION = ctypes.c_int32(0xC0000035).value
 _TOKEN_QUERY = 8
 _TOKEN_USER = 1
@@ -262,31 +266,82 @@ class _WindowsPrivateFileApi:
             raise OSError("new Windows private file is not empty")
 
     def create_relative(self, parent: int, name: bytes, security: _PrivateSecurity) -> int:
+        handle = ctypes.c_void_p()
+        try:
+            self._open_relative_private(
+                parent, name, security, handle=handle, coordination_lock=False,
+            )
+        except BaseException as exc:
+            self._close_open_slot(handle, primary=exc)
+            raise
+        assert handle.value is not None
+        return handle.value
+
+    @contextmanager
+    def open_coordination_lock_relative(
+        self, parent: int, name: bytes, security: _PrivateSecurity,
+    ) -> Iterator[int]:
+        # NtCreateFile writes directly to a slot owned by this scope. Even an
+        # interruption before the call returns to Python cannot lose the slot.
+        handle = ctypes.c_void_p()
+        primary: BaseException | None = None
+        try:
+            self._open_relative_private(
+                parent, name, security, handle=handle, coordination_lock=True,
+            )
+            assert handle.value is not None
+            yield handle.value
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            self._close_open_slot(handle, primary=primary)
+
+    def _close_open_slot(
+        self, handle: ctypes.c_void_p, *, primary: BaseException | None,
+    ) -> None:
+        if not handle.value or handle.value == ctypes.c_void_p(-1).value:
+            return
+        try:
+            self.storage.close(handle.value)
+        except OSError:
+            if primary is None:
+                raise
+            primary.add_note("Windows private storage handle cleanup also failed.")
+
+    def _open_relative_private(
+        self, parent: int, name: bytes, security: _PrivateSecurity,
+        *, handle: ctypes.c_void_p, coordination_lock: bool,
+    ) -> None:
         buffer = ctypes.create_string_buffer(name, len(name) + 2)
         leaf = _UnicodeString(len(name), len(name) + 2, ctypes.addressof(buffer))
         attrs = _ObjectAttributes(
             ctypes.sizeof(_ObjectAttributes), parent, ctypes.pointer(leaf),
             0x40, security.descriptor, None,  # OBJ_CASE_INSENSITIVE
         )
-        io, handle = _IoStatusBlock(), ctypes.c_void_p()
-        # Metadata access only; synchronous non-directory, final reparse not
-        # followed, no delete sharing and no more than an exclusive FILE_CREATE.
+        io = _IoStatusBlock()
+        # Synchronous non-directory, final reparse not followed, no delete
+        # sharing. For a coordination lock FILE_OPEN_IF is atomic and applies
+        # the supplied ACL only to a new file. No lock-file write sharing.
+        access = _FILE_GENERIC_READ if coordination_lock else _FILE_METADATA_READ
+        sharing = 0x01 if coordination_lock else 0x03
+        disposition = _FILE_OPEN_IF if coordination_lock else _FILE_CREATE
+        expected = (_FILE_OPENED, _FILE_CREATED) if coordination_lock else (_FILE_CREATED,)
         self.require_no_thread_token()
         result = self._nt_create(
-            ctypes.byref(handle), 0x120080, ctypes.byref(attrs), ctypes.byref(io),
-            None, 0x80, 0x03, _FILE_CREATE, 0x00200060, None, 0,
+            ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(io),
+            None, 0x80, sharing, disposition, 0x00200060, None, 0,
         )
-        if result == _STATUS_OBJECT_NAME_COLLISION:
+        if not coordination_lock and result == _STATUS_OBJECT_NAME_COLLISION:
             raise FileExistsError(errno.EEXIST, "Windows private file already exists")
         if result < 0:
             raise getattr(ctypes, "WinError")(self._dos_error(result))
         if not handle.value or handle.value == ctypes.c_void_p(-1).value:
-            raise OSError("Windows private file creation did not return a valid handle")
-        if result != 0 or io.information != _FILE_CREATED:
-            self.storage.close(handle.value)
+            raise OSError("Windows private file open did not return a valid handle")
+        if result != 0 or io.information not in expected:
+            if coordination_lock:
+                raise OSError("Windows private coordination file was not opened or created synchronously")
             raise OSError("Windows private file creation was not exclusive and synchronous")
-        return handle.value
-
 
 @cache
 def _windows_private_api() -> _WindowsPrivateFileApi:
@@ -315,15 +370,53 @@ def create_empty_private_windows_child(
         api.require_owner(directory, security.user)
         child = api.create_relative(directory, leaf, security)
         try:
-            info = api.storage.info(child)
-            _check_handle(info, directory=False)
-            if (
-                info.identity == directory_identity
-                or info.identity.volume_serial_number != directory_identity.volume_serial_number
-            ):
-                raise OSError("Windows private file identity did not bind to its directory")
-            api.verify_file(child, security)
-            _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
+            _verify_private_child(api, directory, directory_identity, child, security)
             yield child
         finally:
             api.storage.close(child)
+
+
+def _verify_private_child(
+    api: _WindowsPrivateFileApi,
+    directory: int,
+    directory_identity: WindowsStorageIdentity,
+    child: int,
+    security: _PrivateSecurity,
+) -> None:
+    info = api.storage.info(child)
+    _check_handle(info, directory=False)
+    if (
+        info.identity == directory_identity
+        or info.identity.volume_serial_number != directory_identity.volume_serial_number
+    ):
+        raise OSError("Windows private file identity did not bind to its directory")
+    api.verify_file(child, security)
+    _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
+
+
+@contextmanager
+def open_private_windows_database_lock(
+    directory: int, name: str, *, directory_identity: WindowsStorageIdentity,
+) -> Iterator[int]:
+    """Yield a borrowed read-only HANDLE for one private empty database lock.
+
+    The caller retains a trusted local directory handle and establishes the
+    private namespace. It must not impersonate or change the calling token
+    during this operation. The current entry is validated on the same held
+    handle; this is not a previous child identity check. Only a new file
+    receives the explicit DACL; an existing file must already qualify.
+    The caller may use the HANDLE for locking only while this scope is live.
+    It must neither close the HANDLE nor transfer it to a CRT descriptor.
+    """
+
+    if not name.startswith(".") or not name.endswith(".ash-lock") or len(name) <= len("..ash-lock"):
+        raise ValueError("Windows database coordination requires a dedicated lock name")
+    leaf = _storage_leaf_bytes(name)
+    api = _windows_private_api()
+    with api.private_security() as security:
+        _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
+        api.require_local_ntfs(directory)
+        api.require_owner(directory, security.user)
+        with api.open_coordination_lock_relative(directory, leaf, security) as handle:
+            _verify_private_child(api, directory, directory_identity, handle, security)
+            yield handle

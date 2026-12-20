@@ -6,6 +6,7 @@ import ctypes
 import os
 from contextlib import contextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -247,3 +248,83 @@ def test_non_windows_host_refuses_private_creation():
     with pytest.raises(OSError, match="is unavailable"):
         with private.create_empty_private_windows_child(11, "fixture.bin", directory_identity=_PARENT):
             pytest.fail("unavailable platform created a native private file")
+
+
+@pytest.mark.parametrize("completion", [1, 2, 3, "interrupted"])
+def test_native_lock_open_if_has_one_handle_owner(monkeypatch, completion):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+    observed: list[tuple[int, ...]] = []
+    closed: list[int] = []
+
+    def open_lock(out, access, attrs, status, allocation, flags, share, disposition, options, ea, size):
+        parent = ctypes.cast(attrs, ctypes.POINTER(read._ObjectAttributes)).contents
+        leaf = parent.object_name.contents
+        assert (parent.root_directory, parent.attributes, parent.security_descriptor) == (11, 0x40, 333)
+        assert ctypes.string_at(leaf.buffer, leaf.length) == ".sessions.db.ash-lock".encode("utf-16-le")
+        assert (allocation, ea, size) == (None, None, 0)
+        observed.append((access, flags, share, disposition, options))
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p)).contents.value = 22
+        if completion == "interrupted":
+            raise KeyboardInterrupt("injected interruption after native output")
+        ctypes.cast(status, ctypes.POINTER(read._IoStatusBlock)).contents.information = completion
+        return 0
+
+    admission = []
+    monkeypatch.setattr(api, "require_no_thread_token", lambda: admission.append("thread"))
+    monkeypatch.setattr(api, "_nt_create", open_lock, raising=False)
+    monkeypatch.setattr(api, "storage", SimpleNamespace(close=closed.append), raising=False)
+    leaf = ".sessions.db.ash-lock".encode("utf-16-le")
+    if completion in (3, "interrupted"):
+        error = KeyboardInterrupt if completion == "interrupted" else OSError
+        with pytest.raises(error):
+            with api.open_coordination_lock_relative(11, leaf, _SECURITY):
+                pytest.fail("unsettled native open yielded a handle")
+    else:
+        with api.open_coordination_lock_relative(11, leaf, _SECURITY) as handle:
+            assert handle == 22
+            assert closed == []
+    assert admission == ["thread"]
+    assert observed == [(0x120089, 0x80, 1, 3, 0x00200060)]
+    assert closed == [22]
+
+
+@pytest.mark.parametrize("case", ["pass", "bad-name", "bad-acl", "foreign", "reparse", "consumer"])
+def test_coordination_lock_borrows_only_verified_handle(monkeypatch, case):
+    class Api(_FakeApi):
+        @contextmanager
+        def open_coordination_lock_relative(self, directory, leaf, security):
+            assert (directory, leaf, security) == (11, ".sessions.db.ash-lock".encode("utf-16-le"), _SECURITY)
+            self.calls.append(("open-if", directory))
+            try:
+                yield 22
+            finally:
+                self.close(22)
+
+    info = _FILE
+    if case == "foreign":
+        info = replace(_FILE, identity=read.WindowsStorageIdentity(27, b"f" * 16))
+    elif case == "reparse":
+        info = replace(_FILE, reparse=True)
+    api = Api(child=info, failure=OSError("bad ACL") if case == "bad-acl" else None)
+    monkeypatch.setattr(private, "_windows_private_api", lambda: api)
+    name = "unrelated.bin" if case == "bad-name" else ".sessions.db.ash-lock"
+
+    def inspect():
+        with private.open_private_windows_database_lock(11, name, directory_identity=_PARENT) as handle:
+            assert handle == 22
+            assert ("private-acl-empty", (22, _SECURITY)) in api.calls
+            assert ("close", 22) not in api.calls
+            if case == "consumer":
+                raise KeyboardInterrupt("injected consumer interruption")
+
+    if case == "pass":
+        inspect()
+    else:
+        error = {"bad-name": ValueError, "consumer": KeyboardInterrupt}.get(case, OSError)
+        with pytest.raises(error):
+            inspect()
+    assert [call for call in api.calls if call[0] == "close"] == (
+        [] if case == "bad-name" else [("close", 22)]
+    )
+    if case == "bad-name":
+        assert api.calls == []
