@@ -6,6 +6,7 @@ import ctypes
 import os
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -328,3 +329,158 @@ def test_coordination_lock_borrows_only_verified_handle(monkeypatch, case):
     )
     if case == "bad-name":
         assert api.calls == []
+
+
+@pytest.mark.parametrize(("create", "completion"), [
+    (False, "opened"), (False, "missing"), (False, "created"),
+    (True, "opened"), (True, "created"), (True, "interrupted"),
+])
+def test_main_open_native_slot_is_nontruncating_and_compatible_with_sqlite_writers(
+    monkeypatch, create, completion,
+):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+    opened = []
+    closed = []
+    admission = []
+    interrupt = KeyboardInterrupt("injected after the owned slot receives the native handle")
+
+    def open_main(out, access, attrs, status, allocation, flags, share, disposition, options, ea, size):
+        parent = ctypes.cast(attrs, ctypes.POINTER(read._ObjectAttributes)).contents
+        leaf = parent.object_name.contents
+        assert (parent.root_directory, parent.attributes, parent.security_descriptor) == (
+            11, 0, 333 if create else None,
+        )
+        assert ctypes.string_at(leaf.buffer, leaf.length) == "sessions-β.db".encode("utf-16-le")
+        assert (allocation, ea, size) == (None, None, 0)
+        assert admission == ["thread"]
+        opened.append((access, flags, share, disposition, options))
+        if completion == "missing":
+            return ctypes.c_int32(0xC0000034).value  # STATUS_OBJECT_NAME_NOT_FOUND
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p)).contents.value = 22
+        if completion == "interrupted":
+            raise interrupt
+        ctypes.cast(status, ctypes.POINTER(read._IoStatusBlock)).contents.information = (
+            2 if completion == "created" else 1
+        )
+        return 0
+
+    monkeypatch.setattr(api, "require_no_thread_token", lambda: admission.append("thread"))
+    monkeypatch.setattr(api, "_nt_create", open_main, raising=False)
+    monkeypatch.setattr(api, "_dos_error", lambda _status: 2, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", lambda code: FileNotFoundError(code, "missing"), raising=False)
+    monkeypatch.setattr(api, "storage", SimpleNamespace(close=closed.append), raising=False)
+
+    def borrow():
+        with api.open_database_relative(
+            11, "sessions-β.db".encode("utf-16-le"), _SECURITY, create=create,
+        ) as handle:
+            assert handle == 22 and closed == []
+            return handle
+
+    if completion == "missing":
+        with pytest.raises(FileNotFoundError):
+            borrow()
+    elif completion == "interrupted":
+        with pytest.raises(KeyboardInterrupt) as error:
+            borrow()
+        assert error.value is interrupt
+    elif completion == "created" and not create:
+        with pytest.raises(OSError, match="did not open synchronously"):
+            borrow()
+    else:
+        assert borrow() == 22
+    assert opened == [(0x120089, 0x80, 0x03, 3 if create else 1, 0x00200060)]
+    assert closed == ([] if completion == "missing" else [22])
+
+
+@pytest.mark.parametrize("case", [
+    "nonempty", "empty", "parent-path", "parent-acl", "parent-post",
+    "main-case-only", "main-acl", "hard-link", "foreign-volume", "reparse", "invalid-size", "consumer",
+])
+def test_main_file_metadata_and_lifetime_are_bound_to_the_verified_actual_handle(monkeypatch, case):
+    expected = PureWindowsPath(r"C:\Ash-fixture\sessions-β.db")
+    interrupt = KeyboardInterrupt("consumer interrupted while main HANDLE still owned")
+
+    class Api(_FakeApi):
+        parent_checks = 0
+
+        def local_ntfs_path(self, handle):
+            if handle == 11:
+                self.parent_checks += 1
+                if case == "parent-path" or (case == "parent-post" and self.parent_checks == 2):
+                    return PureWindowsPath(r"C:\Other-fixture")
+                return expected.parent
+            assert handle == 22
+            return expected.with_name("Sessions-β.db") if case == "main-case-only" else expected
+
+        def verify_protected_acl(self, handle, security, *, entry_flags=0):
+            assert security == _SECURITY
+            self.calls.append(("acl", (handle, entry_flags)))
+            if (handle, case) in {(11, "parent-acl"), (22, "main-acl")}:
+                raise OSError("failed required private ACL")
+
+        @contextmanager
+        def open_database_relative(self, handle, leaf, security, *, create):
+            assert (handle, leaf, security, create) == (
+                11, expected.name.encode("utf-16-le"), _SECURITY, case == "empty",
+            )
+            self.calls.append(("main-open", True))
+            try:
+                yield 22
+            finally:
+                self.close(22)
+
+        def _query_as(self, handle, info_type, structure):
+            assert (handle, info_type, structure) == (22, read._FILE_STANDARD_INFO, read._FileStandardInfo)
+            assert ("acl", (22, 0)) in self.calls
+            value = read._FileStandardInfo()
+            value.end_of_file = {"empty": 0, "invalid-size": -1}.get(case, 4096)
+            return value
+
+    changed = {
+        "foreign-volume": replace(_FILE, identity=read.WindowsStorageIdentity(8, b"f" * 16)),
+        "reparse": replace(_FILE, reparse=True),
+        "hard-link": replace(_FILE, link_count=2),
+    }
+    api = Api(child=changed.get(case, _FILE))
+    monkeypatch.setattr(private, "_windows_private_api", lambda: api)
+
+    def inspect():
+        with private.pin_private_windows_database_main(
+            11, directory_identity=_PARENT, expected_path=expected, create=case == "empty",
+        ) as pinned:
+            assert pinned == private.WindowsPinnedDatabaseFile(
+                22, _CHILD, 0 if case == "empty" else 4096,
+            )
+            assert not any(name == "close" for name, _ in api.calls)
+            assert [event for event in api.calls if event[0] == "acl"] == [
+                ("acl", (11, 0x03)), ("acl", (22, 0)), ("acl", (11, 0x03)),
+            ]
+            if case == "consumer":
+                raise interrupt
+
+    if case in {"empty", "nonempty"}:
+        inspect()
+    elif case == "consumer":
+        with pytest.raises(KeyboardInterrupt) as error:
+            inspect()
+        assert error.value is interrupt
+    else:
+        with pytest.raises(OSError):
+            inspect()
+    relevant = [call for call in api.calls if call[0] in {"main-open", "close"}]
+    assert relevant == ([] if case in {"parent-path", "parent-acl"} else [
+        ("main-open", True), ("close", 22),
+    ])
+
+
+@pytest.mark.parametrize("path", [
+    r"C:sessions.db", r"\\Server\Share\sessions.db", r"C:\fixture\NUL.db",
+])
+def test_main_file_rejects_unsupported_names_before_loading_windows_api(monkeypatch, path):
+    monkeypatch.setattr(private, "_windows_private_api", lambda: pytest.fail("opened unsupported path"))
+    with pytest.raises(ValueError):
+        with private.pin_private_windows_database_main(
+            11, directory_identity=_PARENT, expected_path=PureWindowsPath(path),
+        ):
+            pytest.fail("unsupported path was accepted")

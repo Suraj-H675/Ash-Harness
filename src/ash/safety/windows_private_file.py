@@ -1,4 +1,4 @@
-"""Windows private empty-file primitives on a caller-owned directory handle.
+"""Windows private file primitives on a caller-owned directory handle.
 
 These helpers do not provision a private directory, open existing files for
 data mutation, or enable the Windows runtime.
@@ -11,8 +11,9 @@ import errno
 import ntpath
 import os
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
+from enum import Enum, auto
 from functools import cache
 from pathlib import PureWindowsPath
 
@@ -35,6 +36,7 @@ _DACL_PROTECTED = 0x1000
 _FILE_ALL_ACCESS = 0x1F01FF
 _FILE_OPENED = 1
 _FILE_CREATED = 2
+_FILE_OPEN = 1
 _FILE_CREATE = 2
 _FILE_OPEN_IF = 3
 _FILE_METADATA_READ = 0x120080
@@ -48,6 +50,22 @@ _ERROR_NO_TOKEN = 1008
 _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 1
 _DACL_SECURITY_INFORMATION = 4
+
+
+@dataclass(frozen=True)
+class WindowsPinnedDatabaseFile:
+    """Metadata sampled on a borrowed live, non-delete-sharing main-file HANDLE."""
+
+    handle: int
+    identity: WindowsStorageIdentity
+    initial_size: int
+
+
+class _PrivateOpen(Enum):
+    NEW_EMPTY_FILE = auto()
+    DATABASE_LOCK = auto()
+    EXISTING_DATABASE = auto()
+    OPEN_OR_CREATE_DATABASE = auto()
 
 
 @dataclass(frozen=True)
@@ -280,7 +298,7 @@ class _WindowsPrivateFileApi:
         handle = ctypes.c_void_p()
         try:
             self._open_relative_private(
-                parent, name, security, handle=handle, coordination_lock=False,
+                parent, name, security, handle=handle, purpose=_PrivateOpen.NEW_EMPTY_FILE,
             )
         except BaseException as exc:
             self._close_open_slot(handle, primary=exc)
@@ -288,9 +306,20 @@ class _WindowsPrivateFileApi:
         assert handle.value is not None
         return handle.value
 
-    @contextmanager
     def open_coordination_lock_relative(
         self, parent: int, name: bytes, security: _PrivateSecurity,
+    ) -> AbstractContextManager[int]:
+        return self._own_relative_private(parent, name, security, purpose=_PrivateOpen.DATABASE_LOCK)
+
+    def open_database_relative(
+        self, parent: int, name: bytes, security: _PrivateSecurity, *, create: bool,
+    ) -> AbstractContextManager[int]:
+        purpose = _PrivateOpen.OPEN_OR_CREATE_DATABASE if create else _PrivateOpen.EXISTING_DATABASE
+        return self._own_relative_private(parent, name, security, purpose=purpose)
+
+    @contextmanager
+    def _own_relative_private(
+        self, parent: int, name: bytes, security: _PrivateSecurity, *, purpose: _PrivateOpen,
     ) -> Iterator[int]:
         # NtCreateFile writes directly to a slot owned by this scope. Even an
         # interruption before the call returns to Python cannot lose the slot.
@@ -298,7 +327,7 @@ class _WindowsPrivateFileApi:
         primary: BaseException | None = None
         try:
             self._open_relative_private(
-                parent, name, security, handle=handle, coordination_lock=True,
+                parent, name, security, handle=handle, purpose=purpose,
             )
             assert handle.value is not None
             yield handle.value
@@ -322,37 +351,55 @@ class _WindowsPrivateFileApi:
 
     def _open_relative_private(
         self, parent: int, name: bytes, security: _PrivateSecurity,
-        *, handle: ctypes.c_void_p, coordination_lock: bool,
+        *, handle: ctypes.c_void_p, purpose: _PrivateOpen,
     ) -> None:
         buffer = ctypes.create_string_buffer(name, len(name) + 2)
         leaf = _UnicodeString(len(name), len(name) + 2, ctypes.addressof(buffer))
+        io = _IoStatusBlock()
+        # The coordination file must reject write-sharing. The SQLite main
+        # file is read-only here while stock SQLite must be able to open it
+        # for read/write. No branch requests access to modify data, shares
+        # delete access, or uses an overwrite/truncate disposition.
+        # Attribute-only access is not enough to enforce share restrictions;
+        # both persistent opens request real read access, without reading bytes.
+        access = _FILE_METADATA_READ
+        sharing = 0x03  # FILE_SHARE_READ | FILE_SHARE_WRITE
+        disposition = _FILE_CREATE
+        expected: tuple[int, ...] = (_FILE_CREATED,)
+        attributes = 0x40  # OBJ_CASE_INSENSITIVE for existing empty-file APIs.
+        if purpose is _PrivateOpen.DATABASE_LOCK:
+            access, sharing = _FILE_GENERIC_READ, 0x01  # FILE_SHARE_READ.
+            disposition, expected = _FILE_OPEN_IF, (_FILE_OPENED, _FILE_CREATED)
+        elif purpose is _PrivateOpen.EXISTING_DATABASE:
+            access, attributes = _FILE_GENERIC_READ, 0
+            disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
+        elif purpose is _PrivateOpen.OPEN_OR_CREATE_DATABASE:
+            access, attributes = _FILE_GENERIC_READ, 0
+            disposition, expected = _FILE_OPEN_IF, (_FILE_OPENED, _FILE_CREATED)
+        elif purpose is not _PrivateOpen.NEW_EMPTY_FILE:
+            raise ValueError("unknown Windows private storage open purpose")
         attrs = _ObjectAttributes(
             ctypes.sizeof(_ObjectAttributes), parent, ctypes.pointer(leaf),
-            0x40, security.descriptor, None,  # OBJ_CASE_INSENSITIVE
+            attributes, security.descriptor if disposition != _FILE_OPEN else None, None,
         )
-        io = _IoStatusBlock()
-        # Synchronous non-directory, final reparse not followed, no delete
-        # sharing. For a coordination lock FILE_OPEN_IF is atomic and applies
-        # the supplied ACL only to a new file. No lock-file write sharing.
-        access = _FILE_GENERIC_READ if coordination_lock else _FILE_METADATA_READ
-        sharing = 0x01 if coordination_lock else 0x03
-        disposition = _FILE_OPEN_IF if coordination_lock else _FILE_CREATE
-        expected = (_FILE_OPENED, _FILE_CREATED) if coordination_lock else (_FILE_CREATED,)
         self.require_no_thread_token()
         result = self._nt_create(
             ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(io),
             None, 0x80, sharing, disposition, 0x00200060, None, 0,
         )
-        if not coordination_lock and result == _STATUS_OBJECT_NAME_COLLISION:
+        if purpose is _PrivateOpen.NEW_EMPTY_FILE and result == _STATUS_OBJECT_NAME_COLLISION:
             raise FileExistsError(errno.EEXIST, "Windows private file already exists")
         if result < 0:
             raise getattr(ctypes, "WinError")(self._dos_error(result))
         if not handle.value or handle.value == ctypes.c_void_p(-1).value:
             raise OSError("Windows private file open did not return a valid handle")
         if result != 0 or io.information not in expected:
-            if coordination_lock:
+            if purpose is _PrivateOpen.DATABASE_LOCK:
                 raise OSError("Windows private coordination file was not opened or created synchronously")
-            raise OSError("Windows private file creation was not exclusive and synchronous")
+            if purpose is _PrivateOpen.NEW_EMPTY_FILE:
+                raise OSError("Windows private file creation was not exclusive and synchronous")
+            raise OSError("Windows private session database main file did not open synchronously")
+
 
 @cache
 def _windows_private_api() -> _WindowsPrivateFileApi:
@@ -432,6 +479,7 @@ def open_private_windows_database_lock(
             _verify_private_child(api, directory, directory_identity, handle, security)
             yield handle
 
+
 def verify_private_windows_database_directory(
     directory: int, *, directory_identity: WindowsStorageIdentity, expected_path: PureWindowsPath,
 ) -> None:
@@ -444,11 +492,58 @@ def verify_private_windows_database_directory(
 
     api = _windows_private_api()
     with api.private_security() as security:
-        _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
-        # PureWindowsPath equality folds case; a case-sensitive NTFS directory
-        # could then compare equal to a different name. Require the held name.
-        if api.local_ntfs_path(directory).parts != expected_path.parts:
-            raise OSError("Windows session database parent path does not match its held directory")
-        # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, owner and SYSTEM only.
-        api.verify_protected_acl(directory, security, entry_flags=0x03)
-        _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
+        _verify_database_directory(api, directory, directory_identity, expected_path, security)
+
+
+def _verify_database_directory(
+    api: _WindowsPrivateFileApi, directory: int, identity: WindowsStorageIdentity,
+    expected_path: PureWindowsPath, security: _PrivateSecurity,
+) -> None:
+    _check_handle(api.storage.info(directory), directory=True, expected=identity)
+    # PureWindowsPath equality folds case; a case-sensitive NTFS directory
+    # could then compare equal to a different name. Require the held name.
+    if api.local_ntfs_path(directory).parts != expected_path.parts:
+        raise OSError("Windows session database parent path does not match its held directory")
+    # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, owner and SYSTEM only.
+    api.verify_protected_acl(directory, security, entry_flags=0x03)
+    _check_handle(api.storage.info(directory), directory=True, expected=identity)
+
+
+@contextmanager
+def pin_private_windows_database_main(
+    directory: int, *, directory_identity: WindowsStorageIdentity,
+    expected_path: PureWindowsPath, create: bool = False,
+) -> Iterator[WindowsPinnedDatabaseFile]:
+    """Pin a private main file under a caller-held local database directory.
+
+    The caller establishes the trusted namespace, holds its exact directory
+    root throughout this scope, and keeps its security context unchanged.
+    Existing files are neither overwritten nor privately re-permissioned.
+    Opt-in creation can leave a new private empty entry if verification
+    fails; the helper does not clean up by path. A held identity does not
+    pin contents. This neither opens SQLite nor qualifies its sidecars.
+    """
+
+    drive = expected_path.drive
+    if not expected_path.is_absolute() or len(drive) != 2 or drive[1] != ":":
+        raise ValueError("Windows session database main file requires an absolute local path")
+    leaf = _storage_leaf_bytes(expected_path.name)
+    api = _windows_private_api()
+    with api.private_security() as security:
+        _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
+        with api.open_database_relative(directory, leaf, security, create=create) as handle:
+            info = api.storage.info(handle)
+            _check_handle(info, directory=False)
+            if (
+                info.identity == directory_identity
+                or info.identity.volume_serial_number != directory_identity.volume_serial_number
+                or api.local_ntfs_path(handle).parts != expected_path.parts
+            ):
+                raise OSError("Windows session database main file path or identity changed")
+            api.verify_protected_acl(handle, security)
+            standard = api.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo)
+            if standard.end_of_file < 0:
+                raise OSError("Windows session database main file size could not be verified")
+            _check_handle(api.storage.info(handle), directory=False, expected=info.identity)
+            _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
+            yield WindowsPinnedDatabaseFile(handle, info.identity, standard.end_of_file)
