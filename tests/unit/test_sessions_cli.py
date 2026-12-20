@@ -1708,3 +1708,89 @@ def test_resume_without_provider_explains_offline_session_discovery(
 
     assert main(["--db-directory", str(db_dir), "sessions", "list"]) == 0
     assert session.session_id in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("workspace_kind", ["missing", "file"])
+@pytest.mark.parametrize("interface", ["prompt", "sessions"])
+@pytest.mark.parametrize(
+    ("debug", "plain"),
+    [("0", "none"), ("1", "none"), ("1", "ci"), ("1", "NO_COLOR"), ("1", "ASH_NO_COLOR")],
+)
+def test_invalid_workspace_precedes_setup_and_session_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    workspace_kind: str,
+    interface: str,
+    debug: str,
+    plain: str,
+) -> None:
+    invalid = tmp_path / "invalid-workspace"
+    if workspace_kind == "file":
+        invalid.write_text("synthetic ordinary file\n")
+    home = tmp_path / "private-home"
+    home.mkdir()
+    database = tmp_path / "untouched-db"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(invalid))
+    monkeypatch.setenv("ASH_DEBUG", debug)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("ASH_NO_COLOR", raising=False)
+    if plain in {"NO_COLOR", "ASH_NO_COLOR"}:
+        monkeypatch.setenv(plain, "1")
+
+    if interface == "prompt":
+        args = ["-p", "synthetic validation text", "--output-format", "json"]
+    else:
+        args = ["sessions", "list", "--json"]
+    flags = ["--ci"] if plain == "ci" else []
+    code = main([*flags, "--db-directory", str(database), *args])
+    rendered = capsys.readouterr()
+    assert not database.exists() and list(home.iterdir()) == []
+    assert code == 2 and rendered.err == ""
+    result = json.loads(rendered.out)
+    assert result["error"] == {
+        "category": "config",
+        "message": "The configured workspace root is not an existing directory.",
+        "remedy": (
+            "Set ASH_WORKSPACE_ROOT or the workspace_root setting to "
+            "an existing directory, or remove the override to use the current project."
+        ),
+        "exit_code": 2,
+        "retriable": False,
+    }
+    if interface == "prompt":
+        assert result["type"] == "error" and result["session_id"] is None
+
+
+def test_existing_workspace_session_query_remains_available_without_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    database = tmp_path / "db"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(workspace))
+    assert main(["--db-directory", str(database), "sessions", "list", "--json"]) == 0
+    result = capsys.readouterr()
+    assert result.err == "" and json.loads(result.out) == {"sessions": []}
+
+
+def test_all_projects_can_list_saved_session_after_workspace_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    old_workspace = tmp_path / "no-longer-present"
+    database = tmp_path / "db"
+    store = SessionStore(database / "sessions.db")
+    session = store.create_session(str(old_workspace))
+    assert not old_workspace.exists()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASH_WORKSPACE_ROOT", str(old_workspace))
+    assert main([
+        "--db-directory", str(database), "sessions", "list", "--all-projects", "--json",
+    ]) == 0
+    result = capsys.readouterr()
+    assert result.err == ""
+    visible = json.loads(result.out)["sessions"]
+    assert [record["session_id"] for record in visible] == [session.session_id]

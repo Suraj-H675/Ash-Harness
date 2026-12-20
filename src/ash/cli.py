@@ -160,6 +160,7 @@ def _load_config_or_report(
     *,
     json_output: bool = False,
     event_output: bool = False,
+    require_workspace: bool = False,
     **overrides: Any,
 ) -> tuple[AshConfig | None, int]:
     from ash.config import AshConfig
@@ -171,6 +172,8 @@ def _load_config_or_report(
             _override_detail="command-line option",
             **overrides,
         )
+        if require_workspace:
+            _require_existing_workspace(config.workspace_root)
         configure_logging(no_color=config.no_color)
         return config, 0
     except Exception as exc:  # noqa: BLE001 - stable CLI error boundary
@@ -256,6 +259,20 @@ def _report_session_selection_error(
         ),
         json_output=True,
     )
+
+
+def _require_existing_workspace(workspace_root: Path) -> None:
+    if not workspace_root.is_dir():
+        from ash.exceptions import AshConfigError
+
+        raise AshConfigError(
+            "The configured workspace root is not an existing directory.",
+            remedy=(
+                "Set ASH_WORKSPACE_ROOT or the workspace_root setting to "
+                "an existing directory, or remove the override to use the current project."
+            ),
+            exit_code=2,
+        )
 
 
 def _config_overrides_from_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -3930,12 +3947,15 @@ def _main_impl(argv: list[str] | None = None) -> int:
     from ash.exceptions import AshConfigError, classify_exception, format_error
     from ash.logging import configure_logging
 
-    if (
+    no_color_logging = (
         args.ci
         or "NO_COLOR" in os.environ
         or os.environ.get("ASH_NO_COLOR", "").strip().casefold()
         in {"1", "true", "yes", "on"}
-    ):
+    )
+    # Startup and session commands defer file-creating debug logging until
+    # a required workspace is known to be usable.
+    if no_color_logging and args.command not in {None, "sessions"}:
         configure_logging(no_color=True)
 
     if args.command == "setup":
@@ -4928,6 +4948,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
             elif action == "search":
                 prepare_session_message_search(args.query, args.limit)
 
+            if not (action == "list" and args.all_projects):
+                _require_existing_workspace(sessions_config.workspace_root)
+            if no_color_logging:
+                configure_logging(no_color=True)
+
             store = SessionStore(sessions_config.db_directory / "sessions.db")
             if action == "restart-context":
                 from ash.core.context_continuation import restart_context_with_handoff
@@ -5904,6 +5929,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - preserve the CLI error boundary
             return _report_cli_error(exc, event_output=runtime_event_output)
     loaded_config, config_exit_code = _load_config_or_report(
+        require_workspace=True,
         event_output=runtime_event_output,
         **runtime_overrides,
     )
@@ -5919,6 +5945,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     trust_state = workspace_trust_state(config.workspace_root)
     workspace_trusted = trust_state == "trusted"
     loaded_config, config_exit_code = _load_config_or_report(
+        require_workspace=True,
         event_output=runtime_event_output,
         _workspace_trust_override=workspace_trusted,
         **runtime_overrides,
@@ -5967,6 +5994,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 )
             workspace_trusted = True
             loaded_config, config_exit_code = _load_config_or_report(
+                require_workspace=True,
                 event_output=runtime_event_output,
                 _workspace_trust_override=True,
                 **runtime_overrides,
@@ -5985,6 +6013,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
             loaded_config, config_exit_code = _load_config_or_report(
+                require_workspace=True,
                 event_output=runtime_event_output,
                 _workspace_trust_override=False,
                 **runtime_overrides,
@@ -6043,6 +6072,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
         if setup_code != 0:
             return setup_code
         loaded_config, config_exit_code = _load_config_or_report(
+            require_workspace=True,
             event_output=runtime_event_output,
             **runtime_overrides
         )
