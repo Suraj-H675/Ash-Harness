@@ -1,0 +1,329 @@
+"""Windows exclusive private-file creation on a caller-owned directory handle.
+
+This is an empty-file storage primitive. It does not provision a private
+directory, open existing files for mutation, or enable the Windows runtime.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import ntpath
+import os
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from functools import cache
+
+from ash.safety.windows_anchored_read import (
+    _FILE_STANDARD_INFO,
+    _bind,
+    _check_handle,
+    _FileStandardInfo,
+    _IoStatusBlock,
+    _ObjectAttributes,
+    _storage_leaf_bytes,
+    _UnicodeString,
+    _windows_read_api,
+    WindowsStorageIdentity,
+)
+
+
+_DACL_PRESENT = 0x0004
+_DACL_PROTECTED = 0x1000
+_FILE_ALL_ACCESS = 0x1F01FF
+_FILE_CREATED = 2
+_FILE_CREATE = 2
+_STATUS_OBJECT_NAME_COLLISION = ctypes.c_int32(0xC0000035).value
+_TOKEN_QUERY = 8
+_TOKEN_USER = 1
+_TOKEN_ELEVATION = 20
+_ERROR_INSUFFICIENT_BUFFER = 122
+_ERROR_NO_TOKEN = 1008
+_SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 1
+_DACL_SECURITY_INFORMATION = 4
+
+
+@dataclass(frozen=True)
+class _PrivateSecurity:
+    user: int
+    system: int
+    descriptor: int
+
+
+class _SidAndAttributes(ctypes.Structure):
+    _fields_ = [("sid", ctypes.c_void_p), ("attributes", ctypes.c_uint32)]
+
+
+class _AclSize(ctypes.Structure):
+    _fields_ = [("count", ctypes.c_uint32), ("used", ctypes.c_uint32), ("free", ctypes.c_uint32)]
+
+
+class _AceHeader(ctypes.Structure):
+    _fields_ = [("kind", ctypes.c_ubyte), ("flags", ctypes.c_ubyte), ("size", ctypes.c_uint16)]
+
+
+def _check_private_dacl(
+    *, user_owns_file: bool, control: int, entries: list[tuple[str, int, int, int]],
+) -> None:
+    expected = [(role, 0, 0, _FILE_ALL_ACCESS) for role in ("owner", "system")]
+    if (
+        not user_owns_file
+        or control & (_DACL_PRESENT | _DACL_PROTECTED) != (_DACL_PRESENT | _DACL_PROTECTED)
+        or sorted(entries) != expected
+    ):
+        raise OSError("Windows private file owner or ACL could not be verified")
+
+
+class _WindowsPrivateFileApi:
+    def __init__(self) -> None:
+        if os.name != "nt":
+            raise OSError(errno.ENOSYS, "Windows private file creation is unavailable")
+        self.storage = _windows_read_api()
+        load = getattr(ctypes, "WinDLL")
+        options = {"use_last_error": True, "winmode": 0x800}
+        kernel = load("kernel32", **options)
+        security = load("advapi32", **options)
+        native = load("ntdll", **options)
+        h, d, boolean, pointer = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.POINTER
+        self._process = _bind(kernel, "GetCurrentProcess", h)
+        self._thread = _bind(kernel, "GetCurrentThread", h)
+        self._local_free = _bind(kernel, "LocalFree", h, h)
+        self._final_name = _bind(kernel, "GetFinalPathNameByHandleW", d, h, h, d, d)
+        self._drive_type = _bind(kernel, "GetDriveTypeW", d, ctypes.c_wchar_p)
+        self._volume = _bind(kernel, "GetVolumeInformationByHandleW", boolean, h, h, d, h, h, h, h, d)
+        self._open_token = _bind(security, "OpenProcessToken", boolean, h, d, pointer(h))
+        self._open_thread_token = _bind(security, "OpenThreadToken", boolean, h, d, boolean, pointer(h))
+        self._token_info = _bind(security, "GetTokenInformation", boolean, h, d, h, d, pointer(d))
+        self._sid_text = _bind(security, "ConvertSidToStringSidW", boolean, h, pointer(h))
+        self._text_sid = _bind(security, "ConvertStringSidToSidW", boolean, ctypes.c_wchar_p, pointer(h))
+        self._text_sd = _bind(
+            security, "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            boolean, ctypes.c_wchar_p, d, pointer(h), h,
+        )
+        self._security_info = _bind(
+            security, "GetSecurityInfo", d, h, d, d, pointer(h), h, pointer(h), h, pointer(h),
+        )
+        self._control = _bind(
+            security, "GetSecurityDescriptorControl", boolean, h, pointer(ctypes.c_uint16), pointer(d),
+        )
+        self._equal_sid = _bind(security, "EqualSid", boolean, h, h)
+        self._valid_sid = _bind(security, "IsValidSid", boolean, h)
+        self._sid_length = _bind(security, "GetLengthSid", d, h)
+        self._valid_acl = _bind(security, "IsValidAcl", boolean, h)
+        self._acl_info = _bind(security, "GetAclInformation", boolean, h, h, d, d)
+        self._get_ace = _bind(security, "GetAce", boolean, h, d, pointer(h))
+        self._nt_create = _bind(
+            native, "NtCreateFile", ctypes.c_int32, pointer(h), d, pointer(_ObjectAttributes),
+            pointer(_IoStatusBlock), h, d, d, d, d, h, d,
+        )
+        self._dos_error = _bind(native, "RtlNtStatusToDosError", d, ctypes.c_int32)
+
+    @staticmethod
+    def _require_success(result: int) -> None:
+        if not result:
+            raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
+
+    def require_no_thread_token(self) -> None:
+        token = ctypes.c_void_p()
+        # Query the current thread in its effective context. An access error
+        # does not establish the absence of an impersonation token.
+        if self._open_thread_token(self._thread(), _TOKEN_QUERY, False, ctypes.byref(token)):
+            if token.value and token.value != ctypes.c_void_p(-1).value:
+                self.storage.close(token.value)
+            raise OSError("Windows private file creation does not support thread impersonation")
+        error = getattr(ctypes, "get_last_error")()
+        if error != _ERROR_NO_TOKEN or token.value is not None:
+            raise OSError("Windows private file thread token could not be verified")
+
+    @contextmanager
+    def private_security(self) -> Iterator[_PrivateSecurity]:
+        self.require_no_thread_token()
+        with ExitStack() as owned:
+            token = ctypes.c_void_p()
+            self._require_success(self._open_token(self._process(), _TOKEN_QUERY, ctypes.byref(token)))
+            if token.value is None:
+                raise OSError("Windows private file requires a valid process token")
+            owned.callback(self.storage.close, token.value)
+            elevated, length = ctypes.c_uint32(), ctypes.c_uint32()
+            self._require_success(self._token_info(
+                token, _TOKEN_ELEVATION, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(length),
+            ))
+            if length.value != ctypes.sizeof(elevated) or elevated.value:
+                raise OSError("Windows private file creation requires an unelevated token")
+
+            if self._token_info(token, _TOKEN_USER, None, 0, ctypes.byref(length)):
+                raise OSError("unexpected Windows user identity query result")
+            if getattr(ctypes, "get_last_error")() != _ERROR_INSUFFICIENT_BUFFER:
+                self._require_success(0)
+            if not ctypes.sizeof(_SidAndAttributes) <= length.value <= 65536:
+                raise OSError("unexpected Windows user identity length")
+            buffer = ctypes.create_string_buffer(length.value)
+            self._require_success(self._token_info(
+                token, _TOKEN_USER, ctypes.byref(buffer), length, ctypes.byref(length),
+            ))
+            # Keep the buffer live while its SID pointer is in use.
+            user = _SidAndAttributes.from_buffer(buffer).sid
+            first, end = ctypes.addressof(buffer), ctypes.addressof(buffer) + min(length.value, len(buffer))
+            if not user or not first <= user <= end - 8 or not self._valid_sid(user):
+                raise OSError("Windows token user identity could not be verified")
+            if self._sid_length(user) > end - user:
+                raise OSError("Windows token user identity could not be verified")
+            user_text, system, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+            self._require_success(self._sid_text(user, ctypes.byref(user_text)))
+            if user_text.value is None:
+                raise OSError("Windows token user identity could not be verified")
+            owned.callback(self._local_free, user_text)
+            sid = ctypes.wstring_at(user_text)
+            if not sid.startswith("S-1-5-21-"):
+                raise OSError("Windows private file creation requires an ordinary local or domain account")
+            self._require_success(self._text_sid("S-1-5-18", ctypes.byref(system)))
+            if system.value is None:
+                raise OSError("Windows system identity could not be verified")
+            owned.callback(self._local_free, system)
+            sddl = f"O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})"
+            self._require_success(self._text_sd(sddl, 1, ctypes.byref(descriptor), None))
+            if descriptor.value is None:
+                raise OSError("Windows private file security descriptor is unavailable")
+            owned.callback(self._local_free, descriptor)
+            yield _PrivateSecurity(user, system.value, descriptor.value)
+
+    def require_local_ntfs(self, directory: int) -> None:
+        path = ctypes.create_unicode_buffer(32768)
+        returned = self._final_name(directory, ctypes.addressof(path), len(path), 0)
+        self._require_success(returned)
+        prefix = "\\\\?\\"
+        if returned >= len(path) or not path.value.startswith(prefix):
+            raise OSError("Windows private file creation requires a local fixed NTFS volume")
+        drive, tail = ntpath.splitdrive(path.value[len(prefix):])
+        if len(drive) != 2 or drive[1] != ":" or not tail.startswith("\\") or self._drive_type(drive + "\\") != 3:
+            raise OSError("Windows private file creation requires a local fixed NTFS volume")
+        fs = ctypes.create_unicode_buffer(32)
+        self._require_success(self._volume(directory, None, 0, None, None, None, ctypes.addressof(fs), len(fs)))
+        if fs.value != "NTFS":
+            raise OSError("Windows private file creation requires a local fixed NTFS volume")
+
+    @contextmanager
+    def security_info(
+        self, handle: int, *, include_dacl: bool,
+    ) -> Iterator[tuple[ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]]:
+        owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        flags = _OWNER_SECURITY_INFORMATION | (_DACL_SECURITY_INFORMATION if include_dacl else 0)
+        code = self._security_info(
+            handle, _SE_FILE_OBJECT, flags, ctypes.byref(owner), None,
+            ctypes.byref(dacl) if include_dacl else None, None, ctypes.byref(descriptor),
+        )
+        if code:
+            raise getattr(ctypes, "WinError")(code)
+        try:
+            yield owner, dacl, descriptor
+        finally:
+            if descriptor.value:
+                self._local_free(descriptor)
+
+    def require_owner(self, directory: int, user: int) -> None:
+        with self.security_info(directory, include_dacl=False) as (owner, _, _):
+            if not owner.value or not self._equal_sid(owner, user):
+                raise OSError("Windows private file directory is not owned by the current user")
+
+    def verify_file(self, handle: int, security: _PrivateSecurity) -> None:
+        with self.security_info(handle, include_dacl=True) as (owner, dacl, descriptor):
+            if not owner.value or not dacl.value or not self._valid_acl(dacl):
+                raise OSError("Windows private file owner or ACL could not be verified")
+            flags, revision, length = ctypes.c_uint16(), ctypes.c_uint32(), _AclSize()
+            self._require_success(self._control(descriptor, ctypes.byref(flags), ctypes.byref(revision)))
+            self._require_success(self._acl_info(dacl, ctypes.byref(length), ctypes.sizeof(length), 2))
+            if length.count != 2:
+                raise OSError("Windows private file owner or ACL could not be verified")
+            entries = []
+            for index in range(length.count):
+                item = ctypes.c_void_p()
+                self._require_success(self._get_ace(dacl, index, ctypes.byref(item)))
+                if item.value is None:
+                    raise OSError("Windows private file ACL entry could not be verified")
+                header = _AceHeader.from_address(item.value)
+                if header.kind != 0 or header.size < 16:
+                    raise OSError("Windows private file ACL entry could not be verified")
+                mask = ctypes.c_uint32.from_address(item.value + ctypes.sizeof(_AceHeader)).value
+                subject = item.value + ctypes.sizeof(_AceHeader) + ctypes.sizeof(ctypes.c_uint32)
+                if not self._valid_sid(subject) or self._sid_length(subject) != header.size - 8:
+                    raise OSError("Windows private file ACL subject could not be verified")
+                role = "owner" if self._equal_sid(subject, security.user) else (
+                    "system" if self._equal_sid(subject, security.system) else "unexpected"
+                )
+                entries.append((role, header.kind, header.flags, mask))
+            _check_private_dacl(
+                user_owns_file=bool(self._equal_sid(owner, security.user)),
+                control=flags.value, entries=entries,
+            )
+        standard = self.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo)
+        if standard.end_of_file != 0:
+            raise OSError("new Windows private file is not empty")
+
+    def create_relative(self, parent: int, name: bytes, security: _PrivateSecurity) -> int:
+        buffer = ctypes.create_string_buffer(name, len(name) + 2)
+        leaf = _UnicodeString(len(name), len(name) + 2, ctypes.addressof(buffer))
+        attrs = _ObjectAttributes(
+            ctypes.sizeof(_ObjectAttributes), parent, ctypes.pointer(leaf),
+            0x40, security.descriptor, None,  # OBJ_CASE_INSENSITIVE
+        )
+        io, handle = _IoStatusBlock(), ctypes.c_void_p()
+        # Metadata access only; synchronous non-directory, final reparse not
+        # followed, no delete sharing and no more than an exclusive FILE_CREATE.
+        self.require_no_thread_token()
+        result = self._nt_create(
+            ctypes.byref(handle), 0x120080, ctypes.byref(attrs), ctypes.byref(io),
+            None, 0x80, 0x03, _FILE_CREATE, 0x00200060, None, 0,
+        )
+        if result == _STATUS_OBJECT_NAME_COLLISION:
+            raise FileExistsError(errno.EEXIST, "Windows private file already exists")
+        if result < 0:
+            raise getattr(ctypes, "WinError")(self._dos_error(result))
+        if not handle.value or handle.value == ctypes.c_void_p(-1).value:
+            raise OSError("Windows private file creation did not return a valid handle")
+        if result != 0 or io.information != _FILE_CREATED:
+            self.storage.close(handle.value)
+            raise OSError("Windows private file creation was not exclusive and synchronous")
+        return handle.value
+
+
+@cache
+def _windows_private_api() -> _WindowsPrivateFileApi:
+    return _WindowsPrivateFileApi()
+
+
+@contextmanager
+def create_empty_private_windows_child(
+    directory: int, name: str, *, directory_identity: WindowsStorageIdentity,
+) -> Iterator[int]:
+    """Create and verify a new private empty file, yielding its metadata handle.
+
+    The caller owns and retains the trusted local directory handle and is
+    responsible for establishing its private namespace. The caller must not
+    impersonate or change the calling thread's token during the operation.
+    An existing entry is never opened or changed. Failure after creation may
+    leave the empty artifact, but never replaces a target or attempts
+    pathname-based cleanup.
+    """
+
+    leaf = _storage_leaf_bytes(name)
+    api = _windows_private_api()
+    with api.private_security() as security:
+        _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
+        api.require_local_ntfs(directory)
+        api.require_owner(directory, security.user)
+        child = api.create_relative(directory, leaf, security)
+        try:
+            info = api.storage.info(child)
+            _check_handle(info, directory=False)
+            if (
+                info.identity == directory_identity
+                or info.identity.volume_serial_number != directory_identity.volume_serial_number
+            ):
+                raise OSError("Windows private file identity did not bind to its directory")
+            api.verify_file(child, security)
+            _check_handle(api.storage.info(directory), directory=True, expected=directory_identity)
+            yield child
+        finally:
+            api.storage.close(child)

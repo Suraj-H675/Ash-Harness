@@ -1,0 +1,249 @@
+"""Exclusive-empty private-file contract before Windows runtime integration."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from contextlib import contextmanager
+from dataclasses import replace
+
+import pytest
+
+from ash.safety import windows_anchored_read as read
+from ash.safety import windows_private_file as private
+
+
+_PARENT = read.WindowsStorageIdentity(7, b"p" * 16)
+_CHILD = read.WindowsStorageIdentity(7, b"f" * 16)
+_DIR = read._HandleInfo(_PARENT, True, False, False, False, 1)
+_FILE = read._HandleInfo(_CHILD, False, False, False, False, 1)
+_SECURITY = private._PrivateSecurity(111, 222, 333)
+
+
+class _FakeApi:
+    def __init__(self, *, directory=_DIR, child=_FILE, failure: OSError | None = None) -> None:
+        self.directory, self.child, self.failure = directory, child, failure
+        self.storage = self
+        self.calls: list[tuple[str, object]] = []
+        self.entered = False
+
+    @contextmanager
+    def private_security(self):
+        self.entered = True
+        self.calls.append(("subject", True))
+        try:
+            yield _SECURITY
+        finally:
+            self.entered = False
+            self.calls.append(("subject", False))
+
+    def info(self, handle):
+        assert self.entered
+        self.calls.append(("handle", handle))
+        return self.directory if handle == 11 else self.child
+
+    def require_local_ntfs(self, handle):
+        self.calls.append(("local-ntfs", handle))
+
+    def require_owner(self, handle, owner):
+        self.calls.append(("owner", (handle, owner)))
+
+    def create_relative(self, handle, name, security):
+        self.calls.append(("new-file", (handle, name, security)))
+        if isinstance(self.failure, FileExistsError):
+            raise self.failure
+        return 22
+
+    def verify_file(self, handle, security):
+        self.calls.append(("private-acl-empty", (handle, security)))
+        if self.failure is not None:
+            raise self.failure
+
+    def close(self, handle):
+        self.calls.append(("close", handle))
+
+
+def test_new_private_handle_is_verified_and_scope_owns_only_that_handle(monkeypatch):
+    api = _FakeApi()
+    monkeypatch.setattr(private, "_windows_private_api", lambda: api)
+    with private.create_empty_private_windows_child(11, "fixture-β.bin", directory_identity=_PARENT) as result:
+        assert result == 22
+        assert api.calls == [
+            ("subject", True),
+            ("handle", 11),
+            ("local-ntfs", 11),
+            ("owner", (11, _SECURITY.user)),
+            ("new-file", (11, "fixture-β.bin".encode("utf-16-le"), _SECURITY)),
+            ("handle", 22),
+            ("private-acl-empty", (22, _SECURITY)),
+            ("handle", 11),
+        ]
+    assert api.calls[-2:] == [("close", 22), ("subject", False)]
+
+
+@pytest.mark.parametrize("info", [
+    replace(_DIR, identity=_CHILD), replace(_DIR, directory=False),
+    replace(_DIR, reparse=True), replace(_DIR, inheritable=True),
+])
+def test_unverified_parent_does_not_create(monkeypatch, info):
+    api = _FakeApi(directory=info)
+    monkeypatch.setattr(private, "_windows_private_api", lambda: api)
+    with pytest.raises(OSError, match="could not be verified"):
+        with private.create_empty_private_windows_child(11, "fixture.bin", directory_identity=_PARENT):
+            pytest.fail("unsafe root yielded a private file")
+    assert api.calls == [("subject", True), ("handle", 11), ("subject", False)]
+
+
+@pytest.mark.parametrize("problem", ["collision", "bad ACL", "cross-volume", "reparse"])
+def test_failure_has_no_retry_no_handout_and_closes_only_owned_handle(monkeypatch, problem):
+    child = _FILE
+    failure = None
+    if problem == "collision":
+        failure = FileExistsError("already exists")
+    elif problem == "bad ACL":
+        failure = OSError("invalid private ACL")
+    elif problem == "cross-volume":
+        child = replace(_FILE, identity=read.WindowsStorageIdentity(8, b"f" * 16))
+    elif problem == "reparse":
+        child = replace(_FILE, reparse=True)
+    api = _FakeApi(child=child, failure=failure)
+    monkeypatch.setattr(private, "_windows_private_api", lambda: api)
+    with pytest.raises(OSError):
+        with private.create_empty_private_windows_child(11, "fixture.bin", directory_identity=_PARENT):
+            pytest.fail("unverified file escaped the API")
+    assert [operation for operation, _ in api.calls].count("new-file") == 1
+    assert [call for call in api.calls if call[0] == "close"] == (
+        [] if problem == "collision" else [("close", 22)]
+    )
+
+
+@pytest.mark.parametrize("owner, control, acl", [
+    (False, 0x1004, [("owner", 0, 0, 0x1F01FF), ("system", 0, 0, 0x1F01FF)]),
+    (True, 0x04, [("owner", 0, 0, 0x1F01FF), ("system", 0, 0, 0x1F01FF)]),
+    (True, 0x1004, [("unexpected", 0, 0, 0x1F01FF), ("system", 0, 0, 0x1F01FF)]),
+    (True, 0x1004, [("owner", 0, 0x10, 0x1F01FF), ("system", 0, 0, 0x1F01FF)]),
+])
+def test_wrong_owner_or_dacl_is_refused(owner, control, acl):
+    with pytest.raises(OSError, match="owner or ACL"):
+        private._check_private_dacl(user_owns_file=owner, control=control, entries=acl)
+    private._check_private_dacl(user_owns_file=True, control=0x1004,
+                               entries=[("system", 0, 0, 0x1F01FF), ("owner", 0, 0, 0x1F01FF)])
+
+
+def test_create_native_uses_only_supported_exclusive_regular_flags(monkeypatch):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+    checks = []
+
+    def create(out, access, attributes, status, allocation, flags, share, disposition, options, ea, ea_size):
+        assert checks == ["thread"]
+        oa = ctypes.cast(attributes, ctypes.POINTER(read._ObjectAttributes)).contents
+        value = oa.object_name.contents
+        assert (oa.root_directory, oa.attributes, oa.security_descriptor) == (11, 0x40, 333)
+        assert ctypes.string_at(value.buffer, value.length) == b"f\x00"
+        assert (access, allocation, flags, share, disposition, options, ea, ea_size) == (
+            0x120080, None, 0x80, 3, 2, 0x00200060, None, 0,
+        )
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p)).contents.value = 22
+        ctypes.cast(status, ctypes.POINTER(read._IoStatusBlock)).contents.information = 2
+        return 0
+
+    monkeypatch.setattr(api, "require_no_thread_token", lambda: checks.append("thread"))
+    monkeypatch.setattr(api, "_nt_create", create, raising=False)
+    assert api.create_relative(11, b"f\x00", _SECURITY) == 22
+    assert checks == ["thread"]
+
+
+def test_native_collision_is_file_exists_and_not_another_open(monkeypatch):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+    calls = []
+
+    def collision(*arguments):
+        calls.append(arguments[7])
+        return private._STATUS_OBJECT_NAME_COLLISION
+
+    monkeypatch.setattr(api, "require_no_thread_token", lambda: None)
+    monkeypatch.setattr(api, "_nt_create", collision, raising=False)
+    with pytest.raises(FileExistsError):
+        api.create_relative(11, b"f\x00", _SECURITY)
+    assert calls == [2]
+
+
+def test_elevated_native_token_is_closed_before_any_user_or_create_query(monkeypatch):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+    closed = []
+
+    def open_token(process, access, output):
+        assert (process, access) == (77, 8)
+        ctypes.cast(output, ctypes.POINTER(ctypes.c_void_p)).contents.value = 22
+        return 1
+
+    def info(token, category, output, size, returned):
+        assert (token.value, category, size) == (22, 20, 4)
+        ctypes.cast(output, ctypes.POINTER(ctypes.c_uint32)).contents.value = 1
+        ctypes.cast(returned, ctypes.POINTER(ctypes.c_uint32)).contents.value = 4
+        return 1
+
+    class Storage:
+        close = staticmethod(closed.append)
+
+    checks = []
+    monkeypatch.setattr(api, "require_no_thread_token", lambda: checks.append("thread"))
+    monkeypatch.setattr(api, "storage", Storage(), raising=False)
+    monkeypatch.setattr(api, "_process", lambda: 77, raising=False)
+    monkeypatch.setattr(api, "_open_token", open_token, raising=False)
+    monkeypatch.setattr(api, "_token_info", info, raising=False)
+    with pytest.raises(OSError, match="requires an unelevated token"):
+        with api.private_security():
+            pytest.fail("elevated token was accepted")
+    assert closed == [22]
+    assert checks == ["thread"]
+
+
+@pytest.mark.parametrize(("returned", "error", "out", "message", "closed"), [
+    (False, 1008, None, None, []),
+    (False, 5, None, "could not be verified", []),
+    (False, 1008, 22, "could not be verified", []),
+    (True, 0, 22, "does not support thread impersonation", [22]),
+    (True, 0, None, "does not support thread impersonation", []),
+])
+def test_only_explicit_absence_of_thread_token_is_accepted(monkeypatch, returned, error, out, message, closed):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+    closed_handles = []
+
+    def open_thread_token(thread, access, as_self, output):
+        assert (thread, access, as_self) == (77, 8, False)
+        ctypes.cast(output, ctypes.POINTER(ctypes.c_void_p)).contents.value = out
+        return returned
+
+    class Storage:
+        close = staticmethod(closed_handles.append)
+
+    monkeypatch.setattr(api, "storage", Storage(), raising=False)
+    monkeypatch.setattr(api, "_thread", lambda: 77, raising=False)
+    monkeypatch.setattr(api, "_open_thread_token", open_thread_token, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
+    if message is None:
+        api.require_no_thread_token()
+    else:
+        with pytest.raises(OSError, match=message):
+            api.require_no_thread_token()
+    assert closed_handles == closed
+
+
+def test_token_ambiguity_never_reaches_kernel_create(monkeypatch):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+
+    def refused():
+        raise OSError("unknown effective thread token")
+
+    monkeypatch.setattr(api, "require_no_thread_token", refused)
+    monkeypatch.setattr(api, "_nt_create", lambda *_: pytest.fail("kernel create dispatched"), raising=False)
+    with pytest.raises(OSError, match="unknown effective thread token"):
+        api.create_relative(11, b"f\x00", _SECURITY)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="non-Windows boundary")
+def test_non_windows_host_refuses_private_creation():
+    with pytest.raises(OSError, match="is unavailable"):
+        with private.create_empty_private_windows_child(11, "fixture.bin", directory_identity=_PARENT):
+            pytest.fail("unavailable platform created a native private file")
