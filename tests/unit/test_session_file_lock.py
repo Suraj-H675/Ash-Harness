@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import subprocess
 import sys
@@ -83,9 +84,10 @@ def test_session_lock_identity_failure_releases_the_lease(
     lease.close()
 
 
+@pytest.mark.parametrize("exclusive", [True, False])
 @pytest.mark.parametrize("error", [None, 33, 5, 997])
 def test_win32_only_lock_violation_means_busy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int | None, exclusive: bool,
 ) -> None:
     calls: list[tuple[str, tuple[int, ...]]] = []
     handle = 123
@@ -122,20 +124,66 @@ def test_win32_only_lock_violation_means_busy(
         monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
         monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(code, "native error"), raising=False)
         if error is None:
-            release = session_file_lock._try_windows_lock(fd)
+            release = session_file_lock._try_windows_lock(fd, exclusive=exclusive)
             assert release is not None
             release()
         elif error == 33:
-            assert session_file_lock._try_windows_lock(fd) is None
+            assert session_file_lock._try_windows_lock(fd, exclusive=exclusive) is None
         else:
             with pytest.raises(OSError) as exc:
-                session_file_lock._try_windows_lock(fd)
+                session_file_lock._try_windows_lock(fd, exclusive=exclusive)
             assert exc.value.errno == error
 
-    expected = [("lock", (handle, 3, 0, 1, 0))]
+    expected = [("lock", (handle, 3 if exclusive else 1, 0, 1, 0))]
     if error is None:
         expected.append(("unlock", (handle, 0, 1, 0)))
     assert calls == expected
+
+
+@pytest.mark.parametrize("case", ["success", "deadline", "hard_error"])
+def test_win32_database_lock_waits_only_for_known_contention(
+    monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    now = 0.0
+    attempts: list[tuple[int, bool]] = []
+    sleeps: list[float] = []
+    failure = OSError(errno.EACCES, "synthetic native refusal")
+
+    def release() -> None:
+        pass
+
+    def try_lock(fd: int, *, exclusive: bool):
+        attempts.append((fd, exclusive))
+        if case == "hard_error":
+            raise failure
+        return release if case == "success" and len(attempts) == 2 else None
+
+    def sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    monkeypatch.setattr(session_file_lock, "_try_windows_lock", try_lock)
+    monkeypatch.setattr(session_file_lock, "_WINDOWS_COORDINATION_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        session_file_lock, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep),
+    )
+
+    if case == "success":
+        assert session_file_lock._wait_windows_database_lock(7, exclusive=False) is release
+        assert attempts == [(7, False), (7, False)]
+        assert sleeps == [0.025]
+    else:
+        with pytest.raises(OSError) as exc:
+            session_file_lock._wait_windows_database_lock(7, exclusive=True)
+        if case == "deadline":
+            assert exc.value.errno == errno.ETIMEDOUT
+            assert attempts == [(7, True), (7, True)]
+            assert sleeps == [0.025, 0.025]
+        else:
+            assert exc.value is failure
+            assert attempts == [(7, True)]
+            assert sleeps == []
 
 
 def test_session_lock_close_still_closes_descriptor_on_unlock_error(tmp_path: Path) -> None:

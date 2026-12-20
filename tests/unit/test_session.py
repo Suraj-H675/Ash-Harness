@@ -4947,6 +4947,27 @@ def test_connection_initialization_failure_closes_live_sqlite_handle(
             connection.close()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="simulates a missing POSIX coordination backend")
+def test_connection_refuses_missing_database_coordination_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ash.core.session as session_module
+
+    store = SessionStore(tmp_path / "sessions.db")
+    before = store.create_session(project_path=str(tmp_path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session_module, "fcntl", None)
+        with pytest.raises(SessionStorageError, match="database coordination is unavailable"):
+            with closing(store.open_connection()):
+                pass  # Refuse rather than accept a process-local-only lease.
+
+    # Failed acquisition did not leak the in-process reservation.
+    with session_module.exclusive_database_access(store.db_path):
+        pass
+    assert store.load_session(before.session_id).session_id == before.session_id
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX advisory lock regression")
 def test_session_runtime_lease_rejects_second_active_owner(tmp_path: Path) -> None:
     db_path = tmp_path / "session_store.db"

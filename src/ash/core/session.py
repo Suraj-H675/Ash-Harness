@@ -35,7 +35,11 @@ from ash.core.goals import (
 from ash.providers.identifiers import MAX_MODEL_IDENTIFIER_BYTES
 
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
-from ash.safety.session_file_lock import close_session_lock_file, try_lock_session_file
+from ash.safety.session_file_lock import (
+    close_session_lock_file,
+    lock_session_database_file,
+    try_lock_session_file,
+)
 from ash.safe_io import (
     strict_json_loads,
     validate_unlinked_file_path,
@@ -690,7 +694,7 @@ def _automatic_context_read_progress(
 
 
 class _DatabaseCoordinationState:
-    """Process-local reader/writer state paired with a cross-process flock."""
+    """Process-local reader/writer state paired with a cross-process file lock."""
 
     def __init__(self) -> None:
         self.condition = threading.Condition()
@@ -719,9 +723,10 @@ def _open_database_coordination_file(
     db_path: str,
     *,
     parent_descriptor: int | None = None,
-) -> int | None:
+) -> int:
     if os.name != "posix" or fcntl is None:
-        return None
+        # Native lock modes do not establish a trusted namespace or opener.
+        raise SessionStorageError("Secure session database coordination is unavailable on this platform")
     path = _database_coordination_lock_path(db_path)
     flags = os.O_RDWR | os.O_CREAT
     flags |= int(getattr(os, "O_CLOEXEC", 0))
@@ -802,25 +807,26 @@ def _acquire_database_coordination(
             db_path,
             parent_descriptor=coordination_parent_descriptor,
         )
-        if descriptor is not None:
-            assert fcntl is not None
-            operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            fcntl.flock(descriptor, operation)
-    except BaseException:
-        if descriptor is not None:
-            os.close(descriptor)
-        with state.condition:
-            if exclusive:
-                state.writer = False
-                state.writer_thread = None
-            else:
-                state.readers -= 1
-                remaining = state.reader_threads.get(thread_id, 0) - 1
-                if remaining > 0:
-                    state.reader_threads[thread_id] = remaining
+        lock_release = lock_session_database_file(descriptor, exclusive=exclusive)
+    except BaseException as exc:
+        try:
+            if descriptor is not None:
+                os.close(descriptor)
+        except OSError:
+            exc.add_note("Session database coordination descriptor cleanup also failed.")
+        finally:
+            with state.condition:
+                if exclusive:
+                    state.writer = False
+                    state.writer_thread = None
                 else:
-                    state.reader_threads.pop(thread_id, None)
-            state.condition.notify_all()
+                    state.readers -= 1
+                    remaining = state.reader_threads.get(thread_id, 0) - 1
+                    if remaining > 0:
+                        state.reader_threads[thread_id] = remaining
+                    else:
+                        state.reader_threads.pop(thread_id, None)
+                state.condition.notify_all()
         raise
 
     released = False
@@ -831,14 +837,10 @@ def _acquire_database_coordination(
             return
         released = True
         release_error: BaseException | None = None
-        if descriptor is not None:
-            try:
-                assert fcntl is not None
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            except BaseException as exc:  # pragma: no cover - OS-level failure.
-                release_error = exc
-            finally:
-                os.close(descriptor)
+        try:
+            close_session_lock_file(descriptor, lock_release)
+        except BaseException as exc:  # pragma: no cover - OS-level failure.
+            release_error = exc
         with state.condition:
             if exclusive:
                 state.writer = False
