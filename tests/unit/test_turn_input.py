@@ -1560,3 +1560,69 @@ async def test_interactive_controller_collects_mcp_elicitation_with_prompt_input
     assert any("Provide safe values" in status for status in statuses)
     assert controller._pending_approval_inputs == 0
     assert controller._approval_inputs_idle.is_set()
+
+
+@pytest.mark.asyncio
+async def test_linear_sigint_does_not_relabel_settled_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ash.ui import turn_input
+
+    old_handler = object()
+    installed_handler = old_handler
+
+    def set_handler(signum, handler):
+        nonlocal installed_handler
+        assert signum == signal.SIGINT
+        installed_handler = handler
+
+    monkeypatch.setattr(
+        turn_input, "signal", SimpleNamespace(
+            SIGINT=signal.SIGINT, signal=set_handler, getsignal=lambda _: old_handler,
+        ),
+    )
+
+    class LinearPrompt(RoutedPrompt):
+        linear_mode = True
+
+    class SettlingLoop(AshLoop):
+        async def run_turn(self, *args, **kwargs):
+            answer = await super().run_turn(*args, **kwargs)
+            assert callable(installed_handler)
+            # Enqueue the normal in-memory signal callback immediately before
+            # this owned turn task becomes done. Do not deliver an OS signal.
+            installed_handler(signal.SIGINT, None)
+            return answer
+
+    provider = BlockingProvider()
+    store = SessionStore(tmp_path / "sessions.db")
+    ui = make_ui()
+    prompt = LinearPrompt()
+    statuses: list[str] = []
+    notifier = RecordingNotifier()
+    loop = SettlingLoop(store, provider, SafetyGuard(tmp_path), ui, tmp_path)
+    controller = InteractiveTurnController(
+        loop, prompt, ui, write_status=statuses.append, notifier=notifier,
+    )
+
+    owner = asyncio.create_task(controller.run("finish the synthetic turn"))
+    try:
+        await asyncio.wait_for(provider.started.wait(), timeout=3)
+        provider.release.set()
+        result = await asyncio.wait_for(owner, timeout=3)
+        assert provider.calls == 1
+        assert loop.current_session is not None
+        persisted = store.load_session(loop.current_session.session_id)
+        assert persisted is not None
+        assert [(row.role, row.content) for row in persisted.messages] == [
+            ("user", "finish the synthetic turn"), ("assistant", "initial"),
+        ]
+        assert store.latest_incomplete_turn_reason(persisted.session_id) is None
+        assert result == "initial"
+        assert statuses == []
+        assert notifier.calls == [(NotificationEvent.TURN_COMPLETE, "Ash turn complete.")]
+    finally:
+        if not owner.done():
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+        assert installed_handler is old_handler

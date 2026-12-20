@@ -149,6 +149,9 @@ class InteractiveTurnController:
                     approval_idle = None
                     if interrupt_wait is not None and interrupt_wait in done:
                         await self._cancel_steering_read()
+                        # Do not relabel an already settled turn as cancelled.
+                        if turn.done():
+                            break
                         await self._cancel_turn(turn)
                         return None
                     if turn in done:
@@ -166,6 +169,9 @@ class InteractiveTurnController:
                 )
                 if interrupt_wait is not None and interrupt_wait in done:
                     await self._cancel_steering_read()
+                    # Do not relabel an already settled turn as cancelled.
+                    if turn.done():
+                        break
                     await self._cancel_turn(turn)
                     return None
                 if turn in done:
