@@ -14,6 +14,7 @@ import sys
 import threading
 import unicodedata
 import weakref
+from collections.abc import Callable
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,7 @@ from ash.core.goals import (
 from ash.providers.identifiers import MAX_MODEL_IDENTIFIER_BYTES
 
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
+from ash.safety.session_file_lock import close_session_lock_file, try_lock_session_file
 from ash.safe_io import (
     strict_json_loads,
     validate_unlinked_file_path,
@@ -232,15 +234,16 @@ class SessionRuntimeBusyError(SessionStorageError):
 class _SessionRuntimeLease:
     """Held advisory lock proving one process owns active session work."""
 
-    def __init__(self, descriptor: int) -> None:
+    def __init__(self, descriptor: int, release: Callable[[], None]) -> None:
         self._descriptor = descriptor
+        self._release = release
 
     def close(self) -> None:
         descriptor = self._descriptor
         if descriptor < 0:
             return
         self._descriptor = -1
-        os.close(descriptor)
+        close_session_lock_file(descriptor, self._release)
 
 
 class SessionResolutionError(ValueError):
@@ -1970,13 +1973,14 @@ class SessionStore:
     ) -> _SessionRuntimeLease | None:
         """Acquire a session lease, returning None only when it is already held."""
 
-        if os.name != "posix" or fcntl is None:
+        if os.name not in {"posix", "nt"} or (os.name == "posix" and fcntl is None):
             raise SessionStorageError(
                 "session runtime locking is unavailable on this platform"
             )
         digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
         lock_name = f".{self._database.path.name}.session-{digest}.lock"
         descriptor = -1
+        release: Callable[[], None] | None = None
         try:
             with self._database.parent_directory(label="session runtime lease") as parent:
                 metadata = parent.stat(lock_name)
@@ -1993,15 +1997,14 @@ class SessionStore:
                         expected=metadata,
                         expected_type=stat.S_IFREG,
                     )
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
+                release = try_lock_session_file(descriptor)
+                if release is None:
                     return None
                 if not parent.same_entry(lock_name, descriptor):
                     raise SessionStorageError(
                         "session runtime lock changed while it was being acquired"
                     )
-            lease = _SessionRuntimeLease(descriptor)
+            lease = _SessionRuntimeLease(descriptor, release)
             descriptor = -1
             return lease
         except (AnchoredFilesystemError, SQLitePathError, OSError) as exc:
@@ -2010,7 +2013,7 @@ class SessionStore:
             ) from exc
         finally:
             if descriptor >= 0:
-                os.close(descriptor)
+                close_session_lock_file(descriptor, release)
 
     def _connect(self) -> sqlite3.Connection:
         return get_db_connection(self.db_path, _database=self._database)
