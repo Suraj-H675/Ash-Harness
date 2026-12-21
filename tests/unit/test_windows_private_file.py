@@ -484,3 +484,167 @@ def test_main_file_rejects_unsupported_names_before_loading_windows_api(monkeypa
             11, directory_identity=_PARENT, expected_path=PureWindowsPath(path),
         ):
             pytest.fail("unsupported path was accepted")
+
+
+@pytest.mark.parametrize(("ntstatus", "writes_output", "missing"), [
+    (0, True, False), (0xC0000034, False, True), (0xC0000034, True, False),
+    (0xC000003A, False, False), (0xC0000022, False, False),
+])
+def test_sidecar_native_probe_never_creates_or_collapses_other_failures_into_missing(
+    monkeypatch, ntstatus, writes_output, missing,
+):
+    api = private._WindowsPrivateFileApi.__new__(private._WindowsPrivateFileApi)
+    observed = []
+    closed = []
+
+    def open_existing(out, access, attributes, status, allocation, flags, share, disposition, options, ea, size):
+        root = ctypes.cast(attributes, ctypes.POINTER(read._ObjectAttributes)).contents
+        leaf = root.object_name.contents
+        assert (root.root_directory, root.attributes, root.security_descriptor) == (11, 0, None)
+        assert ctypes.string_at(leaf.buffer, leaf.length) == "session.db-journal".encode("utf-16-le")
+        assert (allocation, ea, size) == (None, None, 0)
+        observed.append((access, flags, share, disposition, options))
+        if writes_output:
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p)).contents.value = 22
+        ctypes.cast(status, ctypes.POINTER(read._IoStatusBlock)).contents.information = 1
+        return ctypes.c_int32(ntstatus).value
+
+    monkeypatch.setattr(api, "require_no_thread_token", lambda: None)
+    monkeypatch.setattr(api, "_nt_create", open_existing, raising=False)
+    monkeypatch.setattr(api, "_dos_error", lambda code: ctypes.c_uint32(code).value, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(code, "ordinary native error"), raising=False)
+    monkeypatch.setattr(api, "storage", SimpleNamespace(close=closed.append), raising=False)
+
+    def probe():
+        with api.open_database_sidecar_relative(11, "session.db-journal".encode("utf-16-le"), _SECURITY) as handle:
+            assert handle == 22 and closed == []
+
+    if ntstatus:
+        with pytest.raises(OSError) as error:
+            probe()
+        assert isinstance(error.value, private._MissingDatabaseSidecar) is missing
+    else:
+        probe()
+    assert observed == [(0x120080, 0x80, 0x07, 1, 0x00200060)]
+    assert closed == ([22] if writes_output else [])
+
+
+@pytest.mark.parametrize(("control", "flags", "outsider", "valid"), [
+    (0x0404, 0x10, False, True), (0x1404, 0x10, False, False),
+    (0x0404, 0x00, False, False), (0x0404, 0x18, False, False),
+    (0x0404, 0x10, True, False),
+])
+def test_expected_sqlite_sidecar_acl_is_effective_and_private(control, flags, outsider, valid):
+    entries = [
+        ("owner", 0, flags, 0x1F01FF),
+        ("unexpected" if outsider else "system", 0, flags, 0x1F01FF),
+    ]
+    if valid:
+        private._check_private_dacl(
+            user_owns_file=True, control=control, entries=entries, inherited_sidecar=True,
+        )
+    else:
+        with pytest.raises(OSError, match="private file owner or ACL"):
+            private._check_private_dacl(
+                user_owns_file=True, control=control, entries=entries, inherited_sidecar=True,
+            )
+
+
+@pytest.mark.parametrize("case", [
+    "all", "all-missing", "no-journal", "main-drift", "main-post-drift", "acl",
+    "hard-link", "reparse", "same-as-main", "case-only", "other-error", "unsafe-parent",
+])
+def test_stock_sidecar_admission_has_no_mutation_or_live_sidecar_handles(monkeypatch, case):
+    expected = PureWindowsPath(r"C:\Ash-fixture\sessions.db")
+    snapshot = private.WindowsPinnedDatabaseFile(22, _CHILD, 4096)
+    paths = dict(zip((30, 31, 32), (
+        expected.with_name(expected.name + suffix) for suffix in ("-journal", "-wal", "-shm")
+    ), strict=True))
+    sequence = []
+    held = set()
+
+    class Api(_FakeApi):
+        main_checks = 0
+
+        def local_ntfs_path(self, handle):
+            if handle == 11:
+                return expected.parent
+            if handle == 22:
+                return expected
+            assert handle in held
+            if handle == 30 and case == "case-only":
+                return expected.with_name("Sessions.db-journal")
+            return paths[handle]
+
+        def info(self, handle):
+            if handle == 11:
+                return replace(_DIR, reparse=case == "unsafe-parent")
+            if handle == 22:
+                self.main_checks += 1
+                if case == "main-drift" or (case == "main-post-drift" and self.main_checks == 2):
+                    return replace(_FILE, identity=read.WindowsStorageIdentity(7, b"m" * 16))
+                return _FILE
+            assert handle in held
+            if handle == 30 and case == "same-as-main":
+                return _FILE
+            return replace(
+                _FILE,
+                identity=read.WindowsStorageIdentity(7, bytes((handle,)) * 16),
+                link_count=2 if case == "hard-link" and handle == 30 else 1,
+                reparse=case == "reparse" and handle == 30,
+            )
+
+        def verify_protected_acl(self, handle, security, *, entry_flags=0):
+            assert handle in {11, 22} and security == _SECURITY
+            assert entry_flags == (3 if handle == 11 else 0)
+
+        def verify_inherited_sidecar_acl(self, handle, security):
+            assert held == {handle} and security == _SECURITY
+            if handle == 30 and case == "acl":
+                raise OSError("unexpected sidecar ACL")
+
+        @contextmanager
+        def open_database_sidecar_relative(self, handle, leaf, security):
+            assert (handle, security, held) == (11, _SECURITY, set())
+            exact = next(key for key, path in paths.items() if path.name.encode("utf-16-le") == leaf)
+            sequence.append(("observe", exact))
+            if case == "all-missing" or (case == "no-journal" and exact == 30):
+                raise private._MissingDatabaseSidecar()
+            if case == "other-error":
+                raise FileNotFoundError("not the exact native absent classification")
+            held.add(exact)
+            try:
+                yield exact
+            finally:
+                held.remove(exact)
+                sequence.append(("close", exact))
+
+    api = Api()
+    monkeypatch.setattr(private, "_windows_private_api", lambda: api)
+
+    def inspect():
+        return private.inspect_private_windows_database_sidecars(
+            11, directory_identity=_PARENT, database=snapshot, expected_path=expected,
+        )
+
+    success = {
+        "all": ("-journal", "-wal", "-shm"),
+        "all-missing": (),
+        "no-journal": ("-wal", "-shm"),
+    }
+    if case in success:
+        assert inspect() == success[case]
+    else:
+        with pytest.raises(OSError):
+            inspect()
+    assert held == set()
+    checked = [handle for action, handle in sequence if action == "observe"]
+    closed = [handle for action, handle in sequence if action == "close"]
+    assert checked == (
+        [30, 31, 32] if case in {*success, "main-post-drift"}
+        else [] if case in {"main-drift", "unsafe-parent"} else [30]
+    )
+    assert closed == (
+        checked[1:] if case == "no-journal"
+        else [] if case in {"all-missing", "other-error"} else checked
+    )

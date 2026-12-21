@@ -33,6 +33,7 @@ from ash.safety.windows_anchored_read import (
 
 _DACL_PRESENT = 0x0004
 _DACL_PROTECTED = 0x1000
+_INHERITED_ACE = 0x10
 _FILE_ALL_ACCESS = 0x1F01FF
 _FILE_OPENED = 1
 _FILE_CREATED = 2
@@ -41,6 +42,7 @@ _FILE_CREATE = 2
 _FILE_OPEN_IF = 3
 _FILE_METADATA_READ = 0x120080
 _FILE_GENERIC_READ = 0x120089
+_STATUS_OBJECT_NAME_NOT_FOUND = ctypes.c_int32(0xC0000034).value
 _STATUS_OBJECT_NAME_COLLISION = ctypes.c_int32(0xC0000035).value
 _TOKEN_QUERY = 8
 _TOKEN_USER = 1
@@ -66,6 +68,11 @@ class _PrivateOpen(Enum):
     DATABASE_LOCK = auto()
     EXISTING_DATABASE = auto()
     OPEN_OR_CREATE_DATABASE = auto()
+    EXISTING_SIDECAR = auto()
+
+
+class _MissingDatabaseSidecar(FileNotFoundError):
+    """The trusted directory had no entry for this exact SQLite sidecar name."""
 
 
 @dataclass(frozen=True)
@@ -89,12 +96,14 @@ class _AceHeader(ctypes.Structure):
 
 def _check_private_dacl(
     *, user_owns_file: bool, control: int, entries: list[tuple[str, int, int, int]],
-    entry_flags: int = 0,
+    entry_flags: int = 0, inherited_sidecar: bool = False,
 ) -> None:
-    expected = [(role, 0, entry_flags, _FILE_ALL_ACCESS) for role in ("owner", "system")]
+    protected = _DACL_PROTECTED if not inherited_sidecar else 0
+    flags = _INHERITED_ACE if inherited_sidecar else entry_flags
+    expected = [(role, 0, flags, _FILE_ALL_ACCESS) for role in ("owner", "system")]
     if (
         not user_owns_file
-        or control & (_DACL_PRESENT | _DACL_PROTECTED) != (_DACL_PRESENT | _DACL_PROTECTED)
+        or control & (_DACL_PRESENT | _DACL_PROTECTED) != (_DACL_PRESENT | protected)
         or sorted(entries) != expected
     ):
         raise OSError("Windows private file owner or ACL could not be verified")
@@ -264,6 +273,15 @@ class _WindowsPrivateFileApi:
     def verify_protected_acl(
         self, handle: int, security: _PrivateSecurity, *, entry_flags: int = 0,
     ) -> None:
+        self._verify_acl(handle, security, entry_flags=entry_flags)
+
+    def verify_inherited_sidecar_acl(self, handle: int, security: _PrivateSecurity) -> None:
+        self._verify_acl(handle, security, inherited_sidecar=True)
+
+    def _verify_acl(
+        self, handle: int, security: _PrivateSecurity, *,
+        entry_flags: int = 0, inherited_sidecar: bool = False,
+    ) -> None:
         with self.security_info(handle, include_dacl=True) as (owner, dacl, descriptor):
             if not owner.value or not dacl.value or not self._valid_acl(dacl):
                 raise OSError("Windows private file owner or ACL could not be verified")
@@ -292,6 +310,7 @@ class _WindowsPrivateFileApi:
             _check_private_dacl(
                 user_owns_file=bool(self._equal_sid(owner, security.user)),
                 control=flags.value, entries=entries, entry_flags=entry_flags,
+                inherited_sidecar=inherited_sidecar,
             )
 
     def create_relative(self, parent: int, name: bytes, security: _PrivateSecurity) -> int:
@@ -316,6 +335,11 @@ class _WindowsPrivateFileApi:
     ) -> AbstractContextManager[int]:
         purpose = _PrivateOpen.OPEN_OR_CREATE_DATABASE if create else _PrivateOpen.EXISTING_DATABASE
         return self._own_relative_private(parent, name, security, purpose=purpose)
+
+    def open_database_sidecar_relative(
+        self, parent: int, name: bytes, security: _PrivateSecurity,
+    ) -> AbstractContextManager[int]:
+        return self._own_relative_private(parent, name, security, purpose=_PrivateOpen.EXISTING_SIDECAR)
 
     @contextmanager
     def _own_relative_private(
@@ -359,7 +383,7 @@ class _WindowsPrivateFileApi:
         # The coordination file must reject write-sharing. The SQLite main
         # file is read-only here while stock SQLite must be able to open it
         # for read/write. No branch requests access to modify data, shares
-        # delete access, or uses an overwrite/truncate disposition.
+        # delete access for a persistent pin, or uses overwrite/truncate.
         # Attribute-only access is not enough to enforce share restrictions;
         # both persistent opens request real read access, without reading bytes.
         access = _FILE_METADATA_READ
@@ -376,6 +400,11 @@ class _WindowsPrivateFileApi:
         elif purpose is _PrivateOpen.OPEN_OR_CREATE_DATABASE:
             access, attributes = _FILE_GENERIC_READ, 0
             disposition, expected = _FILE_OPEN_IF, (_FILE_OPENED, _FILE_CREATED)
+        elif purpose is _PrivateOpen.EXISTING_SIDECAR:
+            # Metadata-only observation. SQLite must remain free to remove
+            # or recreate the sidecar; this is not a retained path pin.
+            sharing, attributes = 0x07, 0
+            disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
         elif purpose is not _PrivateOpen.NEW_EMPTY_FILE:
             raise ValueError("unknown Windows private storage open purpose")
         attrs = _ObjectAttributes(
@@ -389,6 +418,12 @@ class _WindowsPrivateFileApi:
         )
         if purpose is _PrivateOpen.NEW_EMPTY_FILE and result == _STATUS_OBJECT_NAME_COLLISION:
             raise FileExistsError(errno.EEXIST, "Windows private file already exists")
+        if (
+            purpose is _PrivateOpen.EXISTING_SIDECAR
+            and result == _STATUS_OBJECT_NAME_NOT_FOUND
+            and handle.value is None
+        ):
+            raise _MissingDatabaseSidecar(errno.ENOENT, "Windows SQLite sidecar not present")
         if result < 0:
             raise getattr(ctypes, "WinError")(self._dos_error(result))
         if not handle.value or handle.value == ctypes.c_void_p(-1).value:
@@ -532,18 +567,76 @@ def pin_private_windows_database_main(
     with api.private_security() as security:
         _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
         with api.open_database_relative(directory, leaf, security, create=create) as handle:
-            info = api.storage.info(handle)
-            _check_handle(info, directory=False)
-            if (
-                info.identity == directory_identity
-                or info.identity.volume_serial_number != directory_identity.volume_serial_number
-                or api.local_ntfs_path(handle).parts != expected_path.parts
-            ):
-                raise OSError("Windows session database main file path or identity changed")
-            api.verify_protected_acl(handle, security)
+            identity = _verify_database_main_handle(api, directory_identity, handle, expected_path, security)
             standard = api.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo)
             if standard.end_of_file < 0:
                 raise OSError("Windows session database main file size could not be verified")
-            _check_handle(api.storage.info(handle), directory=False, expected=info.identity)
+            _check_handle(api.storage.info(handle), directory=False, expected=identity)
             _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
-            yield WindowsPinnedDatabaseFile(handle, info.identity, standard.end_of_file)
+            yield WindowsPinnedDatabaseFile(handle, identity, standard.end_of_file)
+
+
+def _verify_database_main_handle(
+    api: _WindowsPrivateFileApi, directory_identity: WindowsStorageIdentity, handle: int,
+    expected_path: PureWindowsPath, security: _PrivateSecurity,
+    *, expected_identity: WindowsStorageIdentity | None = None,
+) -> WindowsStorageIdentity:
+    info = api.storage.info(handle)
+    _check_handle(info, directory=False, expected=expected_identity)
+    if (
+        info.identity == directory_identity
+        or info.identity.volume_serial_number != directory_identity.volume_serial_number
+        or api.local_ntfs_path(handle).parts != expected_path.parts
+    ):
+        raise OSError("Windows session database main file path or identity changed")
+    api.verify_protected_acl(handle, security)
+    return info.identity
+
+
+def inspect_private_windows_database_sidecars(
+    directory: int, *, directory_identity: WindowsStorageIdentity,
+    database: WindowsPinnedDatabaseFile, expected_path: PureWindowsPath,
+) -> tuple[str, ...]:
+    """Verify any standard SQLite sidecars present in the trusted private root.
+
+    The caller keeps the live directory, main pin and DB coordination lease
+    for the entire inspection and subsequent SQLite use. The root must
+    independently exclude unrelated namespace writers. Only the three
+    standard sibling names are observed; this does not qualify short-name
+    VFS variants, SQLite's own future creations, or hostile same-owner races.
+    No sidecar is created, removed, altered, or held open after inspection.
+    """
+
+    suffixes = ("-journal", "-wal", "-shm")
+    names = tuple((suffix, expected_path.with_name(expected_path.name + suffix)) for suffix in suffixes)
+    names_and_leaves = tuple((suffix, path, _storage_leaf_bytes(path.name)) for suffix, path in names)
+    api = _windows_private_api()
+    present: list[str] = []
+    with api.private_security() as security:
+        _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
+        _verify_database_main_handle(
+            api, directory_identity, database.handle, expected_path, security,
+            expected_identity=database.identity,
+        )
+        for suffix, path, leaf in names_and_leaves:
+            try:
+                with api.open_database_sidecar_relative(directory, leaf, security) as handle:
+                    info = api.storage.info(handle)
+                    _check_handle(info, directory=False)
+                    if (
+                        info.identity in (directory_identity, database.identity)
+                        or info.identity.volume_serial_number != directory_identity.volume_serial_number
+                        or api.local_ntfs_path(handle).parts != path.parts
+                    ):
+                        raise OSError("Windows SQLite sidecar path or identity could not be verified")
+                    api.verify_inherited_sidecar_acl(handle, security)
+                    _check_handle(api.storage.info(handle), directory=False, expected=info.identity)
+                    present.append(suffix)
+            except _MissingDatabaseSidecar:
+                continue
+        _verify_database_main_handle(
+            api, directory_identity, database.handle, expected_path, security,
+            expected_identity=database.identity,
+        )
+        _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
+    return tuple(present)
