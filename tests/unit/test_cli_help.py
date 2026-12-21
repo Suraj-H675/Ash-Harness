@@ -87,3 +87,29 @@ def test_every_top_level_cli_command_has_a_dispatch_handler() -> None:
                 )
 
     assert registered - handled == set()
+
+
+def test_top_level_help_explains_how_to_find_a_session_to_resume(capsys) -> None:
+    import pytest
+
+    with pytest.raises(SystemExit) as stopped:
+        cli_module.main(["--help"])
+
+    assert stopped.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Find and inspect saved sessions" in help_text
+    assert "Use 'ash sessions list' to find IDs." in help_text
+
+
+def test_sessions_help_explains_project_scope_and_how_to_reopen(capsys) -> None:
+    import pytest
+
+    with pytest.raises(SystemExit) as stopped:
+        cli_module.main(["sessions", "--help"])
+
+    assert stopped.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "List shows sessions from the current project by default." in help_text
+    assert "Include saved sessions from all projects when listing" in help_text
+    assert "ash --resume SESSION_ID" in help_text
+    assert "from the same project" in help_text

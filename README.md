@@ -80,6 +80,10 @@ Start Ash from the project you want it to work in:
     cd /path/to/project
     ash
 
+Returning to an earlier conversation? Run `ash sessions list` to find its ID,
+then `ash --resume SESSION_ID` from the same project. See
+[Durable sessions and recovery](#durable-sessions-and-recovery) for the session picker.
+
 On a workspace Ash has never seen before, it first asks whether to trust
 **project-controlled Ash configuration**. Trust enables project .ash
 extensions, hooks, instructions, and managed executable configuration; it is

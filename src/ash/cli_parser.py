@@ -876,7 +876,12 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
     )
     audit_export.add_argument("--session", required=True, dest="audit_session")
     audit_export.add_argument("--output", required=True, type=Path)
-    sessions_parser = subparsers.add_parser("sessions", help="List saved Ash sessions")
+    sessions_parser = subparsers.add_parser(
+        "sessions",
+        help="Find and inspect saved sessions",
+        description="List shows sessions from the current project by default.",
+        epilog="To reopen a session, run 'ash --resume SESSION_ID' from the same project.",
+    )
     sessions_parser.add_argument(
         "sessions_action",
         nargs="?",
@@ -907,7 +912,10 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
         "--after-sequence", type=int, default=0,
         help="Exclusive event cursor for sessions activity",
     )
-    sessions_parser.add_argument("--all-projects", action="store_true")
+    sessions_parser.add_argument(
+        "--all-projects", action="store_true",
+        help="Include saved sessions from all projects when listing",
+    )
     sessions_parser.add_argument("--json", action="store_true")
     plans_parser = subparsers.add_parser(
         "plans", help="Inspect or update persisted sprint plans"
@@ -1570,7 +1578,10 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
         const="",
         default=None,
         metavar="SESSION",
-        help="Resume by id/name, or open the interactive session picker.",
+        help=(
+            "Resume by ID or name; omit SESSION to open the picker. "
+            "Use 'ash sessions list' to find IDs."
+        ),
     )
     parser.add_argument(
         "--fork-session",
