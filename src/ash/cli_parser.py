@@ -1597,8 +1597,8 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
     parser.add_argument(
         "--output-format",
         choices=["text", "json", "stream-json"],
-        default="text",
-        help="Output format for --prompt mode.",
+        default=None,
+        help="Output format for --prompt mode (default: text, or stream-json with --ci).",
     )
     parser.add_argument(
         "--mode",

@@ -3914,6 +3914,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
             ),
             event_output=early_event_output,
         )
+    if args.output_format is None:
+        args.output_format = "stream-json" if args.ci and args.prompt is not None else "text"
     if args.ci:
         if args.command is None and args.prompt is None:
             print(
@@ -3921,8 +3923,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if args.prompt is not None and "--output-format" not in raw_argv:
-            args.output_format = "stream-json"
         if args.command == "setup":
             args.non_interactive = True
     if args.no_discovered_skills and args.command is not None:

@@ -2079,8 +2079,15 @@ def test_config_explain_reports_global_cli_overrides(
 @pytest.mark.parametrize("stdin_prompt", [False, True], ids=["argument", "stdin"])
 @pytest.mark.parametrize("blank", ["", " \t\n"], ids=["empty", "whitespace"])
 @pytest.mark.parametrize(
-    "mode_flags", [[], ["--output-format", "json"], ["--ci"]],
-    ids=["human", "json", "ci"],
+    ("mode_flags", "structured_output"),
+    [
+        ([], False),
+        (["--output-format", "json"], True),
+        (["--ci"], True),
+        (["--ci", "--output-format", "text"], False),
+        (["--ci", "--output-format=text"], False),
+    ],
+    ids=["human", "json", "ci-default", "ci-explicit-text", "ci-explicit-text-equals"],
 )
 def test_explicit_blank_prompt_rejects_before_startup(
     tmp_path: Path,
@@ -2089,6 +2096,7 @@ def test_explicit_blank_prompt_rejects_before_startup(
     stdin_prompt: bool,
     blank: str,
     mode_flags: list[str],
+    structured_output: bool,
 ) -> None:
     from ash.cli import main
 
@@ -2105,7 +2113,7 @@ def test_explicit_blank_prompt_rejects_before_startup(
     args = ["--db-directory", str(database), "--prompt", "-" if stdin_prompt else blank]
     assert main([*args, *mode_flags]) == 2
     captured = capsys.readouterr()
-    if mode_flags:
+    if structured_output:
         assert captured.err == ""
         event = json.loads(captured.out)
         assert event["type"] == "error"
