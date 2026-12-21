@@ -373,6 +373,10 @@ versioned SQLite storage. Ash supports:
   activity [--session SESSION] [--limit 100] [--json]`, with event-sequence
   pagination for longer sessions and no provider request or raw transcript export.
 
+Use `ash --continue` to reopen this project's most recently updated session
+with saved work. If no session has saved work, it reopens the most recently
+updated one.
+
 Run `ash --resume` in your project to search saved sessions. Use the arrow
 keys to select one, Ctrl-Space to preview it, Enter to resume or Esc to cancel.
 The picker searches the model field only for recent sessions. To find an older

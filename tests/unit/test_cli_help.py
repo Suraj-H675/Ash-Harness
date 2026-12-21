@@ -113,3 +113,16 @@ def test_sessions_help_explains_project_scope_and_how_to_reopen(capsys) -> None:
     assert "Include saved sessions from all projects when listing" in help_text
     assert "ash --resume SESSION_ID" in help_text
     assert "from the same project" in help_text
+
+
+def test_continue_help_explains_saved_work_preference(capsys) -> None:
+    import pytest
+
+    with pytest.raises(SystemExit) as stopped:
+        cli_module.main(["--help"])
+
+    assert stopped.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    continue_help = help_text.split("-c, --continue", 1)[1].split("-r ", 1)[0]
+    assert "Continue this project's most recently updated session with saved work." in continue_help
+    assert "If none has saved work, continue the most recently updated session." in continue_help

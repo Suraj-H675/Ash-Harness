@@ -1569,7 +1569,10 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
         "--continue",
         dest="continue_session",
         action="store_true",
-        help="Continue the most recently updated session in this project.",
+        help=(
+            "Continue this project's most recently updated session with saved work. "
+            "If none has saved work, continue the most recently updated session."
+        ),
     )
     session_group.add_argument(
         "-r",
