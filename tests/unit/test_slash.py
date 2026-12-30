@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 
 import ash.cli as cli_module
-from ash.commands.slash import COMMANDS, SlashCommand, parse_slash_command, render_help
+from ash.commands.slash import (
+    COMMANDS,
+    SlashCommand,
+    matching_commands,
+    parse_slash_command,
+    render_help,
+)
 
 
 def test_parse_normal_prompt_returns_none() -> None:
@@ -129,6 +135,27 @@ def test_help_search_matches_each_term_across_command_metadata() -> None:
     rendered = render_help("model switch")
 
     assert "/model [provider/model]" in rendered
+
+
+@pytest.mark.parametrize(("query", "usage", "command_name"), [
+    ("  Previous  Conversation ", "/resume [session]", "resume"),
+    ("find saved chats", "/sessions [search QUERY|prune DAYS]", "sessions"),
+    ("conversation tree", "/tree", "tree"),
+    ("what changed", "/diff [--staged|--unstaged|--turn] [path]", "diff"),
+])
+def test_help_discovers_commands_by_ordinary_intent(
+    query: str, usage: str, command_name: str,
+) -> None:
+    assert [command.name for command in matching_commands(query)] == [command_name]
+    assert render_help(query).startswith(usage)
+
+
+def test_help_search_words_are_not_command_aliases() -> None:
+    with pytest.raises(ValueError, match="Unknown command"):
+        parse_slash_command("/previous conversation")
+    command, arguments = parse_slash_command("/continue session-id")
+    assert command.name == "resume"
+    assert arguments == ["session-id"]
 
 
 def test_help_lists_mcp_authorization_actions() -> None:

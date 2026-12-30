@@ -1,11 +1,12 @@
 import pytest
 from prompt_toolkit.data_structures import Size
+from prompt_toolkit.input import DummyInput
 from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.formatted_text import to_formatted_text
 from prompt_toolkit.output import DummyOutput
 from rich.cells import cell_len
 
-from ash.commands.slash import SlashCommand
+from ash.commands.slash import COMMANDS, SlashCommand, matching_commands
 from ash.ui.help_overlay import HelpOverlay
 
 
@@ -28,7 +29,30 @@ async def test_help_overlay_filters_and_closes() -> None:
 
     assert overlay.search_buffer.text == "git"
     assert overlay._filtered
-    assert all("git" in overlay._search_text(command) for command in overlay._filtered)
+    assert tuple(overlay._filtered) == matching_commands("git")
+    assert {"diff", "review"} <= {command.name for command in overlay._filtered}
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("Previous Conversation", "resume"),
+    ("find saved chats", "sessions"),
+    ("conversation tree", "tree"),
+    ("what changed", "diff"),
+])
+def test_help_overlay_intent_search_matches_linear_help(
+    query: str, expected: str,
+) -> None:
+    overlay = HelpOverlay(
+        initial_query=query, input=DummyInput(), output=DummyOutput()
+    )
+
+    assert [command.name for command in overlay._filtered] == [expected]
+    assert tuple(overlay._filtered) == matching_commands(query)
+    overlay.search_buffer.text = ""
+    assert tuple(overlay._filtered) == COMMANDS
+    overlay.search_buffer.text = query.upper()
+    assert [command.name for command in overlay._filtered] == [expected]
+    assert tuple(overlay._filtered) == matching_commands(query.upper())
 
 
 def test_help_overlay_searches_injected_custom_commands() -> None:

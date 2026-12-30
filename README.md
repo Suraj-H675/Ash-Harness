@@ -434,7 +434,7 @@ The interactive interface is built for sustained terminal work:
 - streaming user, assistant, reasoning, tool, approval, status, error, and
   recovery entries;
 - searchable full-screen help with a linear fallback for redirected input and
-  screen readers;
+  screen readers; try `/help previous conversation` or `/help what changed`;
 - multiline editing, persistent prompt history, reverse history search, Vim or
   Emacs input modes, and external-editor support;
 - `/` command registry with aliases, parsing, completion, and stable help;

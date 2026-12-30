@@ -21,7 +21,7 @@ from prompt_toolkit.layout import (
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.base import Output
 from rich.cells import cell_len, set_cell_size
-from ash.commands.slash import COMMANDS, SlashCommand
+from ash.commands.slash import COMMANDS, SlashCommand, matching_commands
 from ash.ui.safe_text import terminal_safe_text
 from ash.ui.theme import get_theme, overlay_styles, prompt_style
 
@@ -40,12 +40,9 @@ class HelpOverlay:
         output: Output | None = None,
     ) -> None:
         self._commands = tuple(commands)
-        initial_terms = initial_query.casefold().split()
-        self._filtered = [
-            command
-            for command in self._commands
-            if all(term in self._search_text(command) for term in initial_terms)
-        ]
+        self._filtered = list(
+            matching_commands(initial_query, commands=self._commands)
+        )
         self._selected = 0
         self.search_buffer = Buffer(multiline=False)
         self.search_buffer.on_text_changed += self._on_query_changed
@@ -114,26 +111,11 @@ class HelpOverlay:
         await self.application.run_async()
 
     def _on_query_changed(self, _: Buffer) -> None:
-        terms = self.search_buffer.text.casefold().split()
-        self._filtered = [
-            command
-            for command in self._commands
-            if all(term in self._search_text(command) for term in terms)
-        ]
+        self._filtered = list(
+            matching_commands(self.search_buffer.text, commands=self._commands)
+        )
         self._selected = 0
         self.application.invalidate()
-
-    @staticmethod
-    def _search_text(command: SlashCommand) -> str:
-        return " ".join(
-            (
-                command.name,
-                command.description,
-                command.usage,
-                *command.aliases,
-                *(f"/{alias}" for alias in command.aliases),
-            )
-        ).casefold()
 
     def _page(self) -> tuple[int, int]:
         app = get_app_or_none()

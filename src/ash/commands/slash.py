@@ -14,6 +14,7 @@ class SlashCommand:
     description: str
     usage: str
     aliases: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
 
 
 COMMANDS: tuple[SlashCommand, ...] = (
@@ -49,12 +50,14 @@ COMMANDS: tuple[SlashCommand, ...] = (
         "sessions",
         "List sessions or search prior conversation text",
         "/sessions [search QUERY|prune DAYS]",
+        keywords=("find saved chats", "chat history"),
     ),
     SlashCommand(
         "resume",
         "Resume a session by ID or name",
         "/resume [session]",
         aliases=("continue",),
+        keywords=("previous conversation", "open saved chat"),
     ),
     SlashCommand("retry", "Retry the last user turn", "/retry"),
     SlashCommand("rename", "Rename the current session", "/rename <title>"),
@@ -77,7 +80,12 @@ COMMANDS: tuple[SlashCommand, ...] = (
         ),
         "/restart-context [<handoff-for-next-turn>]",
     ),
-    SlashCommand("tree", "Show the current session branch tree", "/tree"),
+    SlashCommand(
+        "tree",
+        "Show the current session branch tree",
+        "/tree",
+        keywords=("conversation tree", "conversation branches"),
+    ),
     SlashCommand(
         "rewind",
         "Find tasks or rewind history and optional file checkpoints",
@@ -144,6 +152,7 @@ COMMANDS: tuple[SlashCommand, ...] = (
         "diff",
         "Inspect Git staged, unstaged and new files, or latest Ash turn checkpoint",
         "/diff [--staged|--unstaged|--turn] [path]",
+        keywords=("what changed",),
     ),
     SlashCommand(
         "review",
@@ -259,6 +268,7 @@ def _command_matches(command: SlashCommand, query: str) -> bool:
         command.usage,
         *(command.aliases),
         *(f"/{alias}" for alias in command.aliases),
+        *command.keywords,
     )
     normalized_fields = tuple(field.casefold() for field in fields)
     return all(
