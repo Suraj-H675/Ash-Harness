@@ -1077,21 +1077,52 @@ def test_json_schema_loader_rejects_duplicate_fields(tmp_path: Path) -> None:
 class TestMaskKey:
     """Tests for mask_key display helper."""
 
-    def test_mask_key_short_value(self) -> None:
-        """Short values are fully masked."""
+    @pytest.mark.parametrize("length", range(9))
+    def test_mask_key_short_value(
+        self, length: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from ash.commands.config import mask_key
 
-        assert mask_key("SHORT") == "****"
+        monkeypatch.setenv("ASH_QA_MASK_FIXTURE", "ABCDEFGH"[:length])
+        assert mask_key("ASH_QA_MASK_FIXTURE") == "****"
 
-    def test_mask_key_long_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Long values show first 4 + ... + last 4 chars of the env value."""
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-abcdefgh1234")
+    def test_mask_key_unset_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from ash.commands.config import mask_key
 
-        result = mask_key("ANTHROPIC_API_KEY")
-        assert result.startswith("sk-a")
-        assert result.endswith("1234")
-        assert "..." in result
+        monkeypatch.delenv("ASH_QA_MASK_FIXTURE", raising=False)
+        assert mask_key("ASH_QA_MASK_FIXTURE") == "****"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [("ABCDEFGHI", "ABCD...FGHI"), ("sk-ant-abcdefgh1234", "sk-a...1234")],
+    )
+    def test_mask_key_long_value(
+        self, value: str, expected: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ash.commands.config import mask_key
+
+        monkeypatch.setenv("ASH_QA_MASK_FIXTURE", value)
+        assert mask_key("ASH_QA_MASK_FIXTURE") == expected
+
+    def test_setup_prompt_fully_masks_short_exported_key(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from ash.commands.setup import _prompt_api_key
+
+        key = "ASH_QA_MASK_FIXTURE"
+        synthetic_value = "ABCDEFGH"
+        monkeypatch.setenv(key, synthetic_value)
+        monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+        monkeypatch.setattr(
+            "getpass.getpass",
+            lambda _prompt: pytest.fail("must not prompt for a replacement key"),
+        )
+
+        assert _prompt_api_key(key, "fixture key") == synthetic_value
+        output = capsys.readouterr().out
+        assert f"Found existing fixture key from exported {key}: ****" in output
+        assert "ABCD" not in output
+        assert "EFGH" not in output
 
 
 class TestIsInteractiveStdin:

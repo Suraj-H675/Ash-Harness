@@ -865,7 +865,4 @@ def is_interactive_stdin() -> bool:
 
 def mask_key(key: str) -> str:
     """Return a masked version of an API key for display, e.g. 'sk-...xxxx'."""
-    value = os.environ.get(key, "")
-    if len(value) <= 4:
-        return "****"
-    return value[:4] + "..." + value[-4:]
+    return _mask_secret(os.environ.get(key, "")) or "****"
