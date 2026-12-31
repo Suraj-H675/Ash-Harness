@@ -501,10 +501,80 @@ class StreamingRedactor:
         self._buffer = ""
         self._withholding_long_token = False
         self._withholding_private_key = False
+        self._withheld_delimiter: str | None = None
+        self._withheld_escaped_quote = False
+        self._withheld_slashes = 0
+
+    def _start_structured_withholding(self, before: int) -> str | None:
+        """Discard an oversized incomplete value before a nested key marker."""
+        last_line_break = max(self._buffer.rfind("\r"), self._buffer.rfind("\n"))
+        header = _SENSITIVE_HEADER_PREFIX.search(self._buffer, last_line_break + 1)
+        quote = next(
+            (
+                match
+                for match in _SECRET_ASSIGNMENT_START.finditer(self._buffer)
+                if _quoted_secret_end(self._buffer, match) is None
+            ),
+            None,
+        )
+        if header is not None and (quote is None or header.start() < quote.start()):
+            start = header.start()
+            delimiter = "\n"
+        elif quote is not None:
+            start = quote.start()
+            delimiter = quote.group("value_quote")
+        else:
+            return None
+        boundary = _last_whitespace_boundary(self._buffer)
+        if start >= before or (
+            boundary is not None and len(self._buffer) - start <= self.max_token_characters
+        ):
+            return None
+        self._withheld_delimiter = delimiter
+        if delimiter != "\n" and quote is not None:
+            self._withheld_escaped_quote = bool(quote.group("value_escape"))
+            trailing = len(self._buffer) - len(self._buffer.rstrip("\\"))
+            self._withheld_slashes = (
+                min(trailing, 2) if self._withheld_escaped_quote else trailing % 2
+            )
+        prefix = self._buffer[:start]
+        if boundary is None:
+            prefix = ""
+        self._buffer = ""
+        return redact_text(prefix)
+
+    def _discard_withheld_value(self, value: str) -> str:
+        """Retain no value bytes; resume only after the original terminator."""
+        for index, character in enumerate(value):
+            if self._withheld_delimiter == "\n":
+                if character in "\r\n":
+                    self._withheld_delimiter = None
+                    return value[index:]
+                continue
+            if character == "\\":
+                self._withheld_slashes = (
+                    min(self._withheld_slashes + 1, 2)
+                    if self._withheld_escaped_quote
+                    else 1 - self._withheld_slashes
+                )
+                continue
+            closing = (
+                character == self._withheld_delimiter
+                and self._withheld_slashes == (1 if self._withheld_escaped_quote else 0)
+            )
+            self._withheld_slashes = 0
+            if closing:
+                self._withheld_delimiter = None
+                return value[index + 1 :]
+        return ""
 
     def feed(self, value: str) -> str:
         if not value:
             return ""
+        if self._withheld_delimiter is not None:
+            value = self._discard_withheld_value(value)
+            if not value:
+                return ""
         self._buffer += value
         emitted = ""
 
@@ -520,6 +590,16 @@ class StreamingRedactor:
                 continue
 
             begin = _PRIVATE_KEY_BEGIN.search(self._buffer)
+            if (
+                not self._withholding_long_token
+                and len(self._buffer) > self.max_token_characters
+                and any(character in self._buffer for character in "\"':")
+            ):
+                prefix = self._start_structured_withholding(
+                    begin.start() if begin is not None else len(self._buffer)
+                )
+                if prefix is not None:
+                    return emitted + prefix + LONG_TOKEN_WITHHELD_MARKER
             if begin is None:
                 break
             emitted += redact_text(self._buffer[: begin.start()]) + "[REDACTED]"
@@ -583,6 +663,12 @@ class StreamingRedactor:
         return emitted
 
     def finish(self) -> str:
+        if self._withheld_delimiter is not None:
+            self._withheld_delimiter = None
+            self._withheld_escaped_quote = False
+            self._withheld_slashes = 0
+            self._buffer = ""
+            return ""
         if self._withholding_private_key:
             self._buffer = ""
             self._withholding_private_key = False
