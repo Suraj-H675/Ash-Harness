@@ -61,7 +61,10 @@ MAX_COMMIT_AUTHOR_CHARS = 512
 MAX_AUTO_COMMIT_VERIFY_BYTES = 20 * 1024 * 1024
 MAX_READ_ONLY_GIT_FILTER_DRIVERS = 256
 _GitPath = Annotated[str, Field(min_length=1, max_length=MAX_GIT_PATH_CHARS)]
-_DIFF_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_DIFF_HUNK = re.compile(
+    r"^@@ -\d+(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
+)
 _FILTER_CONFIG_KEY = re.compile(
     r"^filter\.(?P<driver>.+)\.(?:clean|smudge|process|required)$",
     re.IGNORECASE,
@@ -1364,27 +1367,57 @@ def _secret_scan_failure(
 
 def _scan_added_secret_findings(diff: str) -> list[tuple[str, str]]:
     findings: list[tuple[str, str]] = []
-    path = "(unknown path)"
+    malformed = [("(unverified diff)", "malformed patch")]
+    path: str | None = None
+    file_header_started = old_header_seen = False
     new_line = 0
-    in_hunk = False
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            raw_path = line[4:]
+    old_remaining = new_remaining = 0
+    # Git patch records end at physical LF, not Unicode line separators in
+    # file content. Consume hunk records before interpreting file headers.
+    for line in diff.split("\n"):
+        if line == r"\ No newline at end of file":
+            continue
+        if old_remaining or new_remaining:
+            prefix = line[:1]
+            if prefix not in ("+", "-", " "):
+                return malformed
+            if prefix != "+":
+                old_remaining -= 1
+            if prefix != "-":
+                new_remaining -= 1
+                if prefix == "+":
+                    for finding in find_secret_candidates(line[1:]):
+                        findings.append((f"{path}:{new_line}", finding.kind))
+                new_line += 1
+            if old_remaining < 0 or new_remaining < 0:
+                return malformed
+            continue
+        if line.startswith("diff --git "):
+            if old_header_seen and path is None:
+                return malformed
+            path = None
+            file_header_started = True
+            old_header_seen = False
+        elif line.startswith("--- "):
+            if not file_header_started or old_header_seen:
+                return malformed
+            old_header_seen = True
+        elif line.startswith("+++ "):
+            if not old_header_seen or path is not None:
+                return malformed
+            raw_path = line[4:].removesuffix("\t")
             path = raw_path[2:] if raw_path.startswith("b/") else raw_path
-            continue
-        hunk = _DIFF_HUNK.match(line)
-        if hunk is not None:
-            new_line = int(hunk.group(1))
-            in_hunk = True
-            continue
-        if not in_hunk or line.startswith("\\"):
-            continue
-        if line.startswith("+"):
-            for finding in find_secret_candidates(line[1:]):
-                findings.append((f"{path}:{new_line}", finding.kind))
-            new_line += 1
-        elif not line.startswith("-"):
-            new_line += 1
+        elif line.startswith("@@"):
+            hunk = _DIFF_HUNK.match(line)
+            if hunk is None or path is None:
+                return malformed
+            old_remaining = int(hunk.group("old_count") or "1")
+            new_remaining = int(hunk.group("new_count") or "1")
+            new_line = int(hunk.group("new_start"))
+        elif line.startswith(("+", "-", " ")):
+            return malformed
+    if old_remaining or new_remaining or (old_header_seen and path is None):
+        return malformed
     return findings
 
 
