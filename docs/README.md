@@ -4,6 +4,17 @@ This index separates maintained contracts and architecture from historical
 planning material. The source tree and installed package both use the
 canonical `ash.*` namespace under `src/ash`.
 
+Native Windows 11 is the product development target; historical platform results
+remain regression evidence, not a native runtime acceptance claim. See the
+[platform support section](../README.md#platform-support) for current boundaries.
+
+## Local engineering notes
+
+Use the repository-root .private/ directory for local-only development notes and
+curated evidence. Git ignores it and source distributions exclude it. Do not
+store credentials or signing keys there, force-add its contents, or place them
+in a distributable artifact. Keep maintained public contracts in docs/.
+
 ## Architecture
 
 - [Context and memory specification](architecture/CONTEXT_AND_MEMORY_SPECIFICATION.md)

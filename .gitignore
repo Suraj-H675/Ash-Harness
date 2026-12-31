@@ -37,3 +37,6 @@ __ash_test__/
 /project/
 /ref/
 .context
+
+# Local engineering notes (never distribute)
+/.private/
