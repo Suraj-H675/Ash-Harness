@@ -96,6 +96,7 @@ async def prepare_extended_mentions(
     """Resolve symbol/MCP mentions into bounded file/resource attachments."""
 
     prompt = _expand_symbol_mentions(prompt, repo_map)
+    mention_source = prompt
     if mcp_runtime is not None:
         prompt = await _expand_mcp_resource_mentions(
             prompt,
@@ -103,9 +104,10 @@ async def prepare_extended_mentions(
             token_budget=token_budget,
             count_tokens=count_tokens,
         )
-    return prepare_file_mentions(
+    return _prepare_file_mentions(
         prompt,
         guard,
+        mention_source=mention_source,
         allow_images=allow_images,
         token_budget=token_budget,
         count_tokens=count_tokens,
@@ -238,6 +240,27 @@ def prepare_file_mentions(
 ) -> PreparedAttachments:
     """Prepare bounded text/directory and optional canonical image attachments."""
 
+    return _prepare_file_mentions(
+        prompt,
+        guard,
+        mention_source=prompt,
+        allow_images=allow_images,
+        token_budget=token_budget,
+        count_tokens=count_tokens,
+    )
+
+
+def _prepare_file_mentions(
+    prompt: str,
+    guard: SafetyGuard,
+    *,
+    mention_source: str,
+    allow_images: bool,
+    token_budget: int | None = None,
+    count_tokens: Callable[[str], int] | None = None,
+) -> PreparedAttachments:
+    # The rendered prompt may include untrusted MCP results. Only the separate
+    # user-derived mention source is allowed to select workspace attachments.
     if (token_budget is None) != (count_tokens is None):
         raise ValueError("token_budget and count_tokens must be provided together")
     if token_budget is not None and token_budget < 1:
@@ -248,7 +271,7 @@ def prepare_file_mentions(
     total_bytes = 0
     total_image_bytes = 0
     total_tokens = 0
-    for match in MENTION_PATTERN.finditer(prompt):
+    for match in MENTION_PATTERN.finditer(mention_source):
         raw_path = next(group for group in match.groups() if group is not None)
         try:
             path = guard.validate_mutation_path(raw_path)
