@@ -19,6 +19,27 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Measured slow file slices. New tests automatically enter the remaining shard.
+env:
+  CI_UNIT_HEAVY_FILES: >-
+    tests/unit/test_agent_tool.py
+    tests/unit/test_agent_worktree.py
+    tests/unit/test_automation.py
+    tests/unit/test_coding_benchmark.py
+    tests/unit/test_coworkers.py
+    tests/unit/test_crew_cli.py
+    tests/unit/test_loop.py
+    tests/unit/test_session.py
+    tests/unit/test_sessions_cli.py
+    tests/unit/test_setup_wizard.py
+    tests/unit/test_tools.py
+  CI_E2E_HEAVY_FILES: >-
+    tests/e2e/test_ash_explorer_controller.py
+    tests/e2e/test_builtin_cloud_provider_process.py
+    tests/e2e/test_cli_incomplete_turn_exit.py
+    tests/e2e/test_cli_terminal_fallbacks.py
+    tests/e2e/test_local_openai_compatible_process.py
+
 jobs:
   quality:
     runs-on: ubuntu-latest
@@ -143,9 +164,17 @@ jobs:
         timeout-minutes: 20
         env:
           PYTHONUNBUFFERED: "1"
-        run: >-
-          uv run --locked pytest -v tests/unit
-          --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
+        shell: bash
+        run: |
+          read -r -a heavy_files <<< "$CI_UNIT_HEAVY_FILES"
+          test "${#heavy_files[@]}" -gt 0
+          ignore_args=()
+          for path in "${heavy_files[@]}"; do
+            test -f "$path"
+            ignore_args+=(--ignore "$path")
+          done
+          uv run --locked pytest -v tests/unit "${ignore_args[@]}" \
+            --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
       - name: Python interpreter compatibility slice
         if: ${{ matrix.coverage == 'compatibility' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call' }}
         timeout-minutes: 12
@@ -179,7 +208,7 @@ jobs:
           uv run --locked pytest -v tests/integration
           --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
 
-  test-e2e:
+  test-unit-heavy:
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -197,13 +226,57 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked --group dev --extra server --extra browser --extra acp --extra a2a --extra aws --extra azure --extra gcp --extra local-embeddings
+      - name: Unit test suite (heavy files)
+        timeout-minutes: 20
+        env:
+          PYTHONUNBUFFERED: "1"
+        shell: bash
+        run: |
+          read -r -a heavy_files <<< "$CI_UNIT_HEAVY_FILES"
+          test "${#heavy_files[@]}" -gt 0
+          for path in "${heavy_files[@]}"; do test -f "$path"; done
+          uv run --locked pytest -v "${heavy_files[@]}" \
+            --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
+
+  test-e2e:
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      # Match the full-suite event selector used by the test matrix.
+      matrix:
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && '["3.12","3.13","3.14"]' || '["3.12"]') }}
+        shard: [remaining, heavy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: "0.12.17"
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked --group dev --extra server --extra browser --extra acp --extra a2a --extra aws --extra azure --extra gcp --extra local-embeddings
       - name: End-to-end test suite
         timeout-minutes: 20
         env:
           PYTHONUNBUFFERED: "1"
-        run: >-
-          uv run --locked pytest -v tests/e2e tests/packaging
-          --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
+          CI_SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          read -r -a heavy_files <<< "$CI_E2E_HEAVY_FILES"
+          test "${#heavy_files[@]}" -gt 0
+          for path in "${heavy_files[@]}"; do test -f "$path"; done
+          if [[ "$CI_SHARD" = heavy ]]; then
+            paths=("${heavy_files[@]}")
+          elif [[ "$CI_SHARD" = remaining ]]; then
+            paths=(tests/e2e tests/packaging)
+            for path in "${heavy_files[@]}"; do paths+=(--ignore "$path"); done
+          else
+            exit 1
+          fi
+          uv run --locked pytest -v "${paths[@]}" \
+            --timeout=120 --timeout-method=thread --durations=30 --durations-min=1 -ra
 
   artifact-install-smoke:
     timeout-minutes: 20
@@ -595,6 +668,7 @@ jobs:
     needs:
       - quality
       - test
+      - test-unit-heavy
       - test-e2e
       - windows-wheel-boundary
       - artifact-install-smoke
