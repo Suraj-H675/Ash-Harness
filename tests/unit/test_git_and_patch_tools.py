@@ -737,12 +737,24 @@ async def test_direct_apply_patch_refuses_competing_ash_mutation(
             await release.wait()
 
     owner_task = asyncio.create_task(owner())
-    await entered.wait()
+    entered_task = asyncio.create_task(entered.wait())
     try:
+        done, _ = await asyncio.wait(
+            {entered_task, owner_task},
+            timeout=10,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if owner_task in done:
+            await owner_task
+            pytest.fail("mutation owner exited before the fixture released it")
+        if entered_task not in done:
+            pytest.fail("mutation owner did not acquire the lock within 10 seconds")
         result = await ApplyPatchTool(SafetyGuard(tmp_path)).run(patch=patch_text)
     finally:
         release.set()
-        await owner_task
+        entered_task.cancel()
+        await asyncio.gather(entered_task, return_exceptions=True)
+        await asyncio.wait_for(owner_task, timeout=10)
 
     assert result.success is False
     assert "another Ash workspace mutation" in (result.error or "")
