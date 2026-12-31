@@ -5,7 +5,6 @@ from __future__ import annotations
 import codecs
 import json
 import os
-import pty
 import select
 import struct
 import subprocess
@@ -29,6 +28,7 @@ def test_rich_approval_decision_preserves_session_and_tool_state(
     tmp_path: Path, columns: int, decision: str
 ) -> None:
     import fcntl
+    import pty
     import termios
 
     workspace = tmp_path / "project"

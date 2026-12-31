@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import codecs
 import os
-import pty
 import re
 import select
 import shutil
@@ -15,6 +14,9 @@ from pathlib import Path
 
 import pyte
 import pytest
+
+if os.name != "nt":
+    import pty
 
 
 def _plain_terminal_output(raw: bytes) -> bytes:
