@@ -686,6 +686,75 @@ def test_streaming_redactor_withholds_long_token_before_secret_scan(monkeypatch)
     assert emitted == LONG_TOKEN_WITHHELD_MARKER
 
 
+@pytest.mark.parametrize(
+    ("opening", "interior", "ending"),
+    [
+        ('password="', ' continued \\" quoted ', '" safe\n'),
+        ("password='", " continued \\' quoted ", "' safe\n"),
+        (r'password=\"', r' continued \\\" quoted ', r'\"' + " safe\n"),
+        ("Authorization: Bearer ", " continued whitespace ", "\r\nsafe\n"),
+        ("Cookie: ", " continued whitespace ", "\nsafe\n"),
+    ],
+)
+@pytest.mark.parametrize("finish_early", [False, True])
+def test_streaming_redactor_withholds_oversized_structured_values(
+    opening: str, interior: str, ending: str, finish_early: bool
+) -> None:
+    redactor = StreamingRedactor()
+    chunks = [opening + "synthetic " * 900, interior, " tail marker"]
+    emitted = redactor.feed(chunks[0])
+    assert emitted == LONG_TOKEN_WITHHELD_MARKER
+    for chunk in chunks[1:]:
+        assert redactor.feed(chunk) == ""
+        assert len(redactor._buffer) <= redactor.max_token_characters
+    if finish_early:
+        assert redactor.finish() == ""
+        return
+    emitted += redactor.feed(ending[:1])
+    emitted += redactor.feed(ending[1:])
+    emitted += redactor.finish()
+    assert emitted.endswith("safe\n")
+    assert "continued" not in emitted
+    assert "tail marker" not in emitted
+    assert "synthetic" not in emitted
+
+
+
+@pytest.mark.parametrize("prefix", ["", "ordinary prefix "])
+@pytest.mark.parametrize("field", ["password", "OPENAI_API_KEY"])
+def test_streaming_redactor_oversized_quote_without_value_whitespace(
+    prefix: str, field: str
+) -> None:
+    redactor = StreamingRedactor()
+    emitted = redactor.feed(prefix + field + '="' + "x" * 8200 + "\\")
+    assert emitted.endswith(LONG_TOKEN_WITHHELD_MARKER)
+    assert redactor.feed('" still hidden ') == ""
+    assert redactor.feed("synthetic tail") == ""
+    assert redactor.feed('" safe\n') == " safe\n"
+    assert redactor.finish() == ""
+
+
+@pytest.mark.parametrize(
+    ("opening", "ending"),
+    [('password="', '" safe\n'), ("Cookie: ", "\nsafe\n")],
+)
+def test_streaming_redactor_oversized_value_owns_nested_marker(
+    opening: str, ending: str
+) -> None:
+    redactor = StreamingRedactor()
+    chunk = (
+        opening + "synthetic " * 900
+        + "-----BEGIN PRIVATE KEY-----"
+        + " synthetic nested marker "
+        + "-----END PRIVATE KEY----- trailing marker"
+    )
+    assert redactor.feed(chunk) == LONG_TOKEN_WITHHELD_MARKER
+    assert redactor.feed(" continuation marker ") == ""
+    assert redactor.feed(ending).endswith("safe\n")
+    assert redactor.finish() == ""
+
+
+
 def test_secret_candidate_scanner_reports_kinds_without_values() -> None:
     private_key = "-----BEGIN PRIVATE KEY-----"
     provider_key = "sk-proj-abcdefghijklmnopqrstuvwxyz"
