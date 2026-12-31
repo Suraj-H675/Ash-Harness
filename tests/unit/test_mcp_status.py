@@ -56,7 +56,6 @@ async def test_mcp_runtime_status_snapshot_is_safe_and_bounded(tmp_path) -> None
     }
     assert len(payload[0]["errors"][0]) == 512
     assert "s" * 32 not in json.dumps(payload)
-    assert json.dumps(payload) == json.dumps(payload)
 
     for index in range(20):
         runtime.errors[f"remote:failure:{index}"] = f"failure {index}"
