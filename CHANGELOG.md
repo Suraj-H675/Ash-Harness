@@ -6,6 +6,13 @@ All notable changes to Ash are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+- Breaking library change: retire the in-process executable skill API
+  (ash.tools.skills, ash.tools.registry, ash.tools.skill_writer, and
+  ash.tools.skill_types) and the optional AshLoop executable-skill nudge.
+  Use declarative SKILL.md instructions or isolated executable plugins instead.
+  No existing user skill files or configuration are automatically changed.
+
 ### Fixed
 - Show the selected setup or resume choice before accepting it in a small
   terminal.

@@ -264,8 +264,8 @@ calls are built-in writes or budgeted navigation calls and their results have
 already been durably recorded in order. A dirty repository map still prevents
 projection; a write with the map enabled can therefore make this batch
 ineligible. Batches with later siblings or multiple commands, registered hooks,
-unknown middleware, embedding-backed memory, non-default periodic memory or
-skill nudges, and failover routes keep the full provider result. Instructions
+unknown middleware, embedding-backed memory, non-default periodic memory
+nudges, and failover routes keep the full provider result. Instructions
 and other live context are refreshed at the normal next-request boundary after
 the command result is durably finalized;
 if that fresh request no longer fits, Ash fails closed without repeating the

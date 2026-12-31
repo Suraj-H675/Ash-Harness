@@ -3616,7 +3616,6 @@ async def test_session_switch_clears_previous_conversation_runtime_state(tmp_pat
         loop._last_estimated_cost_usd = 1.5
         loop._last_cost_known = False
         loop._turns_since_nudge = 4
-        loop._iterations_since_skill_use = 5
         loop._continuous_turns = 6
         loop._last_turn_non_goal_tool_calls = 7
         loop._pending_memory_context = "old memory"
@@ -3660,7 +3659,6 @@ async def test_session_switch_clears_previous_conversation_runtime_state(tmp_pat
         }
         assert loop._last_turn_budget_exhausted is False
         assert loop._turns_since_nudge == 0
-        assert loop._iterations_since_skill_use == 0
         assert loop._continuous_turns == 0
         assert loop._last_turn_non_goal_tool_calls == 0
         assert loop._pending_memory_context == ""
@@ -10117,10 +10115,7 @@ async def test_switch_provider_closes_previous_provider(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_switch_provider_does_not_touch_legacy_skill_runtime(
-    tmp_path,
-    monkeypatch,
-):
+async def test_switch_provider_updates_runtime_config(tmp_path):
     original = MockProvider()
     replacement = MockProvider()
     config = AshConfig(
@@ -10138,13 +10133,6 @@ async def test_switch_provider_does_not_touch_legacy_skill_runtime(
         provider_factory=lambda _config: replacement,
         config=config,
     )
-    loop.tools_registry = SimpleNamespace(as_dict=lambda: {})
-
-    def fail_configure_runtime(**_kwargs):
-        raise AssertionError("provider switching must not reconfigure skill runtime")
-
-    monkeypatch.setattr("ash.tools.skills.configure_runtime", fail_configure_runtime)
-
     loop.switch_provider("openai", "next")
 
     assert loop.provider is replacement
