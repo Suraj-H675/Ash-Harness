@@ -96,8 +96,10 @@ skills. Ash gives the model each skill's name and description, then loads its
 instructions when the model calls `activate_skill`. Run `/reload-plugins` after
 adding a skill to a live session.
 
-Executable Python/Markdown legacy skills are not part of the normal extension
-workflow. They remain an explicit unsafe compatibility API.
+The former in-process executable Python/Markdown skill library API has been
+retired. Use declarative `SKILL.md` instructions for reusable guidance, or an
+isolated executable plugin for tools that need to run code. Existing skill
+files are not migrated or deleted automatically.
 
 ### Markdown commands
 

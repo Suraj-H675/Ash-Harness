@@ -397,7 +397,6 @@ if TYPE_CHECKING:
     from ash.context.compaction import Chunk
     from ash.memory.embeddings import EmbeddingAdapter
     from ash.memory.pipeline import MemoryHit, MemorySearchPipeline
-    from ash.tools.registry import ToolRegistry
 
 _log = get_logger(__name__)
 
@@ -1918,8 +1917,6 @@ class AshLoop:
         hooks: "HookRegistry | None" = None,
         turn_context: "TurnContext | None" = None,
         memory_nudge_interval: int = 0,
-        tools_registry: "ToolRegistry | None" = None,
-        skill_nudge_interval: int = 0,
         continuous_mode: bool = False,
         max_continuous_turns: int = 10,
         max_goal_continuations: int = DEFAULT_MAX_GOAL_CONTINUATIONS,
@@ -2056,7 +2053,6 @@ class AshLoop:
         self._last_provider_tool_calls: tuple[str, set[str]] | None = None
         self.memory_nudge_interval = memory_nudge_interval
         self._turns_since_nudge = 0
-        self.tools_registry = tools_registry
         self._config = config
         self._default_session_model = (
             config.model if config is not None else _provider_model_id(provider)
@@ -2109,8 +2105,6 @@ class AshLoop:
         self._turn_wall_notice_phase = -1
         self._turn_wall_notice_session_id: str | None = None
         self._turn_wall_notices: list[tuple[Session, Message]] = []
-        self.skill_nudge_interval = skill_nudge_interval
-        self._iterations_since_skill_use = 0
         self.continuous_mode = continuous_mode
         self.max_continuous_turns = max_continuous_turns
         self._continuous_turns = 0
@@ -3058,7 +3052,6 @@ class AshLoop:
         self._last_context_budget = None
         self._reset_last_turn_state()
         self._turns_since_nudge = 0
-        self._iterations_since_skill_use = 0
         self._continuous_turns = 0
         self._last_turn_non_goal_tool_calls = 0
         self._active_turn_user_message = None
@@ -6933,7 +6926,6 @@ class AshLoop:
             request_budget is None
             or not tool_calls
             or self.memory_nudge_interval > 0
-            or self.skill_nudge_interval > 0
         ):
             return None
         command_calls = [
@@ -9846,27 +9838,6 @@ class AshLoop:
                 # as a failure for the breaker.
                 record_breaker_outcome(tool_name, False)
 
-            # Skill nudge check — suggest skills after N iterations of disuse.
-            was_skill = self.tools_registry is not None and any(
-                e.name == tool_name for e in self.tools_registry.skill_index()
-            )
-            if was_skill:
-                self._iterations_since_skill_use = 0
-            else:
-                self._iterations_since_skill_use += 1
-                if (
-                    self.skill_nudge_interval > 0
-                    and self._iterations_since_skill_use >= self.skill_nudge_interval
-                ):
-                    nudge = self._build_skill_nudge()
-                    if nudge and self.current_session:
-                        runtime_message = Message(
-                            role="system", content=nudge, timestamp=_utc_now()
-                        )
-                        runtime_message.mark_runtime_only()
-                        self.current_session.messages.append(runtime_message)
-                    self._iterations_since_skill_use = 0
-
         return results
 
     @staticmethod
@@ -10526,15 +10497,6 @@ class AshLoop:
         recent = self.current_session.messages[-10:]
         summary = f"[Memory nudge — {len(recent)} messages in recent turns]"
         return summary
-
-    def _build_skill_nudge(self) -> str:
-        if self.tools_registry is None:
-            return ""
-        skill_index = self.tools_registry.skill_index()
-        if not skill_index:
-            return ""
-        suggestions = [f"- {s.name}: {s.description}" for s in skill_index[:3]]
-        return "[Skill nudge] Consider using:\n" + "\n".join(suggestions)
 
     # --- project memory ------------------------------------------------------
 

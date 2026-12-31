@@ -515,7 +515,6 @@ def _build_turn_only_runtime(
         hooks=None,
         on_tool_approval=None,
         enable_memory_recall=False,
-        skill_nudge_interval=0,
         continuous_mode=False,
         max_continuous_turns=1,
         safety_tier=config.safety_tier,

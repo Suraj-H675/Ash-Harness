@@ -649,8 +649,6 @@ Ash is extensible without changing the core runtime:
 - ordinary approval, audit, hook, sandbox, and dry-run policy around plugins;
 - modern Markdown `SKILL.md` instruction skills that do not execute embedded
   code;
-- a library-only legacy executable-skill compatibility API that remains outside
-  the default runtime/CLI because it executes user-authored code in-process; and
 - bounded lifecycle hooks for sessions, turns, models, tools, errors, and
   policy gates.
 
