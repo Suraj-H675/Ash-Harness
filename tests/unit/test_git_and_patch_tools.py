@@ -24,6 +24,7 @@ from ash.tools.git import (
     _git_result,
     _run_git,
     _run_git_result,
+    _scan_added_secret_findings,
     git_dirty_paths,
 )
 from ash.tools.patch import ApplyPatchTool
@@ -2950,3 +2951,71 @@ async def test_ambiguous_model_patch_guides_a_revision_bound_edit_without_guessi
     assert not (await edits.run(**arguments)).success
     assert tool.preflight_model_context(patch=patch_text, dry_run=True) is None
     assert tool.preflight_model_context(patch="*** Begin Patch\n*** Update File: ../outside.py\n@@\n-x\n+y\n*** End Patch") is None
+
+
+@pytest.mark.parametrize("header_content", ["++ OPENAI_API_KEY=", "prefix\x0bOPENAI_API_KEY="])
+def test_secret_scan_counts_physical_added_lines(header_content: str) -> None:
+    # An invented fixture value, never a credential read from the environment.
+    value = "sk-proj-" + "abcdefghijklmnopqrstuvwxyz"
+    diff = (
+        "diff --git a/first.txt b/first.txt\n"
+        "--- a/first.txt\n+++ b/first.txt\n"
+        "@@ -1 +1,2 @@\n-old\n"
+        f"+{header_content}{value}\n"
+        f"+OPENAI_API_KEY={value}\n"
+        "diff --git a/second.txt b/second.txt\n"
+        "--- a/second.txt\n+++ b/second.txt\n"
+        f"@@ -4,0 +5 @@\n+OPENAI_API_KEY={value}\n"
+    )
+    assignments = [location for location, kind in _scan_added_secret_findings(diff)
+                   if kind == "secret assignment"]
+    assert assignments == ["first.txt:1", "first.txt:2", "second.txt:5"]
+
+
+def test_secret_scan_counts_context_deletion_and_no_newline() -> None:
+    value = "sk-proj-" + "abcdefghijklmnopqrstuvwxyz"
+    diff = (
+        "diff --git a/code.txt b/code.txt\n"
+        "--- a/code.txt\n+++ b/code.txt\n"
+        "@@ -3,2 +3,2 @@\n context\n"
+        f"-OPENAI_API_KEY={value}\n"
+        f"+OPENAI_API_KEY={value}\n"
+        "\\ No newline at end of file\n"
+        f"@@ -7,0 +8 @@\n+OPENAI_API_KEY={value}\n"
+    )
+    assert [location for location, kind in _scan_added_secret_findings(diff)
+            if kind == "secret assignment"] == ["code.txt:4", "code.txt:8"]
+
+
+@pytest.mark.parametrize("body", [
+    "@@ -1 +1,2 @@\n-old\n+new\n",
+    "@@ -1 +1 @@\n-old\n+new\n+unexpected\n",
+    "@@ malformed @@\n",
+    "@@ -1 +1 @@\n-old\n+new\n+++ misleading header\n",
+])
+def test_secret_scan_refuses_malformed_hunks(body: str) -> None:
+    diff = "diff --git a/code.txt b/code.txt\n--- a/code.txt\n+++ b/code.txt\n" + body
+    assert ("(unverified diff)", "malformed patch") in _scan_added_secret_findings(diff)
+
+
+
+def test_secret_scan_allows_clean_text_and_metadata_only_changes() -> None:
+    diff = (
+        "diff --git a/removed.txt b/removed.txt\n"
+        "deleted file mode 100644\n"
+        "--- a/removed.txt\n+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n-old\n"
+        'diff --git "a/café.txt" "b/café.txt"\n'
+        '--- "a/café.txt"\n+++ "b/café.txt"\n'
+        "@@ -1 +1 @@\n-old\n+ordinary text\n"
+        "diff --git a/space name.txt b/space name.txt\n"
+        "--- a/space name.txt\t\n+++ b/space name.txt\t\n"
+        "@@ -1 +1 @@\n-old\n+ordinary text\n"
+        "diff --git a/mode.txt b/mode.txt\n"
+        "old mode 100644\nnew mode 100755\n"
+        "diff --git a/before.txt b/after.txt\n"
+        "similarity index 100%\nrename from before.txt\nrename to after.txt\n"
+        "diff --git a/image.bin b/image.bin\n"
+        "Binary files a/image.bin and b/image.bin differ\n"
+    )
+    assert _scan_added_secret_findings(diff) == []
