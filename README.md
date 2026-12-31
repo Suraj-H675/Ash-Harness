@@ -29,19 +29,17 @@ Ash is a local-first, provider-neutral coding environment that can:
 
 ### Platform support
 
-**Linux and native Windows are the development targets.** Linux, especially
-Arch, remains the validated runtime and uses Python 3.12 through 3.14. Native
-Windows runtime support is in progress: the wheel can report its version and
-help, but the CLI and installer still refuse runtime use. The Windows
-packaging check does not establish runtime support.
+**Native Windows 11 is the product development target.** The wheel can report
+its version and help, but the CLI and installer still refuse runtime use.
+The Windows packaging check does not establish runtime support.
 
-macOS is outside current support and CI validation. WSL2 remains an
-experimental, unverified way to try the Linux runtime, not a substitute for
-native Windows support.
+Linux runtime and CI results document the existing implementation and are
+retained as regression evidence while native Windows support is completed.
+Linux, macOS, and WSL are not product targets.
 
 ### Installation
 
-Ash's supported production install path is one command on Linux:
+The existing Linux release bootstrap remains documented and tested for historical compatibility; it is not a Windows installation path:
 
 ```sh
 (tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Suraj-H675/Ash-Harness/main/install.sh -o "$tmp" && sh "$tmp")
@@ -802,8 +800,7 @@ including [permissions and managed policy](docs/guides/PERMISSIONS.md),
 Ash deliberately reports unsupported or partial surfaces instead of pretending
 they are complete:
 
-- native Windows execution is not supported; WSL2 is an experimental and
-  currently unverified Linux-runtime option;
+- native Windows execution is not supported yet; Linux, macOS, and WSL are not current product targets;
 - OpenAI ChatGPT-plan authentication is service-verified through real browser
   sign-in, model discovery, plan-backed Responses completion, and native
   function-call continuation;
