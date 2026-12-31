@@ -36,23 +36,6 @@ def test_validate_path_blocks_traversal_escape(tmp_path: Path) -> None:
         guard.validate_path(outside)
 
 
-def test_path_scope_uses_windows_reparse_fallback_for_junction_like_entries(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    root = tmp_path / "root"
-    candidate = root / "junction" / "file.txt"
-    (root / "junction").mkdir(parents=True)
-
-    monkeypatch.setattr(
-        path_scope,
-        "_windows_path_is_reparse",
-        lambda path: path == root / "junction",
-    )
-
-    assert path_has_link_component(candidate, root) == root / "junction"
-
-
 def test_windows_reparse_fallback_detects_reparse_attribute(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

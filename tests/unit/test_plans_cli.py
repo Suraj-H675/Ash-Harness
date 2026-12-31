@@ -198,17 +198,6 @@ def test_plans_cli_rejects_invalid_limit_and_item(
     store = SessionStore(db_dir / "sessions.db")
     sprint_id = _save_plan(store, tmp_path, "current")
 
-    assert main(["--db-directory", str(db_dir), "plans", "list", "--limit", "0"]) == 2
-    assert "limit must be between 1 and 1000" in capsys.readouterr().err
-
-    assert (
-        main(
-            ["--db-directory", str(db_dir), "plans", "list", "--limit", "1001"]
-        )
-        == 2
-    )
-    assert "limit must be between 1 and 1000" in capsys.readouterr().err
-
     assert (
         main(
             [

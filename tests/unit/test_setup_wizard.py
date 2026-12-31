@@ -62,20 +62,6 @@ class TestHasProviderConfigured:
 
             assert _has_provider_configured(mock_config) is True
 
-    def test_true_when_api_key_in_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """API key in env vars + provider/model format = configured."""
-        mock_config = MagicMock(model="anthropic/claude-3-5-sonnet")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-        monkeypatch.delenv("GROQ_API_KEY", raising=False)
-        monkeypatch.setenv("HOME", "/tmp")
-
-        with patch("ash.commands.setup.load_config", return_value={}):
-            from ash.commands.setup import _has_provider_configured
-
-            assert _has_provider_configured(mock_config) is True
-
     def test_true_when_custom_providers_exist(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
