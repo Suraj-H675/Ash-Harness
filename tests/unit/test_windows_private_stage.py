@@ -177,6 +177,129 @@ def test_native_private_directory_uncertain_create_retains_entry(private_directo
         assert not reopened.created
 
 
+def test_native_coordinated_wal_commits_rolls_back_and_reopens(private_directory):
+    import sqlite3
+    from contextlib import contextmanager
+
+    from ash.core.windows_session_coordination import (
+        WindowsSessionCoordinationDirectory,
+        WindowsSessionFileLease,
+    )
+    from ash.safety.session_file_lock import _try_windows_handle_lock
+    from ash.sqlite_utils import configure_sqlite_journal_mode, preferred_sqlite_journal_mode
+
+    @contextmanager
+    def settle(close):
+        primary = None
+        try:
+            yield
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            try:
+                close()
+            except BaseException:
+                if primary is None:
+                    raise
+                primary.add_note("Synthetic WAL fixture cleanup also failed.")
+
+    def query(connection, statement, parameters=()):
+        cursor = connection.execute(statement, parameters)
+        with settle(cursor.close):
+            return cursor.fetchall()
+
+    directory, handle, identity, expected = private_directory
+    assert preferred_sqlite_journal_mode() == "WAL", "qualification needs a WAL-safe SQLite build"
+    with private.open_private_windows_directory(
+        handle, "wal-fixture", directory_identity=identity, expected_parent_path=expected,
+    ) as child:
+        assert child.created
+        child_path = directory / "wal-fixture"
+        child_expected = expected / "wal-fixture"
+        name = "wal fixture #%.db"
+        database_path = child_expected / name
+        staged = private.stage_private_windows_bytes(
+            child.handle, name, b"", directory_identity=child.identity,
+            expected_parent_path=child_expected,
+        )
+        lock_name = f".{name}.ash-lock"
+        lease = WindowsSessionFileLease(
+            str(database_path), WindowsSessionCoordinationDirectory(child.handle, child.identity),
+            exclusive=True,
+        )
+
+        def assert_lease_held():
+            with private.open_private_windows_database_lock(
+                child.handle, lock_name, directory_identity=child.identity,
+            ) as competitor:
+                release = _try_windows_handle_lock(competitor, exclusive=True)
+                if release is not None:
+                    release()
+                    pytest.fail("WAL qualification lost its exclusive coordination lease")
+
+        with settle(lease.close):
+            lease.acquire()
+            with private.pin_private_windows_database_main(
+                child.handle, directory_identity=child.identity,
+                expected_path=database_path, create=False,
+            ) as pinned:
+                assert pinned.identity == staged.identity and pinned.initial_size == staged.size == 0
+
+                def observe_sidecars():
+                    present = private.inspect_private_windows_database_sidecars(
+                        child.handle, directory_identity=child.identity,
+                        database=pinned, expected_path=database_path,
+                    )
+                    assert {entry.name for entry in child_path.iterdir()} == (
+                        {name, lock_name} | {name + suffix for suffix in present}
+                    )
+                    assert_lease_held()
+                    return present
+
+                assert observe_sidecars() == ()
+                uri = database_path.as_uri() + "?mode=rw"
+
+                def verify_vfs_path(connection):
+                    rows = query(connection, "PRAGMA database_list")
+                    assert len(rows) == 1 and rows[0][:2] == (0, "main")
+                    assert PureWindowsPath(rows[0][2]).parts == database_path.parts
+
+                connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=1.0)
+                with settle(connection.close):
+                    verify_vfs_path(connection)
+                    assert configure_sqlite_journal_mode(connection) == "WAL"
+                    query(connection, "PRAGMA synchronous=NORMAL")
+                    query(connection, "PRAGMA foreign_keys=ON")
+                    query(connection, "PRAGMA trusted_schema=OFF")
+                    assert query(connection, "PRAGMA foreign_keys") == [(1,)]
+                    assert query(connection, "PRAGMA trusted_schema") == [(0,)]
+                    query(connection, "BEGIN IMMEDIATE")
+                    query(connection, "CREATE TABLE evidence (value TEXT NOT NULL)")
+                    query(connection, "INSERT INTO evidence VALUES (?)", ("committed",))
+                    query(connection, "COMMIT")
+                    assert observe_sidecars() == ("-wal", "-shm")
+                    query(connection, "BEGIN IMMEDIATE")
+                    query(connection, "INSERT INTO evidence VALUES (?)", ("rolled-back",))
+                    query(connection, "ROLLBACK")
+                    assert observe_sidecars() == ("-wal", "-shm")
+                observe_sidecars()
+                reopened = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=1.0)
+                with settle(reopened.close):
+                    verify_vfs_path(reopened)
+                    assert query(reopened, "PRAGMA journal_mode") == [("wal",)]
+                    assert query(reopened, "SELECT value FROM evidence") == [("committed",)]
+                    assert query(reopened, "PRAGMA quick_check(1)") == [("ok",)]
+                    assert observe_sidecars() == ("-wal", "-shm")
+                observe_sidecars()
+        with private.open_private_windows_database_lock(
+            child.handle, lock_name, directory_identity=child.identity,
+        ) as competitor:
+            release = _try_windows_handle_lock(competitor, exclusive=True)
+            assert release is not None
+            release()
+
+
 def test_stage_private_bytes_creates_verified_exact_content(private_directory):
     directory, handle, identity, expected = private_directory
     payload = bytes(range(256)) * 8193
