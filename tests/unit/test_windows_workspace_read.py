@@ -8,10 +8,145 @@ from pathlib import Path
 import pytest
 
 from ash.safety.guard import SafetyGuard, SafetyViolation
-from ash.safety.scoped_io import ScopedFileChanged, ScopedIOError, read_scoped_bytes
+from ash.safety.scoped_io import ScopedFileChanged, ScopedIOError, list_scoped_directory, read_scoped_bytes
 from ash.safety.scoped_io import snapshot_scoped_file
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="native Windows NTFS handles")
+
+
+def test_native_list_root_and_multibatch_nested_without_fallback(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    empty = root / "empty"
+    empty.mkdir()
+    expected = {f"{i:04d}-" + "x" * 140 + ".txt" for i in range(300)}
+    for name in expected:
+        (nested / name).touch()
+    guard = SafetyGuard(root)
+    monkeypatch.setattr(
+        "ash.safety.scoped_io._fallback_identity",
+        lambda *a, **kw: pytest.fail("native listing must not use pathname fallback"),
+    )
+    assert set(list_scoped_directory(root, guard)[1]) == {("nested", True), ("empty", True)}
+    assert list_scoped_directory("empty", guard) == (empty, [])
+    target, entries = list_scoped_directory("nested", guard)
+    assert target == nested and len(entries) == len(expected)
+    assert set(entries) == {(name, False) for name in expected}
+
+
+def test_native_list_refuses_entry_cap(tmp_path, monkeypatch):
+    from ash.safety import windows_workspace_read as native
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    for index in range(4):
+        (root / f"{index}.txt").touch()
+    monkeypatch.setattr(native, "_MAX_DIRECTORY_ENTRIES", 3)
+    with pytest.raises(ScopedIOError, match="directory listing exceeds"):
+        list_scoped_directory(root, SafetyGuard(root))
+    root.rename(tmp_path / "retired-workspace")
+
+
+def test_native_list_never_descends_junction(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "foreign.txt").touch()
+    junction = root / "linked"
+    cmd = Path(os.environ["SYSTEMROOT"]) / "System32" / "cmd.exe"
+    created = subprocess.run(
+        [str(cmd), "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True, timeout=10, check=False,
+    )
+    assert created.returncode == 0 and junction.is_junction()
+    try:
+        guard = SafetyGuard(root)
+        assert list_scoped_directory(root, guard)[1] == [("linked", False)]
+        with pytest.raises((SafetyViolation, OSError)):
+            list_scoped_directory(junction, guard)
+        assert (outside / "foreign.txt").is_file()
+    finally:
+        junction.rmdir()
+    root.rename(tmp_path / "retired-workspace")
+
+
+def test_native_list_refuses_root_swap(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "original.txt").touch()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "foreign.txt").touch()
+    guard = SafetyGuard(root)
+    original = guard.validate_mutation_path
+
+    def validate_then_swap(path):
+        target = original(path)
+        root.rename(tmp_path / "displaced")
+        replacement.rename(root)
+        return target
+
+    monkeypatch.setattr(guard, "validate_mutation_path", validate_then_swap)
+    monkeypatch.setattr(
+        "ash.safety.windows_workspace_read._WorkspaceReadApi.list_bounded",
+        lambda *a, **kw: pytest.fail("foreign root must not reach enumeration"),
+    )
+    with pytest.raises((SafetyViolation, OSError)):
+        list_scoped_directory(root, guard)
+    assert (root / "foreign.txt").is_file()
+    assert (tmp_path / "displaced" / "original.txt").is_file()
+    root.rename(tmp_path / "retired-workspace")
+
+
+@pytest.mark.parametrize("defect", ["short", "odd", "offset", "separator", "surrogate"])
+def test_native_list_parser_refuses_malformed_record(defect):
+    import ctypes
+
+    from ash.safety import windows_workspace_read as native
+
+    header = native._FileIdBothDirectoryInfo()
+    header.name_bytes = 2
+    name = b"x\x00"
+    if defect == "odd":
+        header.name_bytes = 1
+    elif defect == "offset":
+        header.next_offset = 1
+    elif defect == "separator":
+        name = b"/\x00"
+    elif defect == "surrogate":
+        name = b"\x00\xd8"
+    data = ctypes.string_at(ctypes.addressof(header), type(header).file_name.offset) + name
+    if defect == "short":
+        data = data[:-3]
+    with pytest.raises(OSError, match="invalid Windows directory listing"):
+        list(native._parse_directory_batch(data))
+
+
+def test_native_list_refuses_detectable_directory_change(tmp_path, monkeypatch):
+    from ash.safety import windows_workspace_read as native
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "note.txt").touch()
+    query = native._WorkspaceReadApi._query_as
+    calls = 0
+
+    def query_changed(self, handle, kind, structure):
+        nonlocal calls
+        value = query(self, handle, kind, structure)
+        if kind == 0:
+            calls += 1
+            if calls == 2:
+                value.last_write_time += 1
+        return value
+
+    monkeypatch.setattr(native._WorkspaceReadApi, "_query_as", query_changed)
+    with pytest.raises(ScopedFileChanged, match="changed while listing"):
+        list_scoped_directory(root, SafetyGuard(root))
+    assert calls == 2
+    root.rename(tmp_path / "retired-workspace")
 
 
 def test_read_scoped_bytes_uses_pinned_native_path(tmp_path, monkeypatch) -> None:

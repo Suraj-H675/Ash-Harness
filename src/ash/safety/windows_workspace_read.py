@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path, PureWindowsPath
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from ash.safety.windows_anchored_read import (
     WindowsStorageIdentity,
@@ -37,6 +37,12 @@ _CASE_INSENSITIVE = 0x40
 _FILE_CASE_SENSITIVE_INFO = 23
 _STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
 _FILE_ATTRIBUTE_READONLY = 0x01
+_FILE_ATTRIBUTE_DIRECTORY = 0x10
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_DIRECTORY_BUFFER_BYTES = 64 * 1024
+_MAX_DIRECTORY_ENTRIES = 16384
+_MAX_DIRECTORY_BATCHES = 1024
+_ERROR_NO_MORE_FILES = 18
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,62 @@ class _FileBasicInfo(ctypes.Structure):
         ("change_time", ctypes.c_int64),
         ("file_attributes", ctypes.c_uint32),
     ]
+
+
+class _FileIdBothDirectoryInfo(ctypes.Structure):
+    _fields_ = [
+        ("next_offset", ctypes.c_uint32),
+        ("file_index", ctypes.c_uint32),
+        ("creation_time", ctypes.c_int64),
+        ("last_access_time", ctypes.c_int64),
+        ("last_write_time", ctypes.c_int64),
+        ("change_time", ctypes.c_int64),
+        ("end_of_file", ctypes.c_int64),
+        ("allocation_size", ctypes.c_int64),
+        ("attributes", ctypes.c_uint32),
+        ("name_bytes", ctypes.c_uint32),
+        ("ea_size", ctypes.c_uint32),
+        ("short_name_length", ctypes.c_int8),
+        ("short_name", ctypes.c_uint16 * 12),
+        ("file_id", ctypes.c_int64),
+        ("file_name", ctypes.c_uint16),
+    ]
+
+
+def _parse_directory_batch(data: bytes) -> Iterator[tuple[str, bool]]:
+    offset = 0
+    name_offset = _FileIdBothDirectoryInfo.file_name.offset
+    while True:
+        remaining = len(data) - offset
+        if remaining < name_offset:
+            raise OSError("invalid Windows directory listing record")
+        # FileName is variable length; the fixed header may end before the
+        # nominal structure's trailing alignment padding.
+        header = data[offset:offset + name_offset].ljust(
+            ctypes.sizeof(_FileIdBothDirectoryInfo), b"\x00",
+        )
+        record = _FileIdBothDirectoryInfo.from_buffer_copy(header)
+        extent = record.next_offset or remaining
+        length = record.name_bytes
+        if (
+            not 0 < length <= 510 or length % 2
+            or extent > remaining or extent < name_offset + length
+            or (record.next_offset and record.next_offset % 8)
+        ):
+            raise OSError("invalid Windows directory listing record")
+        try:
+            name = data[offset + name_offset:offset + name_offset + length].decode("utf-16-le")
+            if name not in {".", ".."}:
+                _storage_leaf_bytes(name)
+        except (ValueError, UnicodeError) as exc:
+            raise OSError("invalid Windows directory listing name") from exc
+        yield name, bool(
+            record.attributes & _FILE_ATTRIBUTE_DIRECTORY
+            and not record.attributes & _FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        if not record.next_offset:
+            return
+        offset += record.next_offset
 
 
 class _WorkspaceReadApi(_WindowsReadApi):
@@ -194,6 +256,35 @@ class _WorkspaceReadApi(_WindowsReadApi):
         if flags.flags != 0:
             raise OSError("Windows workspace read does not admit case-sensitive directories")
 
+    def list_bounded(self, handle: int) -> list[tuple[str, bool]]:
+        before = self._query_as(handle, 0, _FileBasicInfo)
+        entries: list[tuple[str, bool]] = []
+        seen: set[str] = set()
+        for batch in range(_MAX_DIRECTORY_BATCHES):
+            buffer = ctypes.create_string_buffer(_DIRECTORY_BUFFER_BYTES)
+            kind = 11 if batch == 0 else 10
+            if not self._query(handle, kind, buffer, len(buffer)):
+                if getattr(ctypes, "get_last_error")() != _ERROR_NO_MORE_FILES:
+                    raise self._last_error()
+                after = self._query_as(handle, 0, _FileBasicInfo)
+                if (
+                    before.last_write_time != after.last_write_time
+                    or before.change_time != after.change_time
+                    or before.file_attributes != after.file_attributes
+                ):
+                    raise WindowsWorkspaceReadChangedError("Windows directory changed while listing")
+                return entries
+            for name, is_directory in _parse_directory_batch(buffer.raw):
+                folded = name.casefold()
+                if folded in seen:
+                    raise OSError("duplicate name in Windows directory listing")
+                seen.add(folded)
+                if name not in {".", ".."}:
+                    if len(entries) >= _MAX_DIRECTORY_ENTRIES:
+                        raise WindowsWorkspaceReadLimitError("Windows directory listing exceeds entry limit")
+                    entries.append((name, is_directory))
+        raise WindowsWorkspaceReadLimitError("Windows directory listing exceeds batch limit")
+
     def read_bounded(self, handle: int, maximum: int) -> tuple[bytes, int]:
         before = self._query_as(handle, 0, _FileBasicInfo)
         size = self._query_as(handle, 1, _FileStandardInfo).end_of_file
@@ -237,18 +328,10 @@ def _workspace_read_api() -> _WorkspaceReadApi:
     return _WorkspaceReadApi()
 
 
-def _read_windows_workspace_file(
+def _workspace_path_parts(
     root: Path, target: Path, *,
     root_identity: tuple[int, int] | None,
-    max_bytes: int | None,
-    allow_missing: bool,
-) -> WindowsWorkspaceFile | None:
-    """Read one ordinary file through held native directory handles.
-
-    Callers must first enforce lexical/resolved project and allowed-directory
-    policy. No pathname fallback, mutation, or stable-content snapshot is
-    promised. A native read without a caller limit has a conservative 16 MiB cap.
-    """
+) -> tuple[tuple[str, ...], WindowsStorageIdentity]:
     if os.name != "nt" or root_identity is None:
         raise OSError("Windows workspace root identity is unavailable")
     if (
@@ -264,8 +347,6 @@ def _read_windows_workspace_file(
     except ValueError as exc:
         raise OSError("Windows workspace path is outside its pinned root") from exc
     parts = relative.parts
-    if not parts:
-        raise OSError("Windows workspace read requires a file below the root")
     try:
         for name in (*root.parts[1:], *parts):
             _storage_leaf_bytes(name)
@@ -277,9 +358,14 @@ def _read_windows_workspace_file(
         )
     except OverflowError as exc:
         raise OSError("Windows workspace root identity is invalid") from exc
-    maximum = _DEFAULT_MAX_BYTES if max_bytes is None else max_bytes
-    if maximum < 0:
-        raise ValueError("max_bytes cannot be negative")
+    return parts, expected_root
+
+
+@contextmanager
+def _workspace_directory_chain(
+    root: Path, parts: tuple[str, ...], expected_root: WindowsStorageIdentity, *,
+    allow_missing: bool,
+) -> Iterator[tuple[_WorkspaceReadApi, int, Callable[[], None]] | None]:
     api = _workspace_read_api()
     with ExitStack() as owners:
         handle = owners.enter_context(api.open_root(root))
@@ -306,11 +392,12 @@ def _read_windows_workspace_file(
                 verify_directories()
                 return None
 
-        for name in parts[:-1]:
+        for name in parts:
             current /= name
             opened = open_child(handle, name)
             if opened is None:
-                return None
+                yield None
+                return
             handle = opened
             info = api.info(handle)
             _check_handle(info, directory=True)
@@ -319,8 +406,40 @@ def _read_windows_workspace_file(
             api.verify_path(handle, current)
             api.require_case_insensitive_directory(handle)
             chain.append((handle, current, info.identity))
-        child = open_child(handle, parts[-1])
-        if child is None:
+        verify_directories()
+        yield api, handle, verify_directories
+
+
+def _read_windows_workspace_file(
+    root: Path, target: Path, *,
+    root_identity: tuple[int, int] | None,
+    max_bytes: int | None,
+    allow_missing: bool,
+) -> WindowsWorkspaceFile | None:
+    """Read one ordinary file through held native directory handles.
+
+    Callers must first enforce lexical/resolved project and allowed-directory
+    policy. No pathname fallback, mutation, or stable-content snapshot is
+    promised. A native read without a caller limit has a conservative 16 MiB cap.
+    """
+    parts, expected_root = _workspace_path_parts(root, target, root_identity=root_identity)
+    if not parts:
+        raise OSError("Windows workspace read requires a file below the root")
+    maximum = _DEFAULT_MAX_BYTES if max_bytes is None else max_bytes
+    if maximum < 0:
+        raise ValueError("max_bytes cannot be negative")
+    with _workspace_directory_chain(
+        root, parts[:-1], expected_root, allow_missing=allow_missing,
+    ) as directory, ExitStack() as owners:
+        if directory is None:
+            return None
+        api, parent, verify_directories = directory
+        try:
+            child = owners.enter_context(api.open_child(parent, parts[-1]))
+        except _WorkspaceEntryMissing:
+            if not allow_missing:
+                raise
+            verify_directories()
             return None
         info = api.info(child)
         if info.link_count != 1:
@@ -350,6 +469,22 @@ def _read_windows_workspace_file(
         if target.suffix.lower() in {".exe", ".com", ".bat", ".cmd"}:
             mode |= 0o111
         return WindowsWorkspaceFile(content=content, mode=mode)
+
+
+def list_windows_workspace_directory(
+    root: Path, target: Path, *, root_identity: tuple[int, int] | None,
+) -> list[tuple[str, bool]]:
+    """Observe bounded names on a pinned directory, never following entries.
+
+    This is not an immutable directory snapshot or authority to open an entry.
+    """
+    parts, expected_root = _workspace_path_parts(root, target, root_identity=root_identity)
+    with _workspace_directory_chain(root, parts, expected_root, allow_missing=False) as directory:
+        assert directory is not None
+        api, handle, verify_directories = directory
+        entries = api.list_bounded(handle)
+        verify_directories()
+        return entries
 
 
 def read_windows_workspace_bytes(

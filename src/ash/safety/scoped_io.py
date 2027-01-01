@@ -236,6 +236,21 @@ def list_scoped_directory(
     """List names and directory flags without following workspace links."""
 
     target = guard.validate_mutation_path(path)
+    if os.name == "nt":
+        from ash.safety.windows_workspace_read import (
+            WindowsWorkspaceReadChangedError,
+            WindowsWorkspaceReadLimitError,
+            list_windows_workspace_directory,
+        )
+
+        try:
+            return target, list_windows_workspace_directory(
+                guard.project_root, target, root_identity=guard.project_root_identity,
+            )
+        except WindowsWorkspaceReadLimitError as exc:
+            raise ScopedIOError(str(exc)) from exc
+        except WindowsWorkspaceReadChangedError as exc:
+            raise ScopedFileChanged(str(exc)) from exc
     if _supports_anchored_io():
         if target == guard.project_root:
             flags = (
