@@ -9,7 +9,7 @@ from typing import Any
 from ash.core.redaction import redact_text
 from ash.lsp.manager import LanguageServerManager
 from ash.safety.guard import SafetyGuard, SafetyViolation
-from ash.tools.base import BaseTool, ToolMiddleware, ToolResult, count_output_tokens
+from ash.tools.base import ToolMiddleware, ToolResult, count_output_tokens
 from ash.tools.patch import extract_patch_paths
 
 
@@ -93,14 +93,6 @@ class LSPDiagnosticsMiddleware(ToolMiddleware):
     ) -> None:
         self.manager = manager
         self.safety_guard = safety_guard
-
-    async def before_tool(
-        self,
-        tool_name: str,
-        arguments: dict[str, Any],
-        tool: BaseTool,
-    ) -> None:
-        return None
 
     async def after_tool(
         self,
