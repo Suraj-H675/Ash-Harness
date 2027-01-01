@@ -63,6 +63,7 @@ def read_scoped_bytes(
         from ash.safety.windows_workspace_read import (
             WindowsWorkspaceReadChangedError,
             WindowsWorkspaceReadLimitError,
+            WindowsWorkspaceReadLinkError,
             read_windows_workspace_bytes,
         )
 
@@ -71,7 +72,7 @@ def read_scoped_bytes(
                 guard.project_root, target,
                 root_identity=guard.project_root_identity, max_bytes=max_bytes,
             )
-        except WindowsWorkspaceReadLimitError as exc:
+        except (WindowsWorkspaceReadLimitError, WindowsWorkspaceReadLinkError) as exc:
             raise ScopedIOError(str(exc)) from exc
         except WindowsWorkspaceReadChangedError as exc:
             raise ScopedFileChanged(str(exc)) from exc
@@ -103,11 +104,37 @@ def snapshot_scoped_file(
 
     When ``require_single_link`` is true, reject files that have more than one
     hard link. The link count is checked on the anchored entry and opened file.
+    Native Windows additionally rejects multi-link files by default.
     """
 
     if max_bytes is not None and max_bytes < 0:
         raise ValueError("max_bytes cannot be negative")
     target = guard.validate_mutation_path(path)
+    if os.name == "nt":
+        from ash.safety.windows_workspace_read import (
+            WindowsWorkspaceReadChangedError,
+            WindowsWorkspaceReadLimitError,
+            WindowsWorkspaceReadLinkError,
+            snapshot_windows_workspace_file,
+        )
+
+        try:
+            snapshot = snapshot_windows_workspace_file(
+                guard.project_root, target,
+                root_identity=guard.project_root_identity, max_bytes=max_bytes,
+            )
+        except (WindowsWorkspaceReadLimitError, WindowsWorkspaceReadLinkError) as exc:
+            raise ScopedIOError(str(exc)) from exc
+        except WindowsWorkspaceReadChangedError as exc:
+            raise ScopedFileChanged(str(exc)) from exc
+        if snapshot is None:
+            return target, _missing_snapshot()
+        return target, ScopedFileSnapshot(
+            exists=True,
+            content=snapshot.content,
+            mode=snapshot.mode,
+            sha256=hashlib.sha256(snapshot.content).hexdigest(),
+        )
     if _supports_anchored_io():
         try:
             with _open_parent(target, guard, create=False) as (parent_fd, name):

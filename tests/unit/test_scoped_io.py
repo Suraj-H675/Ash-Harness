@@ -150,7 +150,7 @@ def test_scoped_read_rejects_in_scope_symlink(tmp_path) -> None:
         read_scoped_bytes(link, SafetyGuard(tmp_path))
 
 
-@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("fallback", [False] if os.name == "nt" else [False, True])
 def test_scoped_snapshot_can_reject_hardlinks_without_changing_default(
     tmp_path,
     fallback: bool,
@@ -169,8 +169,13 @@ def test_scoped_snapshot_can_reject_hardlinks_without_changing_default(
         else nullcontext()
     )
     with mode:
-        _, ordinary_snapshot = snapshot_scoped_file(target, SafetyGuard(tmp_path))
-        assert ordinary_snapshot.content == b"evidence"
+        if os.name == "nt":
+            # The native handle backend always refuses multi-link files.
+            with pytest.raises(ScopedIOError, match="exactly one hard link"):
+                snapshot_scoped_file(target, SafetyGuard(tmp_path))
+        else:
+            _, ordinary_snapshot = snapshot_scoped_file(target, SafetyGuard(tmp_path))
+            assert ordinary_snapshot.content == b"evidence"
         with pytest.raises(ScopedIOError, match="exactly one hard link"):
             snapshot_scoped_file(
                 target,

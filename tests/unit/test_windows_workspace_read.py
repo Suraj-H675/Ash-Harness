@@ -9,6 +9,7 @@ import pytest
 
 from ash.safety.guard import SafetyGuard, SafetyViolation
 from ash.safety.scoped_io import ScopedFileChanged, ScopedIOError, read_scoped_bytes
+from ash.safety.scoped_io import snapshot_scoped_file
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="native Windows NTFS handles")
 
@@ -43,7 +44,8 @@ def test_native_read_refuses_hardlink_to_outside(tmp_path) -> None:
     assert outside.read_bytes() == b"outside sentinel"
 
 
-def test_native_read_refuses_root_replacement_after_validation(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("reader", [read_scoped_bytes, snapshot_scoped_file])
+def test_native_read_refuses_root_replacement_after_validation(tmp_path, monkeypatch, reader) -> None:
     root = tmp_path / "workspace"
     root.mkdir()
     (root / "note.txt").write_bytes(b"original")
@@ -61,12 +63,13 @@ def test_native_read_refuses_root_replacement_after_validation(tmp_path, monkeyp
 
     monkeypatch.setattr(guard, "validate_mutation_path", validate_then_swap)
     with pytest.raises((SafetyViolation, OSError)):
-        read_scoped_bytes("note.txt", guard, max_bytes=100)
+        reader("note.txt", guard, max_bytes=100)
     assert (root / "note.txt").read_bytes() == b"foreign"
     assert (tmp_path / "displaced" / "note.txt").read_bytes() == b"original"
 
 
-def test_native_read_rejects_junction_inserted_after_validation(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("reader", [read_scoped_bytes, snapshot_scoped_file])
+def test_native_read_rejects_junction_inserted_after_validation(tmp_path, monkeypatch, reader) -> None:
     root = tmp_path / "workspace"
     nested = root / "nested"
     nested.mkdir(parents=True)
@@ -96,7 +99,7 @@ def test_native_read_rejects_junction_inserted_after_validation(tmp_path, monkey
     )
     try:
         with pytest.raises(OSError):
-            read_scoped_bytes("nested/note.txt", guard, max_bytes=100)
+            reader("nested/note.txt", guard, max_bytes=100)
         assert (outside / "note.txt").read_bytes() == b"foreign sentinel"
         assert (displaced / "note.txt").read_bytes() == b"original"
     finally:
@@ -137,7 +140,8 @@ def test_native_read_rejects_case_sensitive_directory_flag(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("field", ["size", "last_write_time"])
-def test_native_read_refuses_detectable_metadata_change(tmp_path, monkeypatch, field) -> None:
+@pytest.mark.parametrize("reader", [read_scoped_bytes, snapshot_scoped_file])
+def test_native_read_refuses_detectable_metadata_change(tmp_path, monkeypatch, field, reader) -> None:
     from ash.safety import windows_workspace_read as native
 
     root = tmp_path / "workspace"
@@ -170,7 +174,7 @@ def test_native_read_refuses_detectable_metadata_change(tmp_path, monkeypatch, f
     monkeypatch.setattr(native._WorkspaceReadApi, "_query_as", query_changed)
     monkeypatch.setattr(native._WorkspaceReadApi, "read_bounded", during_read)
     with pytest.raises(ScopedFileChanged, match="changed while reading"):
-        read_scoped_bytes("note.txt", SafetyGuard(root), max_bytes=100)
+        reader("note.txt", SafetyGuard(root), max_bytes=100)
     assert calls == 2
 
 
@@ -192,6 +196,89 @@ async def test_read_file_native_crlf_hash_and_ads_refusal(tmp_path) -> None:
     assert result.success
     assert hashlib.sha256(raw).hexdigest() in result.output
     assert "1: one\n2: two" in result.output
+    with tool.require_single_link():
+        snapshot_result = await tool.run(file_path="note.txt")
+    assert snapshot_result.success and snapshot_result.output == result.output
     refused = await tool.run(file_path="note.txt:fixture")
     assert not refused.success
     assert "hidden sentinel" not in refused.output
+
+
+def test_native_snapshot_uses_held_handles_and_preserves_bytes_mode(tmp_path, monkeypatch) -> None:
+    import hashlib
+    import stat
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    file = root / "fixture.exe"
+    raw = b"one\r\ntwo\r\n"
+    file.write_bytes(raw)
+    file.chmod(stat.S_IREAD)
+    monkeypatch.setattr(
+        "ash.safety.scoped_io._fallback_snapshot",
+        lambda *a, **kw: pytest.fail("native snapshot must not use pathname fallback"),
+    )
+    try:
+        target, snapshot = snapshot_scoped_file(
+            file, SafetyGuard(root), max_bytes=len(raw), require_single_link=True
+        )
+        assert target == file and snapshot.exists
+        assert snapshot.content == raw
+        assert snapshot.sha256 == hashlib.sha256(raw).hexdigest()
+        assert snapshot.mode == file.stat().st_mode
+        with pytest.raises(ScopedIOError, match="exceeds"):
+            snapshot_scoped_file(file, SafetyGuard(root), max_bytes=len(raw) - 1)
+    finally:
+        file.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_native_snapshot_distinguishes_empty_and_missing(tmp_path, monkeypatch) -> None:
+    import hashlib
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "empty.txt").write_bytes(b"")
+    monkeypatch.setattr(
+        "ash.safety.scoped_io._fallback_snapshot",
+        lambda *a, **kw: pytest.fail("native snapshot must not use pathname fallback"),
+    )
+    guard = SafetyGuard(root)
+    _, empty = snapshot_scoped_file("empty.txt", guard, max_bytes=0)
+    assert empty.exists and empty.content == b""
+    assert empty.sha256 == hashlib.sha256(b"").hexdigest()
+    for path in ("missing.txt", "missing-parent/child.txt"):
+        _, missing = snapshot_scoped_file(path, guard, max_bytes=0)
+        assert not missing.exists and missing.content == b""
+        assert missing.sha256 == "missing" and missing.mode is None
+
+
+def test_native_snapshot_refuses_hardlink_even_without_optional_flag(tmp_path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"foreign")
+    os.link(outside, root / "alias.txt")
+    with pytest.raises(OSError):
+        snapshot_scoped_file("alias.txt", SafetyGuard(root), max_bytes=100)
+    assert outside.read_bytes() == b"foreign"
+
+
+def test_native_snapshot_does_not_report_sharing_refusal_as_missing(tmp_path) -> None:
+    from ash.safety import windows_workspace_read as native
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    file = root / "held.txt"
+    file.write_bytes(b"held")
+    api = native._workspace_read_api()
+    # Synthetic exclusive HANDLE, retained for the entire failed read.
+    handle = api._create(str(file), 0x80000000, 0, None, 3, 0, None)
+    assert handle and handle != native._INVALID_HANDLE
+    try:
+        with pytest.raises(OSError) as caught:
+            snapshot_scoped_file(file, SafetyGuard(root), max_bytes=4)
+        assert not isinstance(caught.value, FileNotFoundError)
+    finally:
+        api.close(handle)
+    _, snapshot = snapshot_scoped_file(file, SafetyGuard(root), max_bytes=4)
+    assert snapshot.exists and snapshot.content == b"held"

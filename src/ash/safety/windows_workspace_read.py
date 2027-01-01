@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
+import stat
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path, PureWindowsPath
 from collections.abc import Iterator
@@ -32,6 +35,20 @@ _OPEN_REPARSE_POINT = 0x00200000
 _SYNC_NONALERT = 0x20
 _CASE_INSENSITIVE = 0x40
 _FILE_CASE_SENSITIVE_INFO = 23
+_STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
+_FILE_ATTRIBUTE_READONLY = 0x01
+
+
+@dataclass(frozen=True)
+class WindowsWorkspaceFile:
+    """Bytes and Windows mode observed through the same verified handle."""
+
+    content: bytes
+    mode: int
+
+
+class _WorkspaceEntryMissing(FileNotFoundError):
+    """An exact single-component relative open reported a missing name."""
 
 
 class WindowsWorkspaceReadLimitError(OSError):
@@ -40,6 +57,10 @@ class WindowsWorkspaceReadLimitError(OSError):
 
 class WindowsWorkspaceReadChangedError(OSError):
     """Detectable metadata changed during a native workspace read."""
+
+
+class WindowsWorkspaceReadLinkError(OSError):
+    """The opened file is not a single-link workspace entry."""
 
 
 class _FileBasicInfo(ctypes.Structure):
@@ -130,6 +151,11 @@ class _WorkspaceReadApi(_WindowsReadApi):
                 ctypes.byref(status), _SHARE_READ,
                 _OPEN_REPARSE_POINT | _SYNC_NONALERT,
             )
+            if (
+                result & 0xFFFFFFFF == _STATUS_OBJECT_NAME_NOT_FOUND
+                and output.value is None
+            ):
+                raise _WorkspaceEntryMissing(errno.ENOENT, "Windows workspace entry is missing")
             if result < 0:
                 raise getattr(ctypes, "WinError")(self._dos_error(result))
             if result != 0:
@@ -168,7 +194,7 @@ class _WorkspaceReadApi(_WindowsReadApi):
         if flags.flags != 0:
             raise OSError("Windows workspace read does not admit case-sensitive directories")
 
-    def read_bounded(self, handle: int, maximum: int) -> bytes:
+    def read_bounded(self, handle: int, maximum: int) -> tuple[bytes, int]:
         before = self._query_as(handle, 0, _FileBasicInfo)
         size = self._query_as(handle, 1, _FileStandardInfo).end_of_file
         if size < 0 or size > maximum:
@@ -195,7 +221,7 @@ class _WorkspaceReadApi(_WindowsReadApi):
                     raise WindowsWorkspaceReadChangedError(
                         "Windows workspace file changed while reading"
                     )
-                return b"".join(chunks)
+                return b"".join(chunks), after.file_attributes
             total += count.value
             if total > maximum:
                 raise WindowsWorkspaceReadLimitError(f"file exceeds {maximum} bytes")
@@ -211,11 +237,12 @@ def _workspace_read_api() -> _WorkspaceReadApi:
     return _WorkspaceReadApi()
 
 
-def read_windows_workspace_bytes(
+def _read_windows_workspace_file(
     root: Path, target: Path, *,
     root_identity: tuple[int, int] | None,
     max_bytes: int | None,
-) -> bytes:
+    allow_missing: bool,
+) -> WindowsWorkspaceFile | None:
     """Read one ordinary file through held native directory handles.
 
     Callers must first enforce lexical/resolved project and allowed-directory
@@ -261,9 +288,30 @@ def read_windows_workspace_bytes(
         api.require_case_insensitive_directory(handle)
         chain = [(handle, root, expected_root)]
         current = root
+
+        def verify_directories() -> None:
+            for parent, path, identity in chain:
+                _check_handle(api.info(parent), directory=True, expected=identity)
+                api.verify_path(parent, path)
+                api.require_case_insensitive_directory(parent)
+
+        def open_child(parent: int, name: str) -> int | None:
+            try:
+                return owners.enter_context(api.open_child(parent, name))
+            except _WorkspaceEntryMissing:
+                if not allow_missing:
+                    raise
+                # Only an exact relative open of a missing name qualifies.
+                # The held parent identity is rechecked before returning.
+                verify_directories()
+                return None
+
         for name in parts[:-1]:
             current /= name
-            handle = owners.enter_context(api.open_child(handle, name))
+            opened = open_child(handle, name)
+            if opened is None:
+                return None
+            handle = opened
             info = api.info(handle)
             _check_handle(info, directory=True)
             if info.identity.volume_serial_number != expected_root.volume_serial_number:
@@ -271,23 +319,58 @@ def read_windows_workspace_bytes(
             api.verify_path(handle, current)
             api.require_case_insensitive_directory(handle)
             chain.append((handle, current, info.identity))
-        child = owners.enter_context(api.open_child(handle, parts[-1]))
+        child = open_child(handle, parts[-1])
+        if child is None:
+            return None
         info = api.info(child)
+        if info.link_count != 1:
+            raise WindowsWorkspaceReadLinkError("Windows workspace file must have exactly one hard link")
         _check_handle(info, directory=False)
         if info.identity.volume_serial_number != expected_root.volume_serial_number:
             raise OSError("Windows workspace file crossed a volume boundary")
         api.verify_path(child, target)
 
         def verify_chain() -> None:
-            for parent, path, identity in chain:
-                _check_handle(api.info(parent), directory=True, expected=identity)
-                api.verify_path(parent, path)
-                api.require_case_insensitive_directory(parent)
-            _check_handle(api.info(child), directory=False, expected=info.identity)
+            verify_directories()
+            current_info = api.info(child)
+            if current_info.link_count != 1:
+                raise WindowsWorkspaceReadLinkError(
+                    "Windows workspace file must have exactly one hard link"
+                )
+            _check_handle(current_info, directory=False, expected=info.identity)
             api.verify_path(child, target)
 
         verify_chain()
-        content = api.read_bounded(child, maximum)
+        content, attributes = api.read_bounded(child, maximum)
         verify_chain()
-        return content
+        # Match the Windows stat mode convention (permissions are not an ACL).
+        mode = stat.S_IFREG | 0o444
+        if not attributes & _FILE_ATTRIBUTE_READONLY:
+            mode |= 0o222
+        if target.suffix.lower() in {".exe", ".com", ".bat", ".cmd"}:
+            mode |= 0o111
+        return WindowsWorkspaceFile(content=content, mode=mode)
 
+
+def read_windows_workspace_bytes(
+    root: Path, target: Path, *,
+    root_identity: tuple[int, int] | None,
+    max_bytes: int | None,
+) -> bytes:
+    """Read a regular file through verified native handles, never by fallback."""
+    result = _read_windows_workspace_file(
+        root, target, root_identity=root_identity, max_bytes=max_bytes, allow_missing=False
+    )
+    assert result is not None
+    return result.content
+
+
+def snapshot_windows_workspace_file(
+    root: Path, target: Path, *,
+    root_identity: tuple[int, int] | None,
+    max_bytes: int | None,
+) -> WindowsWorkspaceFile | None:
+    """Observe content/mode, or a missing name, without reserving mutation authority."""
+    return _read_windows_workspace_file(
+        root, target, root_identity=root_identity, max_bytes=max_bytes, allow_missing=True
+    )
