@@ -5,7 +5,8 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
-from pathlib import PureWindowsPath
+import subprocess
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -68,6 +69,112 @@ def private_directory(tmp_path):
         yield directory, handle, identity, expected
     finally:
         api.storage.close(handle)
+
+
+def test_native_private_directory_create_reopen_and_stage(private_directory):
+    directory, handle, identity, expected = private_directory
+    target = expected / "session-data"
+    with private.open_private_windows_directory(
+        handle, "session-data", directory_identity=identity, expected_parent_path=expected,
+    ) as created:
+        assert created.created
+        private.verify_private_windows_database_directory(
+            created.handle, directory_identity=created.identity, expected_path=target,
+        )
+        staged = private.stage_private_windows_bytes(
+            created.handle, "image.bin", b"private synthetic",
+            directory_identity=created.identity, expected_parent_path=target,
+        )
+        assert staged.size == len(b"private synthetic")
+        # A file created by a future SQLite VFS must inherit the exact private
+        # owner/System entries, not merely pass the explicit stage DACL.
+        inherited = directory / "session-data" / "inherited.bin"
+        inherited.write_bytes(b"synthetic inherited data")
+        api = private._windows_private_api()
+        with api.private_security() as security:
+            with api.open_database_sidecar_relative(
+                created.handle, inherited.name.encode("utf-16-le"), security,
+            ) as sidecar:
+                api.verify_inherited_sidecar_acl(sidecar, security)
+    with private.open_private_windows_directory(
+        handle, "session-data", directory_identity=identity, expected_parent_path=expected,
+    ) as reopened:
+        assert not reopened.created and reopened.identity == created.identity
+        with private.open_private_windows_directory(
+            reopened.handle, "nested", directory_identity=reopened.identity,
+            expected_parent_path=target,
+        ) as nested:
+            assert nested.created and nested.identity != reopened.identity
+    assert (directory / "session-data" / "image.bin").read_bytes() == b"private synthetic"
+    assert (directory / "session-data" / "nested").is_dir()
+
+
+def test_native_private_directory_refuses_existing_unprotected_or_file(private_directory):
+    directory, handle, identity, expected = private_directory
+    weak = directory / "inherited"
+    weak.mkdir()
+    foreign = directory / "file"
+    foreign.write_bytes(b"unchanged")
+    for name in (weak.name, foreign.name):
+        with pytest.raises(OSError):
+            with private.open_private_windows_directory(
+                handle, name, directory_identity=identity, expected_parent_path=expected,
+            ):
+                pytest.fail("existing unqualified entry must not be admitted")
+    assert weak.is_dir() and foreign.read_bytes() == b"unchanged"
+
+
+def test_native_private_directory_refuses_junction_and_wrong_parent(private_directory):
+    directory, handle, identity, expected = private_directory
+    outside = directory / "outside"
+    outside.mkdir()
+    junction = directory / "linked"
+    cmd = Path(os.environ["SYSTEMROOT"]) / "System32" / "cmd.exe"
+    created = subprocess.run(
+        [str(cmd), "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True, timeout=10, check=False,
+    )
+    assert created.returncode == 0 and junction.is_junction()
+    try:
+        with pytest.raises(OSError):
+            with private.open_private_windows_directory(
+                handle, "linked", directory_identity=identity, expected_parent_path=expected,
+            ):
+                pytest.fail("junction must not qualify")
+        with pytest.raises(OSError):
+            with private.open_private_windows_directory(
+                handle, "never-created", directory_identity=identity,
+                expected_parent_path=expected / "wrong",
+            ):
+                pytest.fail("wrong parent must refuse before creation")
+        assert not (directory / "never-created").exists()
+        assert not list(outside.iterdir())
+    finally:
+        junction.rmdir()
+
+
+def test_native_private_directory_uncertain_create_retains_entry(private_directory, monkeypatch):
+    directory, handle, identity, expected = private_directory
+    api = private._windows_private_api()
+    original = api._open_relative_private
+
+    def interrupt_after_actual_create(*args, **kwargs):
+        original(*args, **kwargs)
+        if kwargs["purpose"] is private._PrivateOpen.NEW_PRIVATE_DIRECTORY:
+            raise OSError("synthetic error after native directory creation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "_open_relative_private", interrupt_after_actual_create)
+        with pytest.raises(private.WindowsPrivateDirectoryUncertain, match="entry may remain"):
+            with private.open_private_windows_directory(
+                handle, "uncertain", directory_identity=identity, expected_parent_path=expected,
+            ):
+                pytest.fail("uncertain creation must not yield a handle")
+    assert (directory / "uncertain").is_dir()
+    with private.open_private_windows_directory(
+        handle, "uncertain", directory_identity=identity, expected_parent_path=expected,
+    ) as reopened:
+        assert not reopened.created
 
 
 def test_stage_private_bytes_creates_verified_exact_content(private_directory):

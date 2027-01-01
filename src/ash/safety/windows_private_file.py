@@ -1,7 +1,7 @@
 """Windows private file primitives on a caller-owned directory handle.
 
-These helpers do not provision a private directory, open existing files for
-data mutation, or enable the Windows runtime.
+These helpers do not bootstrap an untrusted private root, open existing files
+for data mutation, or enable the Windows runtime.
 """
 
 from __future__ import annotations
@@ -79,8 +79,25 @@ class WindowsPrivateStagingUncertain(OSError):
     """A new stage might remain after dispatch; no cleanup is inferred."""
 
 
+@dataclass(frozen=True)
+class WindowsPrivateDirectory:
+    """A borrowed live private child directory HANDLE and observed identity."""
+
+    handle: int
+    identity: WindowsStorageIdentity
+    created: bool
+
+
+class WindowsPrivateDirectoryUncertain(OSError):
+    """Directory creation may have left an entry; no cleanup is inferred."""
+
+
 class _StagedFileCollision(FileExistsError):
     """An exact create-new name collision without a returned handle."""
+
+
+class _PrivateDirectoryCollision(FileExistsError):
+    """An exact create-new directory collision without a returned handle."""
 
 
 @dataclass
@@ -96,6 +113,8 @@ class _PrivateOpen(Enum):
     EXISTING_READONLY_DATABASE = auto()
     OPEN_OR_CREATE_DATABASE = auto()
     EXISTING_SIDECAR = auto()
+    NEW_PRIVATE_DIRECTORY = auto()
+    EXISTING_PRIVATE_DIRECTORY = auto()
 
 
 class _MissingDatabaseSidecar(FileNotFoundError):
@@ -119,6 +138,10 @@ class _AclSize(ctypes.Structure):
 
 class _AceHeader(ctypes.Structure):
     _fields_ = [("kind", ctypes.c_ubyte), ("flags", ctypes.c_ubyte), ("size", ctypes.c_uint16)]
+
+
+class _DirectoryCaseInfo(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint32)]
 
 
 def _check_private_dacl(
@@ -205,7 +228,7 @@ class _WindowsPrivateFileApi:
             raise OSError("Windows private file thread token could not be verified")
 
     @contextmanager
-    def private_security(self) -> Iterator[_PrivateSecurity]:
+    def private_security(self, *, directory: bool = False) -> Iterator[_PrivateSecurity]:
         self.require_no_thread_token()
         with ExitStack() as owned:
             token = ctypes.c_void_p()
@@ -249,7 +272,8 @@ class _WindowsPrivateFileApi:
             if system.value is None:
                 raise OSError("Windows system identity could not be verified")
             owned.callback(self._local_free, system)
-            sddl = f"O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})"
+            inheritance = "OICI" if directory else ""
+            sddl = f"O:{sid}D:P(A;{inheritance};FA;;;SY)(A;{inheritance};FA;;;{sid})"
             self._require_success(self._text_sd(sddl, 1, ctypes.byref(descriptor), None))
             if descriptor.value is None:
                 raise OSError("Windows private file security descriptor is unavailable")
@@ -390,6 +414,13 @@ class _WindowsPrivateFileApi:
     ) -> AbstractContextManager[int]:
         return self._own_relative_private(parent, name, security, purpose=_PrivateOpen.EXISTING_SIDECAR)
 
+    def open_private_directory_relative(
+        self, parent: int, name: bytes, security: _PrivateSecurity, *,
+        create: bool, effect: _StageOpenEffect | None = None,
+    ) -> AbstractContextManager[int]:
+        purpose = _PrivateOpen.NEW_PRIVATE_DIRECTORY if create else _PrivateOpen.EXISTING_PRIVATE_DIRECTORY
+        return self._own_relative_private(parent, name, security, purpose=purpose, effect=effect)
+
     @contextmanager
     def _own_relative_private(
         self, parent: int, name: bytes, security: _PrivateSecurity, *, purpose: _PrivateOpen,
@@ -447,6 +478,8 @@ class _WindowsPrivateFileApi:
         disposition = _FILE_CREATE
         expected: tuple[int, ...] = (_FILE_CREATED,)
         attributes = 0x40  # OBJ_CASE_INSENSITIVE for existing empty-file APIs.
+        create_options = 0x00200060  # reparse point, synchronous, non-directory
+        file_attributes = 0x80
         if purpose is _PrivateOpen.DATABASE_LOCK:
             access, sharing = _FILE_GENERIC_READ, 0x01  # FILE_SHARE_READ.
             disposition, expected = _FILE_OPEN_IF, (_FILE_OPENED, _FILE_CREATED)
@@ -468,6 +501,15 @@ class _WindowsPrivateFileApi:
             # or recreate the sidecar; this is not a retained path pin.
             sharing, attributes = 0x07, 0
             disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
+        elif purpose in {_PrivateOpen.NEW_PRIVATE_DIRECTORY, _PrivateOpen.EXISTING_PRIVATE_DIRECTORY}:
+            access, sharing, attributes = _FILE_GENERIC_READ, 0x01, 0
+            create_options = 0x00200021  # reparse point, synchronous, directory
+            file_attributes = 0x10
+            if purpose is _PrivateOpen.NEW_PRIVATE_DIRECTORY:
+                if effect is None:
+                    raise ValueError("private directory creation requires effect tracking")
+            else:
+                disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
         elif purpose is not _PrivateOpen.NEW_EMPTY_FILE:
             raise ValueError("unknown Windows private storage open purpose")
         attrs = _ObjectAttributes(
@@ -479,7 +521,7 @@ class _WindowsPrivateFileApi:
             effect.dispatched = True
         result = self._nt_create(
             ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(io),
-            None, 0x80, sharing, disposition, 0x00200060, None, 0,
+            None, file_attributes, sharing, disposition, create_options, None, 0,
         )
         if purpose is _PrivateOpen.NEW_EMPTY_FILE and result == _STATUS_OBJECT_NAME_COLLISION:
             raise FileExistsError(errno.EEXIST, "Windows private file already exists")
@@ -489,6 +531,12 @@ class _WindowsPrivateFileApi:
             and handle.value is None
         ):
             raise _StagedFileCollision(errno.EEXIST, "Windows private stage already exists")
+        if (
+            purpose is _PrivateOpen.NEW_PRIVATE_DIRECTORY
+            and result == _STATUS_OBJECT_NAME_COLLISION
+            and handle.value is None
+        ):
+            raise _PrivateDirectoryCollision(errno.EEXIST, "Windows private directory already exists")
         if (
             purpose is _PrivateOpen.EXISTING_SIDECAR
             and result == _STATUS_OBJECT_NAME_NOT_FOUND
@@ -506,6 +554,8 @@ class _WindowsPrivateFileApi:
                 raise OSError("Windows private file creation was not exclusive and synchronous")
             if purpose is _PrivateOpen.NEW_STAGED_FILE:
                 raise OSError("Windows private stage creation was not exclusive and synchronous")
+            if purpose in {_PrivateOpen.NEW_PRIVATE_DIRECTORY, _PrivateOpen.EXISTING_PRIVATE_DIRECTORY}:
+                raise OSError("Windows private directory open was not synchronous")
             raise OSError("Windows private session database main file did not open synchronously")
 
     def _seek_start(self, handle: int) -> None:
@@ -674,6 +724,72 @@ def _verify_database_directory(
     # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, owner and SYSTEM only.
     api.verify_protected_acl(directory, security, entry_flags=0x03)
     _check_handle(api.storage.info(directory), directory=True, expected=identity)
+
+
+@contextmanager
+def open_private_windows_directory(
+    directory: int, name: str, *,
+    directory_identity: WindowsStorageIdentity,
+    expected_parent_path: PureWindowsPath,
+) -> Iterator[WindowsPrivateDirectory]:
+    """Create or verify a private child under an already private held root.
+
+    The caller retains the trusted parent, its exclusive namespace and token.
+    This does not bootstrap an arbitrary home directory or repair a weak ACL.
+    Only a new directory receives an explicit protected inheritable DACL.
+    Existing entries are opened separately after exact no-handle collision,
+    never repaired, replaced or deleted. The yielded HANDLE stays borrowed.
+    """
+    leaf = _storage_leaf_bytes(name)
+    if not expected_parent_path.is_absolute() or len(expected_parent_path.drive) != 2:
+        raise ValueError("Windows private directory requires an absolute local parent path")
+    expected = expected_parent_path / name
+    api = _windows_private_api()
+    effect = _StageOpenEffect()
+    body_raised = False
+
+    def verify(handle: int, identity: WindowsStorageIdentity, path: PureWindowsPath,
+               security: _PrivateSecurity) -> None:
+        _verify_database_directory(api, handle, identity, path, security)
+        if api.storage._query_as(handle, 23, _DirectoryCaseInfo).flags != 0:
+            raise OSError("Windows private directories must be case-insensitive")
+
+    try:
+        with api.private_security(directory=True) as security, ExitStack() as owned:
+            verify(directory, directory_identity, expected_parent_path, security)
+            created = True
+            try:
+                # NtCreateFile is synchronous; the native out slot and all
+                # arguments stay owned until the final create/open status.
+                child = owned.enter_context(api.open_private_directory_relative(
+                    directory, leaf, security, create=True, effect=effect,
+                ))
+            except _PrivateDirectoryCollision:
+                effect.dispatched = False
+                created = False
+                child = owned.enter_context(api.open_private_directory_relative(
+                    directory, leaf, security, create=False,
+                ))
+            identity = api.storage.info(child).identity
+            if identity == directory_identity or identity.volume_serial_number != directory_identity.volume_serial_number:
+                raise OSError("Windows private directory identity did not bind to its parent")
+            verify(child, identity, expected, security)
+            verify(directory, directory_identity, expected_parent_path, security)
+            try:
+                yield WindowsPrivateDirectory(handle=child, identity=identity, created=created)
+            except BaseException:
+                body_raised = True
+                raise
+    except Exception as exc:
+        if effect.dispatched and not body_raised:
+            raise WindowsPrivateDirectoryUncertain(
+                "Windows private directory creation failed after dispatch; an entry may remain"
+            ) from exc
+        raise
+    except BaseException as exc:
+        if effect.dispatched and not body_raised:
+            exc.add_note("Windows private directory creation was interrupted; an entry may remain.")
+        raise
 
 
 def stage_private_windows_bytes(
