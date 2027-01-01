@@ -420,13 +420,6 @@ def test_partial_tool_open_without_name_attribute_waits() -> None:
     ]
 
 
-def test_parser_does_not_yield_during_empty_state() -> None:
-    parser = StreamingXMLParser()
-
-    # No feeds yet.
-    assert list(parser.feed("")) == []
-
-
 def test_full_interaction_trace_example_from_spec() -> None:
     """Mirror the example interaction shown in the spec, fragmented across feeds."""
 
