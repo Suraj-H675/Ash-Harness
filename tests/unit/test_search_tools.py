@@ -114,6 +114,39 @@ async def test_list_directory_marks_unreadable_descendants_incomplete(
 
 
 @pytest.mark.asyncio
+async def test_nonrecursive_list_directory_refuses_unreadable_root(tmp_path, monkeypatch):
+    (tmp_path / "hidden.txt").touch()
+
+    def deny_listing(directory, guard):
+        assert directory == tmp_path
+        raise PermissionError("synthetic listing denial")
+
+    monkeypatch.setattr(search_module, "list_scoped_directory", deny_listing)
+    result = await ListDirectoryTool(SafetyGuard(tmp_path)).run()
+    assert result.success is False
+    assert "listing could not be completed" in result.error
+    assert "hidden.txt" not in result.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="native directory enumeration cap")
+async def test_nonrecursive_list_directory_reports_native_scan_cap(tmp_path, monkeypatch):
+    from ash.safety import windows_workspace_read as native
+
+    for index in range(4):
+        (tmp_path / f"{index}.txt").touch()
+    monkeypatch.setattr(native, "_MAX_DIRECTORY_ENTRIES", 3)
+    result = await ListDirectoryTool(SafetyGuard(tmp_path)).run()
+    assert result.success is False
+    assert "listing could not be completed" in result.error
+    assert result.output == ""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    complete = await ListDirectoryTool(SafetyGuard(tmp_path)).run(directory_path="empty")
+    assert complete.success is True and not complete.truncated and complete.output == ""
+
+
+@pytest.mark.asyncio
 async def test_recursive_list_directory_allows_other_tasks_to_run(tmp_path) -> None:
     for index in range(200):
         (tmp_path / f"file_{index:03}.txt").write_text("content")

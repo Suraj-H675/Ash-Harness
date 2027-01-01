@@ -272,7 +272,7 @@ class ListDirectoryTool(BaseTool):
             self.safety_guard,
             recursive=args.recursive,
             max_depth=MAX_LIST_DIRECTORY_DEPTH,
-            on_incomplete=mark_incomplete if args.recursive else None,
+            on_incomplete=mark_incomplete,
             ignored_dirs=(
                 _generated_descendants_to_skip(root, self.safety_guard)
                 if args.recursive
@@ -288,6 +288,12 @@ class ListDirectoryTool(BaseTool):
                 await asyncio.sleep(0)
             relative = path.relative_to(self.safety_guard.project_root).as_posix()
             entries.append(relative + ("/" if is_directory else ""))
+        if scan_incomplete and not args.recursive:
+            return ToolResult(
+                success=False,
+                output="",
+                error="Workspace directory listing could not be completed safely; narrow the path or check access.",
+            )
         entries.sort()
         def build_result(selected: list[str], context_limited: bool) -> ToolResult:
             output = "\n".join(selected)
