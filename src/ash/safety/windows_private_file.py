@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import ntpath
 import os
 from collections.abc import Iterator
@@ -42,6 +43,8 @@ _FILE_CREATE = 2
 _FILE_OPEN_IF = 3
 _FILE_METADATA_READ = 0x120080
 _FILE_GENERIC_READ = 0x120089
+_FILE_WRITE_DATA = 0x02
+_MAX_PRIVATE_STAGE_BYTES = 16 * 1024 * 1024
 _STATUS_OBJECT_NAME_NOT_FOUND = ctypes.c_int32(0xC0000034).value
 _STATUS_OBJECT_NAME_COLLISION = ctypes.c_int32(0xC0000035).value
 _TOKEN_QUERY = 8
@@ -63,8 +66,31 @@ class WindowsPinnedDatabaseFile:
     initial_size: int
 
 
+@dataclass(frozen=True)
+class WindowsPrivateStagedFile:
+    """Verified new private stage; not an atomic publication receipt."""
+
+    identity: WindowsStorageIdentity
+    size: int
+    sha256: str
+
+
+class WindowsPrivateStagingUncertain(OSError):
+    """A new stage might remain after dispatch; no cleanup is inferred."""
+
+
+class _StagedFileCollision(FileExistsError):
+    """An exact create-new name collision without a returned handle."""
+
+
+@dataclass
+class _StageOpenEffect:
+    dispatched: bool = False
+
+
 class _PrivateOpen(Enum):
     NEW_EMPTY_FILE = auto()
+    NEW_STAGED_FILE = auto()
     DATABASE_LOCK = auto()
     EXISTING_DATABASE = auto()
     OPEN_OR_CREATE_DATABASE = auto()
@@ -152,6 +178,13 @@ class _WindowsPrivateFileApi:
             pointer(_IoStatusBlock), h, d, d, d, d, h, d,
         )
         self._dos_error = _bind(native, "RtlNtStatusToDosError", d, ctypes.c_int32)
+        self._write = _bind(kernel, "WriteFile", boolean, h, h, d, pointer(d), h)
+        self._read = _bind(kernel, "ReadFile", boolean, h, h, d, pointer(d), h)
+        self._flush = _bind(kernel, "FlushFileBuffers", boolean, h)
+        self._seek = _bind(
+            kernel, "SetFilePointerEx", boolean, h, ctypes.c_int64,
+            pointer(ctypes.c_int64), d,
+        )
 
     @staticmethod
     def _require_success(result: int) -> None:
@@ -330,6 +363,14 @@ class _WindowsPrivateFileApi:
     ) -> AbstractContextManager[int]:
         return self._own_relative_private(parent, name, security, purpose=_PrivateOpen.DATABASE_LOCK)
 
+    def open_staged_relative(
+        self, parent: int, name: bytes, security: _PrivateSecurity,
+        *, effect: _StageOpenEffect,
+    ) -> AbstractContextManager[int]:
+        return self._own_relative_private(
+            parent, name, security, purpose=_PrivateOpen.NEW_STAGED_FILE, effect=effect
+        )
+
     def open_database_relative(
         self, parent: int, name: bytes, security: _PrivateSecurity, *, create: bool,
     ) -> AbstractContextManager[int]:
@@ -344,15 +385,21 @@ class _WindowsPrivateFileApi:
     @contextmanager
     def _own_relative_private(
         self, parent: int, name: bytes, security: _PrivateSecurity, *, purpose: _PrivateOpen,
+        effect: _StageOpenEffect | None = None,
     ) -> Iterator[int]:
         # NtCreateFile writes directly to a slot owned by this scope. Even an
         # interruption before the call returns to Python cannot lose the slot.
         handle = ctypes.c_void_p()
         primary: BaseException | None = None
         try:
-            self._open_relative_private(
-                parent, name, security, handle=handle, purpose=purpose,
-            )
+            if effect is None:
+                self._open_relative_private(
+                    parent, name, security, handle=handle, purpose=purpose,
+                )
+            else:
+                self._open_relative_private(
+                    parent, name, security, handle=handle, purpose=purpose, effect=effect,
+                )
             assert handle.value is not None
             yield handle.value
         except BaseException as exc:
@@ -376,14 +423,15 @@ class _WindowsPrivateFileApi:
     def _open_relative_private(
         self, parent: int, name: bytes, security: _PrivateSecurity,
         *, handle: ctypes.c_void_p, purpose: _PrivateOpen,
+        effect: _StageOpenEffect | None = None,
     ) -> None:
         buffer = ctypes.create_string_buffer(name, len(name) + 2)
         leaf = _UnicodeString(len(name), len(name) + 2, ctypes.addressof(buffer))
         io = _IoStatusBlock()
         # The coordination file must reject write-sharing. The SQLite main
         # file is read-only here while stock SQLite must be able to open it
-        # for read/write. No branch requests access to modify data, shares
-        # delete access for a persistent pin, or uses overwrite/truncate.
+        # for read/write. Only the exclusive new-stage purpose requests
+        # data write access. No purpose uses overwrite/truncate.
         # Attribute-only access is not enough to enforce share restrictions;
         # both persistent opens request real read access, without reading bytes.
         access = _FILE_METADATA_READ
@@ -394,6 +442,10 @@ class _WindowsPrivateFileApi:
         if purpose is _PrivateOpen.DATABASE_LOCK:
             access, sharing = _FILE_GENERIC_READ, 0x01  # FILE_SHARE_READ.
             disposition, expected = _FILE_OPEN_IF, (_FILE_OPENED, _FILE_CREATED)
+        elif purpose is _PrivateOpen.NEW_STAGED_FILE:
+            if effect is None:
+                raise ValueError("private staging requires effect tracking")
+            access, sharing = _FILE_GENERIC_READ | _FILE_WRITE_DATA, 0x01
         elif purpose is _PrivateOpen.EXISTING_DATABASE:
             access, attributes = _FILE_GENERIC_READ, 0
             disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
@@ -412,12 +464,20 @@ class _WindowsPrivateFileApi:
             attributes, security.descriptor if disposition != _FILE_OPEN else None, None,
         )
         self.require_no_thread_token()
+        if effect is not None:
+            effect.dispatched = True
         result = self._nt_create(
             ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(io),
             None, 0x80, sharing, disposition, 0x00200060, None, 0,
         )
         if purpose is _PrivateOpen.NEW_EMPTY_FILE and result == _STATUS_OBJECT_NAME_COLLISION:
             raise FileExistsError(errno.EEXIST, "Windows private file already exists")
+        if (
+            purpose is _PrivateOpen.NEW_STAGED_FILE
+            and result == _STATUS_OBJECT_NAME_COLLISION
+            and handle.value is None
+        ):
+            raise _StagedFileCollision(errno.EEXIST, "Windows private stage already exists")
         if (
             purpose is _PrivateOpen.EXISTING_SIDECAR
             and result == _STATUS_OBJECT_NAME_NOT_FOUND
@@ -433,7 +493,52 @@ class _WindowsPrivateFileApi:
                 raise OSError("Windows private coordination file was not opened or created synchronously")
             if purpose is _PrivateOpen.NEW_EMPTY_FILE:
                 raise OSError("Windows private file creation was not exclusive and synchronous")
+            if purpose is _PrivateOpen.NEW_STAGED_FILE:
+                raise OSError("Windows private stage creation was not exclusive and synchronous")
             raise OSError("Windows private session database main file did not open synchronously")
+
+    def _seek_start(self, handle: int) -> None:
+        position = ctypes.c_int64()
+        self._require_success(self._seek(handle, 0, ctypes.byref(position), 0))
+        if position.value != 0:
+            raise OSError("Windows private stage seek did not reach its start")
+
+    def write_and_verify_stage(self, handle: int, payload: bytes) -> str:
+        """Write and verify one newly-created stage on the same owned handle."""
+        self._seek_start(handle)
+        offset = 0
+        while offset < len(payload):
+            chunk = payload[offset:offset + 1024 * 1024]
+            count = ctypes.c_uint32()
+            buffer = ctypes.create_string_buffer(chunk)
+            self._require_success(self._write(handle, buffer, len(chunk), ctypes.byref(count), None))
+            if not 0 < count.value <= len(chunk):
+                raise OSError("Windows private stage write made invalid progress")
+            offset += count.value
+        self._require_success(self._flush(handle))
+        self._seek_start(handle)
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            requested = min(1024 * 1024, len(payload) + 1 - total)
+            buffer = ctypes.create_string_buffer(requested)
+            count = ctypes.c_uint32()
+            self._require_success(self._read(handle, buffer, requested, ctypes.byref(count), None))
+            if count.value > requested:
+                raise OSError("Windows private stage read returned invalid progress")
+            if not count.value:
+                break
+            total += count.value
+            if total > len(payload):
+                raise OSError("Windows private stage readback exceeded expected size")
+            digest.update(buffer.raw[:count.value])
+        size = self.storage._query_as(
+            handle, _FILE_STANDARD_INFO, _FileStandardInfo
+        ).end_of_file
+        result = digest.hexdigest()
+        if total != len(payload) or size != len(payload) or result != hashlib.sha256(payload).hexdigest():
+            raise OSError("Windows private stage readback did not match written bytes")
+        return result
 
 
 @cache
@@ -542,6 +647,69 @@ def _verify_database_directory(
     # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, owner and SYSTEM only.
     api.verify_protected_acl(directory, security, entry_flags=0x03)
     _check_handle(api.storage.info(directory), directory=True, expected=identity)
+
+
+def stage_private_windows_bytes(
+    directory: int, name: str, payload: bytes, *,
+    directory_identity: WindowsStorageIdentity,
+    expected_parent_path: PureWindowsPath,
+) -> WindowsPrivateStagedFile:
+    """Exclusively stage bounded bytes in a caller-owned private namespace.
+
+    The caller establishes the trusted directory, retains its live HANDLE and
+    must not change its effective token or namespace during this operation.
+    This verifies flushed bytes on one newly-created handle, not atomic
+    publication or durable directory metadata. After dispatch, failure can
+    leave a private artifact; this operation never reopens, replaces or
+    deletes a pathname and confers no workspace mutation authority.
+    """
+    if type(payload) is not bytes:
+        raise TypeError("Windows private staging requires immutable bytes")
+    if len(payload) > _MAX_PRIVATE_STAGE_BYTES:
+        raise ValueError(f"Windows private stage exceeds {_MAX_PRIVATE_STAGE_BYTES} bytes")
+    leaf = _storage_leaf_bytes(name)
+    if not expected_parent_path.is_absolute() or len(expected_parent_path.drive) != 2:
+        raise ValueError("Windows private staging requires an absolute local parent path")
+    expected = expected_parent_path / name
+    api = _windows_private_api()
+    effect = _StageOpenEffect()
+    try:
+        with api.private_security() as security:
+            _verify_database_directory(
+                api, directory, directory_identity, expected_parent_path, security
+            )
+            with api.open_staged_relative(directory, leaf, security, effect=effect) as child:
+                _verify_private_child(api, directory, directory_identity, child, security)
+                info = api.storage.info(child)
+                if api.local_ntfs_path(child).parts != expected.parts:
+                    raise OSError("Windows private stage physical name did not match")
+                _verify_database_directory(
+                    api, directory, directory_identity, expected_parent_path, security
+                )
+                digest = api.write_and_verify_stage(child, payload)
+                _check_handle(api.storage.info(child), directory=False, expected=info.identity)
+                api.verify_protected_acl(child, security)
+                if api.local_ntfs_path(child).parts != expected.parts:
+                    raise OSError("Windows private stage physical name changed")
+                _verify_database_directory(
+                    api, directory, directory_identity, expected_parent_path, security
+                )
+                receipt = WindowsPrivateStagedFile(
+                    identity=info.identity, size=len(payload), sha256=digest
+                )
+            return receipt
+    except _StagedFileCollision:
+        raise
+    except Exception as exc:
+        if effect.dispatched:
+            raise WindowsPrivateStagingUncertain(
+                "Windows private staging failed after dispatch; an artifact may remain"
+            ) from exc
+        raise
+    except BaseException as exc:
+        if effect.dispatched:
+            exc.add_note("Windows private staging was interrupted; an artifact may remain.")
+        raise
 
 
 @contextmanager
