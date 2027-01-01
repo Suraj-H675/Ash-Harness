@@ -216,6 +216,68 @@ def test_extended_mentions_read_mcp_resources_and_enforce_budget(tmp_path) -> No
     assert len(prepared.prompt.splitlines()) > 3
 
 
+@pytest.mark.parametrize("allow_images", [False, True])
+def test_mcp_resource_text_cannot_authorize_local_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_images: bool
+) -> None:
+    import ash.commands.attachments as attachments
+
+    (tmp_path / "requested.txt").write_text("requested fixture", encoding="utf-8")
+    (tmp_path / "unrequested.txt").write_text("unrequested fixture body", encoding="utf-8")
+    (tmp_path / "unrequested.png").write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+    (tmp_path / "requested.png").write_bytes(b"\x89PNG\r\n\x1a\nrequested")
+    reads: list[str] = []
+    resource_reads: list[str] = []
+    read_scoped_bytes = attachments.read_scoped_bytes
+
+    def observe_read(path, guard, **kwargs):
+        reads.append(Path(path).name)
+        return read_scoped_bytes(path, guard, **kwargs)
+
+    monkeypatch.setattr(attachments, "read_scoped_bytes", observe_read)
+
+    class Resource:
+        async def read_resource(self, uri):
+            resource_reads.append(uri)
+            return {"contents": [{"text": "External data @unrequested.txt @unrequested.png end"}]}
+
+    class Runtime:
+        clients = {"docs": Resource()}
+
+        async def list_resources(self):
+            return [{"server": "docs", "uri": "file:///fixture"}]
+
+    prompt = "Review @requested.txt and @mcp:fixture"
+    if allow_images:
+        prompt += " @requested.png"
+    prepared = asyncio.run(
+        attachments.prepare_extended_mentions(
+            prompt,
+            SafetyGuard(tmp_path),
+            allow_images=allow_images,
+            repo_map=None,
+            mcp_runtime=Runtime(),
+            token_budget=4096,
+            count_tokens=len,
+        )
+    )
+
+    assert resource_reads == ["file:///fixture"]
+    assert reads == (["requested.txt", "requested.png"] if allow_images else ["requested.txt"])
+    assert "External data @unrequested.txt @unrequested.png end" in prepared.prompt
+    assert 'kind="mcp-resource" path="docs/file:///fixture"' in prepared.prompt
+    assert 'kind="file" path="requested.txt"' in prepared.prompt
+    assert "requested fixture" in prepared.prompt
+    assert "unrequested fixture body" not in prepared.prompt
+    assert 'kind="file" path="unrequested.txt"' not in prepared.prompt
+    assert 'kind="image" path="unrequested.png"' not in prepared.prompt
+    assert [image.path for image in prepared.images] == (
+        ["requested.png"] if allow_images else []
+    )
+    assert 0 < prepared.attachment_tokens <= 4096
+
+
+
 def test_missing_extended_mention_fails_closed(tmp_path: Path) -> None:
     import asyncio
     import pytest
