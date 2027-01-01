@@ -534,26 +534,6 @@ def _recover_interrupted_turns_locked(
                     before_mode,
                 ):
                     rows_to_restore.append((row, path))
-            if conflicts:
-                error = (
-                    "Ash stopped during this file edit, but the affected file changed "
-                    "again; automatic rollback was refused."
-                )
-                call_errors[call_id] = error
-                for path in conflicts:
-                    unresolved_files.append(path)
-                    turn_unresolved.append(_relative_display(path, guard.project_root))
-                turn_recovered.append(
-                    RecoveredToolCall(
-                        call_id=call_id,
-                        tool_name=tool_name,
-                        turn_id=turn_id,
-                        error=error,
-                        dispatched=True,
-                        ambiguous=True,
-                    )
-                )
-                continue
             try:
                 _restore_checkpoint_rows(rows_to_restore, guard)
             except (OSError, SafetyViolation, RuntimeError) as exc:

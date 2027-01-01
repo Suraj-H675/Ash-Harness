@@ -5,15 +5,10 @@ from __future__ import annotations
 from typing import Any, cast
 
 from ash.core.redaction import redact_text, redact_value
-from ash.tools.base import BaseTool, ToolMiddleware, ToolResult
+from ash.tools.base import ToolMiddleware, ToolResult
 
 
 class SecretRedactionMiddleware(ToolMiddleware):
-    async def before_tool(
-        self, tool_name: str, arguments: dict[str, Any], tool: BaseTool
-    ) -> None:
-        return None
-
     async def after_tool(
         self, tool_name: str, arguments: dict[str, Any], result: ToolResult
     ) -> None:
