@@ -16,6 +16,24 @@ from ash.tools.search import GlobFilesTool, ListDirectoryTool, SearchTextArgs, S
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="native Windows path-kind handles")
+async def test_native_search_tools_do_not_use_pathname_stat_fallback(tmp_path, monkeypatch):
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "note.txt").write_text("needle", encoding="utf-8")
+    guard = SafetyGuard(tmp_path)
+    monkeypatch.setattr(
+        "ash.safety.scoped_io._fallback_identity",
+        lambda *a, **kw: pytest.fail("native search path kind must not use pathname fallback"),
+    )
+    listed = await ListDirectoryTool(guard).run()
+    assert listed.success and listed.output == "nested/"
+    globbed = await GlobFilesTool(guard).run(pattern="**/*.txt")
+    assert globbed.success and globbed.output == "nested/note.txt"
+    found = await SearchTextTool(guard).run(pattern="needle", directory_path="nested/note.txt")
+    assert found.success and "nested/note.txt" in found.output and "needle" in found.output
+
+
+@pytest.mark.asyncio
 async def test_list_directory_is_bounded(tmp_path) -> None:
     for index in range(4):
         (tmp_path / f"{index}.txt").write_text(str(index))
@@ -348,14 +366,14 @@ async def test_glob_files_marks_unreadable_file_metadata_incomplete(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "unreadable.py").write_text("content")
-    original = search_module.stat_scoped_path
+    original = search_module.inspect_scoped_path_kind
 
-    def stat_with_denial(path, guard):
+    def kind_with_denial(path, guard):
         if path == tmp_path / "unreadable.py":
             raise PermissionError("unable to stat file")
         return original(path, guard)
 
-    monkeypatch.setattr(search_module, "stat_scoped_path", stat_with_denial)
+    monkeypatch.setattr(search_module, "inspect_scoped_path_kind", kind_with_denial)
     result = await GlobFilesTool(SafetyGuard(tmp_path)).run(pattern="**/*.py")
     assert result.success is True
     assert result.truncated is True

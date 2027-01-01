@@ -10,8 +10,96 @@ import pytest
 from ash.safety.guard import SafetyGuard, SafetyViolation
 from ash.safety.scoped_io import ScopedFileChanged, ScopedIOError, list_scoped_directory, read_scoped_bytes
 from ash.safety.scoped_io import snapshot_scoped_file
+from ash.safety.scoped_io import ScopedPathKind, inspect_scoped_path_kind
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="native Windows NTFS handles")
+
+
+def test_native_path_kind_ordinary_missing_and_sharing_refusal(tmp_path):
+    root = tmp_path / "workspace"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    file = nested / "file.txt"
+    file.write_bytes(b"fixture")
+    guard = SafetyGuard(root)
+    assert inspect_scoped_path_kind(root, guard) is ScopedPathKind.DIRECTORY
+    assert inspect_scoped_path_kind(nested, guard) is ScopedPathKind.DIRECTORY
+    assert inspect_scoped_path_kind(file, guard) is ScopedPathKind.FILE
+    with pytest.raises(FileNotFoundError):
+        inspect_scoped_path_kind(nested / "missing.txt", guard)
+    with file.open("r+b"):
+        with pytest.raises(OSError) as caught:
+            inspect_scoped_path_kind(file, guard)
+        assert not isinstance(caught.value, FileNotFoundError)
+        assert caught.value.winerror == 32
+    assert file.read_bytes() == b"fixture"
+    root.rename(tmp_path / "retired-workspace")
+
+
+def test_native_path_kind_rejects_hardlink(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside")
+    alias = root / "alias.txt"
+    os.link(outside, alias)
+    with pytest.raises(OSError):
+        inspect_scoped_path_kind(alias, SafetyGuard(root))
+    assert outside.read_bytes() == b"outside"
+
+
+def test_native_path_kind_refuses_swapped_root(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "entry").mkdir()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "entry").touch()
+    guard = SafetyGuard(root)
+    original = guard.validate_mutation_path
+
+    def validate_then_swap(path):
+        target = original(path)
+        root.rename(tmp_path / "displaced")
+        replacement.rename(root)
+        return target
+
+    monkeypatch.setattr(guard, "validate_mutation_path", validate_then_swap)
+    with pytest.raises((SafetyViolation, OSError)):
+        inspect_scoped_path_kind("entry", guard)
+    assert (root / "entry").is_file()
+    assert (tmp_path / "displaced" / "entry").is_dir()
+    root.rename(tmp_path / "retired-workspace")
+
+
+def test_native_path_kind_refuses_junction_inserted_after_validation(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    guard = SafetyGuard(root)
+    original = guard.validate_mutation_path
+
+    def validate_then_swap(path):
+        target = original(path)
+        nested.rename(root / "displaced")
+        cmd = Path(os.environ["SYSTEMROOT"]) / "System32" / "cmd.exe"
+        created = subprocess.run(
+            [str(cmd), "/d", "/c", "mklink", "/J", str(nested), str(outside)],
+            capture_output=True, timeout=10, check=False,
+        )
+        assert created.returncode == 0 and nested.is_junction()
+        return target
+
+    monkeypatch.setattr(guard, "validate_mutation_path", validate_then_swap)
+    try:
+        with pytest.raises(OSError):
+            inspect_scoped_path_kind(nested, guard)
+    finally:
+        if nested.is_junction():
+            nested.rmdir()
+    root.rename(tmp_path / "retired-workspace")
 
 
 def test_native_list_root_and_multibatch_nested_without_fallback(tmp_path, monkeypatch):

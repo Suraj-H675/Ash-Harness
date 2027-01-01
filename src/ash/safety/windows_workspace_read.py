@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path, PureWindowsPath
 from collections.abc import Callable, Iterator
+from typing import Literal
 
 from ash.safety.windows_anchored_read import (
     WindowsStorageIdentity,
@@ -485,6 +486,38 @@ def list_windows_workspace_directory(
         entries = api.list_bounded(handle)
         verify_directories()
         return entries
+
+
+def inspect_windows_workspace_kind(
+    root: Path, target: Path, *, root_identity: tuple[int, int] | None,
+) -> Literal["file", "directory"]:
+    """Observe only an ordinary entry kind on held, verified native handles."""
+    parts, expected_root = _workspace_path_parts(root, target, root_identity=root_identity)
+    if not parts:
+        with _workspace_directory_chain(root, parts, expected_root, allow_missing=False) as directory:
+            assert directory is not None
+            _, _, verify_directories = directory
+            verify_directories()
+            return "directory"
+    with _workspace_directory_chain(
+        root, parts[:-1], expected_root, allow_missing=False,
+    ) as directory:
+        assert directory is not None
+        api, parent, verify_directories = directory
+        with api.open_child(parent, parts[-1]) as child:
+            info = api.info(child)
+            _check_handle(info, directory=info.directory)
+            if info.identity.volume_serial_number != expected_root.volume_serial_number:
+                raise OSError("Windows workspace entry crossed a volume boundary")
+            api.verify_path(child, target)
+            if info.directory:
+                api.require_case_insensitive_directory(child)
+            verify_directories()
+            _check_handle(api.info(child), directory=info.directory, expected=info.identity)
+            api.verify_path(child, target)
+            if info.directory:
+                api.require_case_insensitive_directory(child)
+            return "directory" if info.directory else "file"
 
 
 def read_windows_workspace_bytes(

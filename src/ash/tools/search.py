@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import stat
 from collections import deque
 from dataclasses import dataclass
 from time import monotonic
@@ -21,9 +20,10 @@ from ash.repo.ignore import DEFAULT_IGNORED_DIRS
 from ash.repo.path_glob import matches_relative_glob
 from ash.safety.guard import SafetyGuard, SafetyViolation
 from ash.safety.scoped_io import (
+    ScopedPathKind,
+    inspect_scoped_path_kind,
     list_scoped_directory,
     read_scoped_bytes,
-    stat_scoped_path,
 )
 from ash.tools.base import (
     BaseTool,
@@ -196,10 +196,10 @@ def _iter_workspace_paths(
 
 def _is_scoped_directory(path: Path, guard: SafetyGuard) -> bool:
     try:
-        _, metadata = stat_scoped_path(path, guard)
+        kind = inspect_scoped_path_kind(path, guard)
     except (OSError, SafetyViolation):
         return False
-    return stat.S_ISDIR(metadata.st_mode)
+    return kind is ScopedPathKind.DIRECTORY
 
 
 def _matches_workspace_glob(relative_path: str, pattern: str) -> bool:
@@ -392,8 +392,7 @@ class GlobFilesTool(BaseTool):
             if is_directory:
                 continue
             try:
-                _, metadata = stat_scoped_path(path, self.safety_guard)
-                if not stat.S_ISREG(metadata.st_mode):
+                if inspect_scoped_path_kind(path, self.safety_guard) is not ScopedPathKind.FILE:
                     continue
             except (OSError, SafetyViolation):
                 scan_incomplete = True
@@ -527,17 +526,17 @@ class SearchTextTool(BaseTool):
         except SafetyViolation as exc:
             return scoped_path_refusal(exc)
         try:
-            _, metadata = stat_scoped_path(root, self.safety_guard)
+            kind = inspect_scoped_path_kind(root, self.safety_guard)
         except (OSError, SafetyViolation):
             return ToolResult(
                 success=False, output="", error=f"Not a directory or file: {root}"
             )
-        if not (stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
+        if kind not in {ScopedPathKind.DIRECTORY, ScopedPathKind.FILE}:
             return ToolResult(
                 success=False, output="", error=f"Not a directory or file: {root}"
             )
         return await self._python_fallback(
-            root, args, single_file=stat.S_ISREG(metadata.st_mode)
+            root, args, single_file=kind is ScopedPathKind.FILE
         )
 
     @staticmethod

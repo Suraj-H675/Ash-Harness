@@ -11,6 +11,7 @@ import stat
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
@@ -28,6 +29,12 @@ class ScopedFileChanged(ScopedIOError):
 
 class ScopedEffectUncertain(ScopedIOError):
     """An effect was published, but post-publication completion is uncertain."""
+
+
+class ScopedPathKind(Enum):
+    FILE = "file"
+    DIRECTORY = "directory"
+    OTHER = "other"
 
 
 _DestinationCheck = Callable[[str, os.stat_result, os.stat_result | None], None]
@@ -227,6 +234,23 @@ def stat_scoped_path(
     if not _same_snapshot(before, after):
         raise ScopedFileChanged(f"path changed while inspecting: {target}")
     return target, after
+
+
+def inspect_scoped_path_kind(path: str | Path, guard: SafetyGuard) -> ScopedPathKind:
+    """Observe entry kind for discovery, not ownership or mutation authority."""
+    if os.name == "nt":
+        from ash.safety.windows_workspace_read import inspect_windows_workspace_kind
+
+        target = guard.validate_mutation_path(path)
+        return ScopedPathKind(inspect_windows_workspace_kind(
+            guard.project_root, target, root_identity=guard.project_root_identity,
+        ))
+    _, metadata = stat_scoped_path(path, guard)
+    if stat.S_ISDIR(metadata.st_mode):
+        return ScopedPathKind.DIRECTORY
+    if stat.S_ISREG(metadata.st_mode):
+        return ScopedPathKind.FILE
+    return ScopedPathKind.OTHER
 
 
 def list_scoped_directory(
