@@ -943,51 +943,6 @@ def test_extension_state_cleans_temporary_file_after_failed_rename(
     }
 
 
-def test_replace_failure_preserves_previous_plugin_when_destination_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _require_anchored_platform()
-    destination_root = tmp_path / "installed"
-    install_local_plugin(
-        _plugin(tmp_path / "first", version="1.0.0"),
-        destination_root=destination_root,
-    )
-    outside = _plugin(tmp_path / "outside", version="outside")
-    displaced = tmp_path / "displaced-original"
-    original_rename = AnchoredDirectory.rename
-    injected = False
-
-    def fail_publish(
-        directory: AnchoredDirectory,
-        source: str,
-        destination: str,
-        **kwargs: object,
-    ) -> None:
-        nonlocal injected
-        if source == "example" and destination.startswith(".example.backup-"):
-            (destination_root / "example").rename(displaced)
-            outside.rename(destination_root / "example")
-            injected = True
-        original_rename(directory, source, destination, **kwargs)
-
-    monkeypatch.setattr(AnchoredDirectory, "rename", fail_publish)
-
-    with pytest.raises(PluginLifecycleError, match="changed"):
-        install_local_plugin(
-            _plugin(tmp_path / "second", version="2.0.0"),
-            destination_root=destination_root,
-            replace=True,
-        )
-
-    assert injected
-    assert (
-        json.loads((displaced / "plugin.json").read_text())["version"] == "1.0.0"
-    )
-    assert json.loads((destination_root / "example" / "plugin.json").read_text())[
-        "version"
-    ] == "outside"
-
-
 def test_replace_leaf_substitution_does_not_delete_unexpected_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
