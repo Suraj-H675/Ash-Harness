@@ -225,3 +225,103 @@ def test_stage_interruption_preserves_original_and_notes_possible_artifact(
     assert caught.value is interruption
     assert any("artifact may remain" in note for note in caught.value.__notes__)
     assert (directory / "interrupted.bin").read_bytes() == b"partial"
+
+
+def _stage_sqlite_image(private_directory, name: str, *, wal_header: bool = False):
+    import sqlite3
+
+    directory, handle, identity, expected = private_directory
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("PRAGMA user_version = 17")
+        connection.execute("PRAGMA application_id = 1179402561")
+        connection.execute("CREATE TABLE evidence (value TEXT)")
+        connection.execute("INSERT INTO evidence VALUES ('synthetic')")
+        connection.commit()
+        payload = connection.serialize()
+    finally:
+        connection.close()
+    assert payload[:16] == b"SQLite format 3\x00" and payload[18:20] == b"\x01\x01"
+    if wal_header:
+        payload = payload[:18] + b"\x02\x02" + payload[20:]
+    result = private.stage_private_windows_bytes(
+        handle, name, payload,
+        directory_identity=identity, expected_parent_path=expected,
+    )
+    return directory / name, result
+
+
+def test_native_private_sqlite_metadata_uses_actual_readonly_vfs(private_directory, monkeypatch):
+    import sqlite3
+
+    from ash.safety.windows_sqlite_readonly import inspect_private_windows_sqlite
+
+    directory, handle, identity, _ = private_directory
+    file, staged = _stage_sqlite_image(private_directory, "fixture #%.db")
+    original = sqlite3.connect
+    calls = []
+
+    def observe_vfs(database_uri, **kwargs):
+        calls.append(database_uri)
+        assert database_uri.endswith("?mode=ro") and kwargs["uri"] is True
+        # Ordinary write opens must be denied throughout SQLite admission.
+        with pytest.raises(OSError):
+            with file.open("r+b"):
+                pytest.fail("write access granted during read-only database pin")
+        return original(database_uri, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", observe_vfs)
+    observed = inspect_private_windows_sqlite(
+        handle, directory_identity=identity, expected_path=PureWindowsPath(file)
+    )
+    assert observed.identity == staged.identity
+    assert observed.user_version == 17 and observed.application_id == 1179402561
+    assert observed.tables == ("evidence",)
+    assert len(calls) == 1
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256
+
+
+def test_native_private_sqlite_vfs_failure_releases_pin(private_directory, monkeypatch):
+    import sqlite3
+
+    from ash.safety.windows_sqlite_readonly import inspect_private_windows_sqlite
+
+    directory, handle, identity, _ = private_directory
+    file, staged = _stage_sqlite_image(private_directory, "failed.db")
+
+    def fail_open(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic VFS failure")
+
+    monkeypatch.setattr(sqlite3, "connect", fail_open)
+    with pytest.raises(sqlite3.OperationalError, match="synthetic VFS failure"):
+        inspect_private_windows_sqlite(
+            handle, directory_identity=identity, expected_path=PureWindowsPath(file)
+        )
+    with file.open("r+b"):
+        pass
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256
+    assert list(directory.iterdir()) == [file]
+    assert list(directory.iterdir()) == [file]
+    # Connection and its owner pins have been released.
+    with file.open("r+b"):
+        pass
+
+
+@pytest.mark.parametrize("case", ["wal-header", "sidecar"])
+def test_native_private_sqlite_refuses_before_vfs_open(private_directory, monkeypatch, case):
+    import sqlite3
+
+    from ash.safety.windows_sqlite_readonly import inspect_private_windows_sqlite
+
+    directory, handle, identity, _ = private_directory
+    file, staged = _stage_sqlite_image(
+        private_directory, "refused.db", wal_header=case == "wal-header"
+    )
+    if case == "sidecar":
+        (directory / "refused.db-journal").write_bytes(b"synthetic sidecar")
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("VFS must not open"))
+    with pytest.raises(OSError):
+        inspect_private_windows_sqlite(
+            handle, directory_identity=identity, expected_path=PureWindowsPath(file)
+        )
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256

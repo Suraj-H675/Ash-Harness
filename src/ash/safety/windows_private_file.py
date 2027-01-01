@@ -93,6 +93,7 @@ class _PrivateOpen(Enum):
     NEW_STAGED_FILE = auto()
     DATABASE_LOCK = auto()
     EXISTING_DATABASE = auto()
+    EXISTING_READONLY_DATABASE = auto()
     OPEN_OR_CREATE_DATABASE = auto()
     EXISTING_SIDECAR = auto()
 
@@ -377,6 +378,13 @@ class _WindowsPrivateFileApi:
         purpose = _PrivateOpen.OPEN_OR_CREATE_DATABASE if create else _PrivateOpen.EXISTING_DATABASE
         return self._own_relative_private(parent, name, security, purpose=purpose)
 
+    def open_readonly_database_relative(
+        self, parent: int, name: bytes, security: _PrivateSecurity,
+    ) -> AbstractContextManager[int]:
+        return self._own_relative_private(
+            parent, name, security, purpose=_PrivateOpen.EXISTING_READONLY_DATABASE
+        )
+
     def open_database_sidecar_relative(
         self, parent: int, name: bytes, security: _PrivateSecurity,
     ) -> AbstractContextManager[int]:
@@ -448,6 +456,9 @@ class _WindowsPrivateFileApi:
             access, sharing = _FILE_GENERIC_READ | _FILE_WRITE_DATA, 0x01
         elif purpose is _PrivateOpen.EXISTING_DATABASE:
             access, attributes = _FILE_GENERIC_READ, 0
+            disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
+        elif purpose is _PrivateOpen.EXISTING_READONLY_DATABASE:
+            access, sharing, attributes = _FILE_GENERIC_READ, 0x01, 0
             disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
         elif purpose is _PrivateOpen.OPEN_OR_CREATE_DATABASE:
             access, attributes = _FILE_GENERIC_READ, 0
@@ -539,6 +550,22 @@ class _WindowsPrivateFileApi:
         if total != len(payload) or size != len(payload) or result != hashlib.sha256(payload).hexdigest():
             raise OSError("Windows private stage readback did not match written bytes")
         return result
+
+    def read_database_header(self, handle: int) -> bytes:
+        """Read the fixed-size SQLite header from an existing pinned file."""
+        self._seek_start(handle)
+        header = bytearray()
+        while len(header) < 100:
+            remaining = 100 - len(header)
+            buffer = ctypes.create_string_buffer(remaining)
+            count = ctypes.c_uint32()
+            self._require_success(
+                self._read(handle, buffer, remaining, ctypes.byref(count), None)
+            )
+            if not 0 < count.value <= remaining:
+                raise OSError("Windows private database header is incomplete")
+            header.extend(buffer.raw[:count.value])
+        return bytes(header)
 
 
 @cache
@@ -715,7 +742,7 @@ def stage_private_windows_bytes(
 @contextmanager
 def pin_private_windows_database_main(
     directory: int, *, directory_identity: WindowsStorageIdentity,
-    expected_path: PureWindowsPath, create: bool = False,
+    expected_path: PureWindowsPath, create: bool = False, read_only: bool = False,
 ) -> Iterator[WindowsPinnedDatabaseFile]:
     """Pin a private main file under a caller-held local database directory.
 
@@ -725,16 +752,24 @@ def pin_private_windows_database_main(
     Opt-in creation can leave a new private empty entry if verification
     fails; the helper does not clean up by path. A held identity does not
     pin contents. This neither opens SQLite nor qualifies its sidecars.
+    Read-only qualification refuses ordinary write sharing and creation;
+    the default remains compatible with a separately coordinated SQLite writer.
     """
 
     drive = expected_path.drive
     if not expected_path.is_absolute() or len(drive) != 2 or drive[1] != ":":
         raise ValueError("Windows session database main file requires an absolute local path")
+    if create and read_only:
+        raise ValueError("Windows read-only database pin cannot create a file")
     leaf = _storage_leaf_bytes(expected_path.name)
     api = _windows_private_api()
     with api.private_security() as security:
         _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
-        with api.open_database_relative(directory, leaf, security, create=create) as handle:
+        scope = (
+            api.open_readonly_database_relative(directory, leaf, security)
+            if read_only else api.open_database_relative(directory, leaf, security, create=create)
+        )
+        with scope as handle:
             identity = _verify_database_main_handle(api, directory_identity, handle, expected_path, security)
             standard = api.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo)
             if standard.end_of_file < 0:
@@ -774,6 +809,17 @@ def inspect_private_windows_database_sidecars(
     VFS variants, SQLite's own future creations, or hostile same-owner races.
     No sidecar is created, removed, altered, or held open after inspection.
     """
+    return _inspect_private_windows_database_sidecars(
+        directory, directory_identity=directory_identity,
+        database=database, expected_path=expected_path,
+    )
+
+
+def _inspect_private_windows_database_sidecars(
+    directory: int, *, directory_identity: WindowsStorageIdentity,
+    database: WindowsPinnedDatabaseFile, expected_path: PureWindowsPath,
+) -> tuple[str, ...]:
+    """Internal observations used under either caller-owned private contract."""
 
     suffixes = ("-journal", "-wal", "-shm")
     names = tuple((suffix, expected_path.with_name(expected_path.name + suffix)) for suffix in suffixes)
