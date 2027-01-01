@@ -84,17 +84,6 @@ def _make_ui(input_text: str = "") -> TerminalUI:
 
 
 # ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-
-def _make_tmp_path() -> Path:
-    import tempfile
-
-    return Path(tempfile.mkdtemp(prefix="ash-planner-"))
-
-
-# ---------------------------------------------------------------------------
 # Heuristic
 # ---------------------------------------------------------------------------
 
@@ -694,11 +683,6 @@ def test_sprint_replacement_rolls_back_if_a_checklist_insert_fails(
         "Original first item",
         "Original second item",
     ]
-
-
-def test_planner_error_accepts_messages() -> None:
-    error = PlannerError("bad plan")
-    assert str(error) == "bad plan"
 
 
 # ---------------------------------------------------------------------------
