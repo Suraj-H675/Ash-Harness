@@ -281,6 +281,96 @@ def test_native_private_sqlite_metadata_uses_actual_readonly_vfs(private_directo
     assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256
 
 
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_native_coordinated_sqlite_holds_real_lock_through_vfs_close(
+    private_directory, monkeypatch, fail_close,
+):
+    import sqlite3
+
+    from ash.core.windows_session_coordination import (
+        WindowsSessionCoordinationDirectory,
+        inspect_coordinated_private_windows_sqlite,
+    )
+    from ash.safety.session_file_lock import _try_windows_handle_lock
+
+    directory, handle, identity, _ = private_directory
+    file, staged = _stage_sqlite_image(private_directory, "coordinated.db")
+    lock_name = f".{file.name}.ash-lock"
+    owner = WindowsSessionCoordinationDirectory(handle, identity)
+    original = sqlite3.connect
+    observed = []
+
+    def assert_busy(phase):
+        with private.open_private_windows_database_lock(
+            handle, lock_name, directory_identity=identity,
+        ) as contender:
+            release = _try_windows_handle_lock(contender, exclusive=True)
+            if release is not None:
+                release()
+                pytest.fail("independent HANDLE acquired a live coordination lease")
+        observed.append(phase)
+
+    class ObservedConnection(sqlite3.Connection):
+        def close(self):
+            assert_busy("before-close")
+            super().close()
+            assert_busy("after-close")
+            if fail_close:
+                raise OSError("synthetic error after actual connection close")
+
+    def observe_vfs(database_uri, **kwargs):
+        assert_busy("connect")
+        return original(database_uri, factory=ObservedConnection, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", observe_vfs)
+    if fail_close:
+        with pytest.raises(OSError, match="synthetic error after actual connection close"):
+            inspect_coordinated_private_windows_sqlite(owner, expected_path=PureWindowsPath(file))
+    else:
+        result = inspect_coordinated_private_windows_sqlite(owner, expected_path=PureWindowsPath(file))
+        assert result.identity == staged.identity and result.tables == ("evidence",)
+    assert observed == ["connect", "before-close", "after-close"]
+    with private.open_private_windows_database_lock(
+        handle, lock_name, directory_identity=identity,
+    ) as contender:
+        release = _try_windows_handle_lock(contender, exclusive=True)
+        assert release is not None
+        release()
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256
+    assert {entry.name for entry in directory.iterdir()} == {file.name, lock_name}
+
+
+def test_native_coordinated_sqlite_refuses_busy_lease_before_vfs(private_directory, monkeypatch):
+    import errno
+    import sqlite3
+
+    from ash.core.windows_session_coordination import (
+        WindowsSessionCoordinationDirectory,
+        inspect_coordinated_private_windows_sqlite,
+    )
+    from ash.safety import session_file_lock
+
+    directory, handle, identity, _ = private_directory
+    file, staged = _stage_sqlite_image(private_directory, "busy.db")
+    lock_name = f".{file.name}.ash-lock"
+    owner = WindowsSessionCoordinationDirectory(handle, identity)
+    monkeypatch.setattr(session_file_lock, "_WINDOWS_COORDINATION_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("VFS must not open"))
+    with private.open_private_windows_database_lock(
+        handle, lock_name, directory_identity=identity,
+    ) as contender:
+        release = session_file_lock._try_windows_handle_lock(contender, exclusive=True)
+        assert release is not None
+        try:
+            with pytest.raises(OSError) as caught:
+                inspect_coordinated_private_windows_sqlite(owner, expected_path=PureWindowsPath(file))
+            assert caught.value.errno == errno.ETIMEDOUT
+        finally:
+            release()
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256
+    assert {entry.name for entry in directory.iterdir()} == {file.name, lock_name}
+
+
 def test_native_private_sqlite_vfs_failure_releases_pin(private_directory, monkeypatch):
     import sqlite3
 

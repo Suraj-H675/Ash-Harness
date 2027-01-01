@@ -17,6 +17,10 @@ from ash.safety.windows_private_file import (
     open_private_windows_database_lock,
     verify_private_windows_database_directory,
 )
+from ash.safety.windows_sqlite_readonly import (
+    WindowsPrivateSQLiteInspection,
+    inspect_private_windows_sqlite,
+)
 
 
 @dataclass(frozen=True)
@@ -102,3 +106,34 @@ class WindowsSessionFileLease:
     def close(self) -> None:
         if self._active:
             self._scope.__exit__(None, None, None)
+
+
+def inspect_coordinated_private_windows_sqlite(
+    directory: WindowsSessionCoordinationDirectory, *,
+    expected_path: PureWindowsPath,
+) -> WindowsPrivateSQLiteInspection:
+    """Qualify an isolated read-only image under the existing exclusive lease.
+
+    The caller retains the trusted private directory for the entire call.
+    The persistent private coordination lock file may be created; the lease
+    excludes cooperating users only, not unrelated same-owner namespace users.
+    This is not writable SQLite, WAL, or SessionStore admission.
+    """
+    lease = WindowsSessionFileLease(str(expected_path), directory, exclusive=True)
+    primary: BaseException | None = None
+    try:
+        lease.acquire()
+        return inspect_private_windows_sqlite(
+            directory.handle, directory_identity=directory.identity,
+            expected_path=expected_path,
+        )
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            lease.close()
+        except BaseException:
+            if primary is None:
+                raise
+            primary.add_note("Closing Windows SQLite coordination lease also failed.")
