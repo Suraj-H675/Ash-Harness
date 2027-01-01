@@ -4192,11 +4192,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return 0 if verification.requested_checks_passed else 1
 
     if args.command == "doctor":
-        from ash.commands.doctor import render_doctor, run_doctor
+        from ash.commands.doctor import render_doctor, run_doctor, run_platform_doctor
 
-        checks = asyncio.run(
-            run_doctor(connect=args.connect, db_directory=args.db_directory)
-        )
+        if args.platform_only:
+            checks = run_platform_doctor()
+        else:
+            checks = asyncio.run(
+                run_doctor(connect=args.connect, db_directory=args.db_directory)
+            )
         print(render_doctor(checks, json_output=args.json_output))
         return 1 if any(check.status == "fail" for check in checks) else 0
 

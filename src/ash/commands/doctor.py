@@ -631,11 +631,9 @@ async def _check_connectivity(config: AshConfig) -> DoctorCheck:
     )
 
 
-async def run_doctor(
-    *, connect: bool = False, db_directory: Path | None = None
-) -> list[DoctorCheck]:
+def _platform_runtime_checks() -> list[DoctorCheck]:
     platform_error = platform_support_error()
-    checks: list[DoctorCheck] = [
+    return [
         DoctorCheck(
             "platform",
             "fail" if platform_error else "pass",
@@ -657,6 +655,33 @@ async def run_doctor(
             ),
         )
     ]
+
+
+
+def run_platform_doctor() -> list[DoctorCheck]:
+    """Diagnose host capabilities without configuration or runtime construction."""
+    from ash.safety.anchored_fs import supports_anchored_mutation
+
+    checks = _platform_runtime_checks()
+    anchored = supports_anchored_mutation()
+    checks.append(
+        DoctorCheck(
+            "anchored-filesystem",
+            "pass" if anchored else "fail",
+            (
+                "Descriptor-anchored mutation primitives available"
+                if anchored else "Descriptor-anchored mutation primitives unavailable"
+            ),
+            "" if anchored else "A verified native filesystem backend is required.",
+        )
+    )
+    return checks
+
+
+async def run_doctor(
+    *, connect: bool = False, db_directory: Path | None = None
+) -> list[DoctorCheck]:
+    checks = _platform_runtime_checks()
     try:
         if db_directory is None:
             config = AshConfig.load()

@@ -67,6 +67,51 @@ def test_doctor_checks_the_selected_database_directory(
         assert "Cannot validate automation database" in checks["automation"]["message"]
 
 
+@pytest.mark.parametrize("blocked", [True, False])
+def test_platform_only_doctor_does_not_load_configuration(
+    monkeypatch, capsys, blocked: bool
+) -> None:
+    from ash.cli import main
+
+    monkeypatch.setattr(
+        "ash.commands.doctor.platform_support_error",
+        lambda: "Native Windows runtime blocked" if blocked else None,
+    )
+    monkeypatch.setattr(
+        "ash.commands.doctor.AshConfig.load",
+        lambda **kwargs: pytest.fail("platform diagnostics must not load configuration"),
+    )
+    monkeypatch.setattr(
+        "ash.safety.anchored_fs.supports_anchored_mutation", lambda: not blocked
+    )
+
+    assert main(["doctor", "--platform-only", "--json"]) == int(blocked)
+    captured = capsys.readouterr()
+    assert not captured.err
+    payload = json.loads(captured.out)
+    assert payload["schema_version"] == 1
+    assert payload["ok"] is not blocked
+    checks = {check["name"]: check for check in payload["checks"]}
+    assert set(checks) == {"platform", "runtime", "anchored-filesystem"}
+    expected = "fail" if blocked else "pass"
+    assert checks["platform"]["status"] == expected
+    assert checks["runtime"]["status"] == "pass"
+    assert checks["anchored-filesystem"]["status"] == expected
+
+
+def test_platform_only_doctor_rejects_connect(monkeypatch, capsys) -> None:
+    from ash.cli import main
+
+    monkeypatch.setattr(
+        "ash.commands.doctor.AshConfig.load",
+        lambda **kwargs: pytest.fail("conflicting diagnostics must not load configuration"),
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["doctor", "--platform-only", "--connect"])
+    assert exc.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
 def test_render_doctor_json_has_stable_schema() -> None:
     rendered = render_doctor([DoctorCheck("config", "pass", "valid")], json_output=True)
     payload = json.loads(rendered)

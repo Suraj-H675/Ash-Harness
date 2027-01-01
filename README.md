@@ -98,6 +98,7 @@ endpoints, and the complete catalog remain explicit choices.
 Setup saves configuration but deliberately does **not** make a hidden billable
 model request. After setup:
 
+    ash doctor --platform-only  # host capabilities only; no configuration or provider probing
     ash doctor --connect   # non-billable route/catalog connectivity check
     ash providers test     # one bounded real model completion
     ash                    # start the interactive coding session

@@ -18,14 +18,14 @@ def test_linux_and_macos_are_supported() -> None:
     assert platform_support_error("darwin") is None
 
 
-def test_native_windows_reports_experimental_wsl2_option() -> None:
+def test_native_windows_reports_actionable_native_diagnostics() -> None:
     message = platform_support_error("win32")
 
     assert message is not None
     assert "Native Windows" in message
-    assert "WSL2" in message
-    assert "experimental" in message
-    assert "not-yet-verified" in message
+    assert "ash doctor --platform-only" in message
+    assert "descriptor-anchored filesystem mutation" in message
+    assert "WSL2" not in message
     assert native_platform_supported("win32") is False
 
 
@@ -38,7 +38,7 @@ def test_other_native_platforms_fail_with_supported_platforms() -> None:
 
 
 def test_require_supported_native_platform_raises_actionable_error() -> None:
-    with pytest.raises(UnsupportedPlatformError, match="WSL2"):
+    with pytest.raises(UnsupportedPlatformError, match="ash doctor --platform-only"):
         require_supported_native_platform("win32")
 
 

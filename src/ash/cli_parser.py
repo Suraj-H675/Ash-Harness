@@ -696,10 +696,16 @@ def configure_parser(parser: argparse.ArgumentParser, version: str) -> None:
         "doctor", help="Diagnose local setup and runtime dependencies"
     )
     doctor_parser.add_argument("--json", action="store_true", dest="json_output")
-    doctor_parser.add_argument(
+    doctor_mode = doctor_parser.add_mutually_exclusive_group()
+    doctor_mode.add_argument(
         "--connect",
         action="store_true",
         help="Also probe the configured local or API endpoint",
+    )
+    doctor_mode.add_argument(
+        "--platform-only",
+        action="store_true",
+        help="Check host capabilities without loading configuration or contacting a provider",
     )
     sandbox_parser = subparsers.add_parser(
         "sandbox", help="Inspect sandbox enforcement or build the baseline image"
