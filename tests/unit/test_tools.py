@@ -773,7 +773,7 @@ async def test_read_file_returns_numbered_line_slice(
     guard: SafetyGuard,
 ) -> None:
     target = project_root / "notes.txt"
-    target.write_text("one\ntwo\nthree\n", encoding="utf-8")
+    target.write_bytes(b"one\ntwo\nthree\n")
 
     result = await ReadFileTool(guard).run(
         file_path="notes.txt",

@@ -59,6 +59,22 @@ def read_scoped_bytes(
     if max_bytes is not None and max_bytes < 0:
         raise ValueError("max_bytes cannot be negative")
     target = guard.validate_mutation_path(path)
+    if os.name == "nt":
+        from ash.safety.windows_workspace_read import (
+            WindowsWorkspaceReadChangedError,
+            WindowsWorkspaceReadLimitError,
+            read_windows_workspace_bytes,
+        )
+
+        try:
+            return target, read_windows_workspace_bytes(
+                guard.project_root, target,
+                root_identity=guard.project_root_identity, max_bytes=max_bytes,
+            )
+        except WindowsWorkspaceReadLimitError as exc:
+            raise ScopedIOError(str(exc)) from exc
+        except WindowsWorkspaceReadChangedError as exc:
+            raise ScopedFileChanged(str(exc)) from exc
     if _supports_anchored_io():
         with _open_parent(target, guard, create=False) as (parent_fd, name):
             flags = os.O_RDONLY | _flag("O_CLOEXEC") | _flag("O_NOFOLLOW")
