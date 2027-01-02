@@ -1171,6 +1171,97 @@ def test_stage_private_bytes_creates_verified_exact_content(private_directory):
     assert actual.read_bytes() == payload
 
 
+@pytest.mark.parametrize("case", ["success", "collision", "uncertain", "already-exists"])
+def test_supervised_private_create_no_replace(private_directory, monkeypatch, case):
+    from concurrent.futures import Future
+    import hashlib
+    import sys
+    import threading
+
+    from ash.safety import windows_private_publication as publication
+    from ash.sandbox.windows_job_process import WindowsJobObservation
+    from ash.core.windows_session_list_cli import _wait_for_supervisor
+
+    directory, handle, identity, expected = private_directory
+    leaf = "module.py"
+    target = directory / leaf
+    payload = b"def answer():\n    return 42\n"
+    foreign = b"foreign bytes must never be replaced"
+    launch = publication._launch_publication_worker
+    calls = []
+    collision_before = []
+
+    def dispatch(stage, **kwargs):
+        calls.append(stage)
+        if case == "collision":
+            with target.open("xb") as file:
+                file.write(foreign)
+            api = private._windows_private_api()
+            collision_before.append((
+                api.local_ntfs_path(stage), api.storage.info(stage).identity.file_id,
+                api.read_bounded_file_digest(stage, len(payload)),
+                target.stat().st_ino, hashlib.sha256(target.read_bytes()).hexdigest(),
+            ))
+        if case == "uncertain":
+            return WindowsJobObservation(4, True, 0)
+        return launch(stage, **kwargs)
+
+    monkeypatch.setattr(publication, "_launch_publication_worker", dispatch)
+    if case == "already-exists":
+        target.write_bytes(foreign)
+    cancel, uncertainty, completion = threading.Event(), threading.Event(), threading.Event()
+    future = Future()
+    digest = hashlib.sha256(Path(sys._base_executable).resolve(strict=True).read_bytes()).hexdigest()
+
+    def supervise():
+        try:
+            result = publication.qualify_supervised_private_windows_create(
+                handle, directory_identity=identity, expected_parent=expected, leaf=leaf, payload=payload,
+                expected_base_sha256=digest, cancel=cancel, uncertainty=uncertainty,
+            )
+            future.set_result(result)
+        except BaseException as exc:
+            future.set_exception(exc)
+        finally:
+            completion.set()
+
+    owner = threading.Thread(target=supervise, daemon=False)
+    owner.start()
+    try:
+        if case == "success":
+            receipt = future.result(timeout=30)
+            assert target.read_bytes() == payload
+            assert receipt.sha256 == hashlib.sha256(payload).hexdigest()
+            assert receipt.identity.file_id == target.stat().st_ino.to_bytes(16, "little")
+            assert list(directory.iterdir()) == [target] and len(calls) == 1
+        elif case in {"collision", "already-exists"}:
+            errors = (FileExistsError, publication.WindowsPublicationUncertain) if case == "collision" else FileExistsError
+            with pytest.raises(errors):
+                future.result(timeout=30)
+            assert target.read_bytes() == foreign
+            stages = list(directory.glob(".ash-stage-*"))
+            if case == "collision":
+                assert len(stages) == 1 and stages[0].read_bytes() == payload and len(calls) == 1
+                assert len(collision_before) == 1
+                stage_path, stage_id, stage_digest, foreign_id, foreign_digest = collision_before[0]
+                assert PureWindowsPath(stages[0]) == stage_path
+                assert stages[0].stat().st_ino.to_bytes(16, "little") == stage_id
+                assert hashlib.sha256(stages[0].read_bytes()).hexdigest() == stage_digest == hashlib.sha256(payload).hexdigest()
+                assert target.stat().st_ino == foreign_id
+                assert hashlib.sha256(target.read_bytes()).hexdigest() == foreign_digest == hashlib.sha256(foreign).hexdigest()
+            else:
+                assert not stages and not calls
+        else:
+            with pytest.raises(publication.WindowsPublicationUncertain):
+                future.result(timeout=30)
+            stages = list(directory.glob(".ash-stage-*"))
+            assert not target.exists() and len(stages) == 1 and stages[0].read_bytes() == payload and len(calls) == 1
+    finally:
+        cancel.set()
+        # Never tear down the fixture while native child custody is uncertain.
+        _wait_for_supervisor(completion, cancel, uncertainty, lambda: None)
+
+
 def test_stage_private_bytes_preflight_has_no_effect(private_directory):
     directory, handle, identity, expected = private_directory
     with pytest.raises(ValueError, match="exceeds"):

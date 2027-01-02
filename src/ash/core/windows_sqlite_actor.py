@@ -264,7 +264,7 @@ def _observe_retained_startup(startup: job._OwnedJobStartup) -> job.WindowsJobOb
 
 def _settle_retained_startup(
     startup: job._OwnedJobStartup, *, graceful: bool,
-    uncertainty: threading.Event, timeout: float,
+    uncertainty: threading.Event, timeout: float, cancel: threading.Event | None = None,
 ) -> job.WindowsJobObservation:
     """Stay on the dedicated owner thread until actual terminal observation.
 
@@ -280,7 +280,13 @@ def _settle_retained_startup(
                 return observed
         except BaseException:
             uncertainty.set()
-        if not requested and (not graceful or time.monotonic() >= deadline):
+        try:
+            cancelled = cancel is not None and cancel.is_set()
+        except BaseException:
+            cancelled = True
+        if cancelled:
+            uncertainty.set()
+        if not requested and (not graceful or cancelled or time.monotonic() >= deadline):
             requested = True
             try:
                 if startup.owner is not None:

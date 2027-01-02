@@ -261,11 +261,35 @@ class _WindowsJobApi:
             raise WindowsJobError(f"Windows {role} did not obtain an inheritable pipe {endpoint}")
         return handle
 
+    @contextmanager
+    def own_publication_stage(self, original: int) -> Iterator[int]:
+        """Inherit only a reduced reference to one already-open stage object."""
+        if not _valid_handle(original) or self._file_type(original) != 1:
+            raise WindowsJobError("Windows publication requires an owned disk handle")
+        copied = _HANDLE()
+        own_process = self._process()
+        with ExitStack() as owned:
+            def close_slot() -> None:
+                if _valid_handle(copied.value):
+                    self.close(copied.value)
+
+            owned.callback(close_slot)
+            # DELETE, SYNCHRONIZE and READ_ATTRIBUTES, never write-data access.
+            _require(self._duplicate(own_process, original, own_process, c.byref(copied),
+                                     0x110080, True, 0), "publication stage duplication")
+            if not _valid_handle(copied.value):
+                raise WindowsJobError("Windows publication returned an invalid stage reference")
+            flags = _DWORD()
+            _require(self._handle_information(copied.value, c.byref(flags)), "publication stage verification")
+            if flags.value & 1 != 1 or self._file_type(copied.value) != 1:
+                raise WindowsJobError("Windows publication stage is not inheritable disk storage")
+            yield copied.value
+
     def create_suspended(
         self, job: int, executable: str, command_line: str, cwd: str, environment: str,
         process: _ProcessInformation,
         writers: tuple[int, int] | None = None,
-        *, reader: int | None = None,
+        *, reader: int | None = None, publication_stage: int | None = None,
     ) -> None:
         # The caller owns the output structure before this call; even teardown
         # failure after CreateProcess cannot hide the suspended child handles.
@@ -285,7 +309,15 @@ class _WindowsJobApi:
             attributes = c.create_string_buffer(size.value)
             _require(self._init_attributes(attributes, 2, 0, c.byref(size)), "startup attribute initialization")
             owned.callback(self._delete_attributes, attributes)
-            inherited = (incoming, output) if writers is None else (incoming, output, error)
+            inherited: tuple[int, ...] = (incoming, output) if writers is None else (incoming, output, error)
+            if publication_stage is not None:
+                flags = _DWORD()
+                if publication_stage in inherited or not _valid_handle(publication_stage):
+                    raise WindowsJobError("Windows publication stage aliases a standard stream")
+                _require(self._handle_information(publication_stage, c.byref(flags)), "publication inherited handle verification")
+                if flags.value & 1 != 1 or self._file_type(publication_stage) != 1:
+                    raise WindowsJobError("Windows publication requires an inheritable stage handle")
+                inherited += (publication_stage,)
             jobs, handles = (_HANDLE * 1)(job), (_HANDLE * len(inherited))(*inherited)
             _require(self._update_attribute(
                 attributes, 0, _JOB_LIST, jobs, c.sizeof(jobs), None, None,
@@ -641,14 +673,23 @@ class _OwnedJobStartup:
 
     def start(
         self, output: _OutputPipes | None = None, *, reader: int | None = None,
+        publication_stage: int | None = None,
     ) -> WindowsOwnedJobProcess:
         if output is None:
             if reader is not None:
                 raise ValueError("Windows duplex launch requires owned output pipes")
-            self.api.create_suspended(
-                self.job, self.executable, self.command, self.cwd, self.environment, self.process,
-            )
+            if publication_stage is None:
+                self.api.create_suspended(
+                    self.job, self.executable, self.command, self.cwd, self.environment, self.process,
+                )
+            else:
+                self.api.create_suspended(
+                    self.job, self.executable, self.command, self.cwd, self.environment, self.process,
+                    publication_stage=publication_stage,
+                )
         else:
+            if publication_stage is not None:
+                raise ValueError("Windows publication launch uses only its owned stage and null streams")
             with output.open_writers() as writers:
                 if reader is None:
                     self.api.create_suspended(

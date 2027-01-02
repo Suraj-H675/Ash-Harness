@@ -43,6 +43,7 @@ _FILE_CREATE = 2
 _FILE_OPEN_IF = 3
 _FILE_METADATA_READ = 0x120080
 _FILE_GENERIC_READ = 0x120089
+_DELETE = 0x00010000
 _FILE_WRITE_DATA = 0x02
 _MAX_PRIVATE_STAGE_BYTES = 16 * 1024 * 1024
 _STATUS_OBJECT_NAME_NOT_FOUND = ctypes.c_int32(0xC0000034).value
@@ -117,6 +118,7 @@ class _StageOpenEffect:
 class _PrivateOpen(Enum):
     NEW_EMPTY_FILE = auto()
     NEW_STAGED_FILE = auto()
+    NEW_PUBLICATION_STAGE = auto()
     DATABASE_LOCK = auto()
     EXISTING_DATABASE_LOCK = auto()
     EXISTING_DATABASE = auto()
@@ -408,6 +410,14 @@ class _WindowsPrivateFileApi:
             parent, name, security, purpose=_PrivateOpen.NEW_STAGED_FILE, effect=effect
         )
 
+    def open_publication_stage_relative(
+        self, parent: int, name: bytes, security: _PrivateSecurity,
+        *, effect: _StageOpenEffect,
+    ) -> AbstractContextManager[int]:
+        return self._own_relative_private(
+            parent, name, security, purpose=_PrivateOpen.NEW_PUBLICATION_STAGE, effect=effect
+        )
+
     def open_database_relative(
         self, parent: int, name: bytes, security: _PrivateSecurity, *, create: bool,
     ) -> AbstractContextManager[int]:
@@ -498,10 +508,12 @@ class _WindowsPrivateFileApi:
         elif purpose is _PrivateOpen.EXISTING_DATABASE_LOCK:
             access, sharing, attributes = _FILE_GENERIC_READ, 0x01, 0
             disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
-        elif purpose is _PrivateOpen.NEW_STAGED_FILE:
+        elif purpose in {_PrivateOpen.NEW_STAGED_FILE, _PrivateOpen.NEW_PUBLICATION_STAGE}:
             if effect is None:
                 raise ValueError("private staging requires effect tracking")
             access, sharing = _FILE_GENERIC_READ | _FILE_WRITE_DATA, 0x01
+            if purpose is _PrivateOpen.NEW_PUBLICATION_STAGE:
+                access |= _DELETE
         elif purpose is _PrivateOpen.EXISTING_DATABASE:
             access, attributes = _FILE_GENERIC_READ, 0
             disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
@@ -541,7 +553,7 @@ class _WindowsPrivateFileApi:
         if purpose is _PrivateOpen.NEW_EMPTY_FILE and result == _STATUS_OBJECT_NAME_COLLISION:
             raise FileExistsError(errno.EEXIST, "Windows private file already exists")
         if (
-            purpose is _PrivateOpen.NEW_STAGED_FILE
+            purpose in {_PrivateOpen.NEW_STAGED_FILE, _PrivateOpen.NEW_PUBLICATION_STAGE}
             and result == _STATUS_OBJECT_NAME_COLLISION
             and handle.value is None
         ):
@@ -858,6 +870,24 @@ def open_private_windows_directory(
         raise
 
 
+def _prepare_verified_private_stage(
+    api: _WindowsPrivateFileApi, directory: int, directory_identity: WindowsStorageIdentity,
+    child: int, security: _PrivateSecurity, expected: PureWindowsPath, payload: bytes,
+) -> WindowsPrivateStagedFile:
+    _verify_private_child(api, directory, directory_identity, child, security)
+    info = api.storage.info(child)
+    if api.local_ntfs_path(child).parts != expected.parts:
+        raise OSError("Windows private stage physical name did not match")
+    _verify_database_directory(api, directory, directory_identity, expected.parent, security)
+    digest = api.write_and_verify_stage(child, payload)
+    _check_handle(api.storage.info(child), directory=False, expected=info.identity)
+    api.verify_protected_acl(child, security)
+    if api.local_ntfs_path(child).parts != expected.parts:
+        raise OSError("Windows private stage physical name changed")
+    _verify_database_directory(api, directory, directory_identity, expected.parent, security)
+    return WindowsPrivateStagedFile(identity=info.identity, size=len(payload), sha256=digest)
+
+
 def stage_private_windows_bytes(
     directory: int, name: str, payload: bytes, *,
     directory_identity: WindowsStorageIdentity,
@@ -888,24 +918,7 @@ def stage_private_windows_bytes(
                 api, directory, directory_identity, expected_parent_path, security
             )
             with api.open_staged_relative(directory, leaf, security, effect=effect) as child:
-                _verify_private_child(api, directory, directory_identity, child, security)
-                info = api.storage.info(child)
-                if api.local_ntfs_path(child).parts != expected.parts:
-                    raise OSError("Windows private stage physical name did not match")
-                _verify_database_directory(
-                    api, directory, directory_identity, expected_parent_path, security
-                )
-                digest = api.write_and_verify_stage(child, payload)
-                _check_handle(api.storage.info(child), directory=False, expected=info.identity)
-                api.verify_protected_acl(child, security)
-                if api.local_ntfs_path(child).parts != expected.parts:
-                    raise OSError("Windows private stage physical name changed")
-                _verify_database_directory(
-                    api, directory, directory_identity, expected_parent_path, security
-                )
-                receipt = WindowsPrivateStagedFile(
-                    identity=info.identity, size=len(payload), sha256=digest
-                )
+                receipt = _prepare_verified_private_stage(api, directory, directory_identity, child, security, expected, payload)
             return receipt
     except _StagedFileCollision:
         raise
@@ -918,6 +931,52 @@ def stage_private_windows_bytes(
     except BaseException as exc:
         if effect.dispatched:
             exc.add_note("Windows private staging was interrupted; an artifact may remain.")
+        raise
+
+
+@contextmanager
+def _open_private_windows_publication_stage(
+    directory: int, name: str, payload: bytes, *, directory_identity: WindowsStorageIdentity,
+    expected_parent_path: PureWindowsPath,
+) -> Iterator[tuple[int, WindowsPrivateStagedFile]]:
+    """Borrow one verified stage with DELETE access for a supervised rename.
+
+    Only a caller-owned strict private namespace may use this capability.
+    The caller must retain the owner scope until the child is terminal and
+    reconcile the same HANDLE with the final name before reporting success.
+    This helper never publishes, deletes, retries or cleans up a stage.
+    """
+    if type(payload) is not bytes:
+        raise TypeError("Windows private staging requires immutable bytes")
+    if len(payload) > _MAX_PRIVATE_STAGE_BYTES:
+        raise ValueError(f"Windows private stage exceeds {_MAX_PRIVATE_STAGE_BYTES} bytes")
+    leaf = _storage_leaf_bytes(name)
+    if not expected_parent_path.is_absolute() or len(expected_parent_path.drive) != 2:
+        raise ValueError("Windows private staging requires an absolute local parent path")
+    api = _windows_private_api()
+    effect = _StageOpenEffect()
+    body_raised = False
+    try:
+        with api.private_security() as security:
+            _verify_database_directory(api, directory, directory_identity, expected_parent_path, security)
+            with api.open_publication_stage_relative(directory, leaf, security, effect=effect) as child:
+                receipt = _prepare_verified_private_stage(
+                    api, directory, directory_identity, child, security, expected_parent_path / name, payload,
+                )
+                try:
+                    yield child, receipt
+                except BaseException:
+                    body_raised = True
+                    raise
+    except _StagedFileCollision:
+        raise
+    except Exception as exc:
+        if effect.dispatched and not body_raised:
+            raise WindowsPrivateStagingUncertain("Windows publication stage failed; an artifact may remain") from exc
+        raise
+    except BaseException as exc:
+        if effect.dispatched and not body_raised:
+            exc.add_note("Windows publication stage was interrupted; an artifact may remain.")
         raise
 
 
