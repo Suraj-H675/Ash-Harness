@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from ash.core import windows_sqlite_wire as wire, windows_sqlite_worker
+from ash.core.installed_worker_provenance import InstalledWheelQualification, verify_installed_worker_manifest
 from ash.core.windows_session_coordination import (
     WindowsSessionCoordinationDirectory, WindowsSessionFileLease,
 )
@@ -49,6 +50,10 @@ _SESSION_WORKER_SOURCES = _WORKER_SOURCES + (
     "ash/core/windows_session_record_worker.py", "ash/core/windows_session_record_wire.py",
     "ash/core/session_record.py", "ash/sqlite_utils.py", "ash/safety/anchored_fs.py",
 )
+_HISTORY_WORKER_SOURCES = _SESSION_WORKER_SOURCES + (
+    "ash/core/session_history.py", "ash/core/windows_session_history_wire.py",
+    "ash/core/windows_session_history_worker.py",
+)
 _WORKER_BOOTSTRAP = """
 import hashlib, importlib, importlib.util, json, os, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -69,6 +74,8 @@ if mode == 'metadata':
     name = 'ash.core.windows_sqlite_worker'
 elif mode in ('create', 'reconcile'):
     name = 'ash.core.windows_session_record_worker'
+elif mode == 'history':
+    name = 'ash.core.windows_session_history_worker'
 else:
     raise SystemExit(2)
 spec = importlib.util.find_spec(name)
@@ -80,14 +87,20 @@ for relative in manifest:
     module = sys.modules.get(module_name)
     if module is None or pathlib.Path(module.__file__) != root / relative:
         raise SystemExit(2)
-raise SystemExit(worker.main() if mode == 'metadata' else worker.main(mode))
+if mode == 'history':
+    expected_modules = {relative.removesuffix('/__init__.py').removesuffix('.py').replace('/', '.') for relative in manifest}
+    if {name for name in sys.modules if name == 'ash' or name.startswith('ash.')} != expected_modules:
+        raise SystemExit(2)
+raise SystemExit(worker.main() if mode in ('metadata', 'history') else worker.main(mode))
 """
 
 
-def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: str, mode: str = "metadata") -> tuple[str, tuple[str, ...], str]:
+def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: str, mode: str = "metadata",
+                                 installed: InstalledWheelQualification | None = None) -> tuple[str, tuple[str, ...], str]:
     source_root = Path(__file__).resolve(strict=True).parents[2]
     venv = Path(sys.prefix).resolve(strict=True)
-    if venv != source_root.parent / ".venv" or Path(sys.executable).resolve(strict=True) != venv / "Scripts/python.exe":
+    if (Path(sys.executable).resolve(strict=True) != venv / "Scripts/python.exe"
+            or (mode != "history" and venv != source_root.parent / ".venv")):
         raise OSError("SQLite qualification requires the canonical virtualenv")
     configuration = (venv / "pyvenv.cfg").read_text(encoding="utf-8")
     values = dict(line.split(" = ", 1) for line in configuration.splitlines() if " = " in line)
@@ -107,14 +120,24 @@ def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: st
     elif mode in {"create", "reconcile"}:
         sources = _SESSION_WORKER_SOURCES
         worker_path = "ash/core/windows_session_record_worker.py"
+    elif mode == "history":
+        sources = _HISTORY_WORKER_SOURCES
+        worker_path = "ash/core/windows_session_history_worker.py"
     else:
         raise ValueError("Unsupported SQLite qualification worker mode")
-    manifest = {}
-    for relative in sources:
-        path = source_root / relative
-        if path.resolve(strict=True) != path:
-            raise OSError("SQLite qualification source is redirected")
-        manifest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if mode == "history":
+        if installed is None or source_root == venv.parent / "src":
+            raise ValueError("Session history qualification requires a verified installed wheel")
+        manifest = verify_installed_worker_manifest(installed.archive, installed.sha256, source_root, sources)
+    else:
+        if installed is not None:
+            raise ValueError("Installed receipt is only admitted for history qualification")
+        manifest = {}
+        for relative in sources:
+            path = source_root / relative
+            if path.resolve(strict=True) != path:
+                raise OSError("SQLite qualification source is redirected")
+            manifest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
     if Path(windows_sqlite_worker.__file__).resolve(strict=True) != source_root / "ash/core/windows_sqlite_worker.py":
         raise OSError("SQLite qualification worker origin does not match its source manifest")
     return str(base), ("-I", "-S", "-B", "-c", _WORKER_BOOTSTRAP, str(source_root), json.dumps(manifest), str(cache_prefix), mode), manifest[worker_path]
@@ -356,11 +379,12 @@ def _owned_qualification_worker(
     verify: Callable[[], None], cancel: threading.Event, uncertainty: threading.Event, timeout: float,
     expected_base_sha256: str, receipt: _WorkerReceipt, *, mode: str = "metadata",
     parse_reply: Callable[..., dict[str, Any]] = wire.parse_reply,
+    installed: InstalledWheelQualification | None = None,
 ) -> Iterator[tuple[job.WindowsOwnedJobProcess, _Transport, str, str]]:
     nonce = secrets.token_hex(16)
     cache_prefix = Path(expected_path.parent) / f".actor-cache-{nonce}"
     executable, arguments, module_digest = _qualification_worker_launch(
-        cache_prefix=cache_prefix, expected_base_sha256=expected_base_sha256, mode=mode,
+        cache_prefix=cache_prefix, expected_base_sha256=expected_base_sha256, mode=mode, installed=installed,
     )
     system = os.environ["SystemRoot"]
     home = str(expected_path.parent)

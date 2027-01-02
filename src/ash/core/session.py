@@ -37,6 +37,7 @@ from ash.core.windows_session_coordination import (
     WindowsSessionFileLease,
 )
 from ash.core.session_record import SessionInsertRow, insert_session_record
+from ash.core.session_history import session_summary_query
 from ash.providers.identifiers import MAX_MODEL_IDENTIFIER_BYTES
 
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
@@ -1344,6 +1345,24 @@ class SessionSummary(BaseModel):
     branch_name: str = ""
     depth: int = 0
     context_summary: str = ""
+
+
+def _hydrate_session_summary(row: sqlite3.Row | dict[str, Any]) -> SessionSummary:
+    return SessionSummary(
+        session_id=row["session_id"],
+        project_path=row["project_path"],
+        title=row["title"] or "",
+        created_at=_deserialize_datetime(row["created_at"]),
+        updated_at=_deserialize_datetime(row["updated_at"]),
+        message_count=int(row["message_count"]),
+        model=row["model"] or "",
+        parent_session_id=row["parent_session_id"],
+        root_session_id=row["root_session_id"] or row["session_id"],
+        fork_message_count=row["fork_message_count"],
+        branch_name=row["branch_name"] or "",
+        depth=int(row["depth"] or 0),
+        context_summary=row["context_summary"] or "",
+    )
 
 
 class SessionSearchHit(BaseModel):
@@ -4575,42 +4594,9 @@ class SessionStore:
         with closing(self._connect()) as conn:
             if query:
                 _register_session_casefold(conn)
-            rows = conn.execute(
-                f"""
-                SELECT s.session_id, s.project_path, s.title, s.created_at,
-                       COALESCE(s.updated_at, s.created_at) AS updated_at,
-                       COUNT(m.message_id) AS message_count, s.model,
-                       s.parent_session_id, s.root_session_id,
-                       s.fork_message_count, s.branch_name, s.depth
-                       , s.context_summary
-                FROM sessions s
-                LEFT JOIN messages m ON m.session_id = s.session_id
-                {where}
-                GROUP BY s.session_id
-                ORDER BY {order}
-                LIMIT ?
-                """,
-                params,
-            ).fetchall()
+            rows = conn.execute(session_summary_query(where, order), params).fetchall()
         try:
-            return [
-                SessionSummary(
-                    session_id=row["session_id"],
-                    project_path=row["project_path"],
-                    title=row["title"] or "",
-                    created_at=_deserialize_datetime(row["created_at"]),
-                    updated_at=_deserialize_datetime(row["updated_at"]),
-                    message_count=int(row["message_count"]),
-                    model=row["model"] or "",
-                    parent_session_id=row["parent_session_id"],
-                    root_session_id=row["root_session_id"] or row["session_id"],
-                    fork_message_count=row["fork_message_count"],
-                    branch_name=row["branch_name"] or "",
-                    depth=int(row["depth"] or 0),
-                    context_summary=row["context_summary"] or "",
-                )
-                for row in rows
-            ]
+            return [_hydrate_session_summary(row) for row in rows]
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise _invalid_stored_data_error(self.db_path) from exc
 

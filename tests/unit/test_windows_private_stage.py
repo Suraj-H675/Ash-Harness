@@ -669,6 +669,152 @@ def actor_defaults():
     return _DEFAULTS
 
 
+def test_installed_wheel_native_session_history(private_directory, current_session_schema, monkeypatch):
+    """Explicit offline installed-wheel qualification; regular suites do not install wheels."""
+    from concurrent.futures import Future
+    from contextlib import closing, contextmanager
+    import sqlite3
+    import sys
+    import threading
+
+    import ash
+    from ash.commands.sessions import render_session_summaries
+    from ash.core import session, windows_session_history_actor as actor
+    from ash.core.installed_worker_provenance import InstalledWheelQualification
+    from ash.core.windows_session_coordination import WindowsSessionCoordinationDirectory, WindowsSessionFileLease
+    from ash.safety.session_file_lock import _try_windows_handle_lock
+    from ash.safety.windows_anchored_read import _FILE_STANDARD_INFO, _FileStandardInfo
+    from ash.sqlite_utils import configure_sqlite_journal_mode
+
+    wheel_value = os.environ.get("ASH_TEST_HISTORY_WHEEL")
+    if not wheel_value:
+        pytest.skip("explicit offline installed-wheel history qualification")
+    wheel_path = Path(wheel_value).resolve(strict=True)
+    trusted_sha = os.environ["ASH_TEST_HISTORY_WHEEL_SHA256"]
+    target = Path(os.environ["ASH_TEST_HISTORY_TARGET"]).resolve(strict=True)
+    assert hashlib.sha256(wheel_path.read_bytes()).hexdigest() == trusted_sha
+    assert Path(ash.__file__).resolve(strict=True) == target / "ash/__init__.py"
+    assert Path(actor.__file__).resolve(strict=True) == target / "ash/core/windows_session_history_actor.py"
+    assert Path(session.__file__).resolve(strict=True) == target / "ash/core/session.py"
+    assert Path(sys._base_executable).resolve(strict=True).is_file()
+    expected_base_sha256 = hashlib.sha256(Path(sys._base_executable).read_bytes()).hexdigest()
+    directory, handle, identity, expected = private_directory
+    anchor, store = current_session_schema
+    with private.open_private_windows_directory(handle, "history-fixture", directory_identity=identity, expected_parent_path=expected) as child:
+        assert child.created
+        child_path = directory / "history-fixture"
+        child_expected = expected / "history-fixture"
+        project = session.normalize_project_path(child_path)
+        other = session.normalize_project_path(directory / "other-project")
+        root = store.create_session(project, model="synthetic/model")
+        old = store.create_session(project, model="synthetic/old")
+        foreign = store.create_session(other, model="synthetic/other")
+        with closing(store._connect()) as connection, connection:
+            branch = store._create_session_record(connection, project, parent_session_id=root.session_id,
+                                                  fork_message_count=0, branch_name="branch")
+            for session_id, title, timestamp in (
+                (root.session_id, "root history", "2027-01-02T02:00:00+00:00"),
+                (old.session_id, "old history", "2027-01-02T01:00:00+00:00"),
+                (branch.session_id, "branch history", "2027-01-02T03:00:00+00:00"),
+                (foreign.session_id, "foreign history", "2027-01-02T04:00:00+00:00"),
+            ):
+                connection.execute("UPDATE sessions SET title=?, updated_at=? WHERE session_id=?",
+                                   (title, timestamp, session_id)).close()
+            connection.execute("INSERT INTO messages(session_id, role, content) VALUES (?, 'user', 'synthetic history')",
+                               (root.session_id,)).close()
+        expected_rows = store.list_sessions(project_path=project, limit=2)
+        assert [row.session_id for row in expected_rows] == [branch.session_id, root.session_id]
+        assert expected_rows[0].parent_session_id == root.session_id and expected_rows[1].message_count == 1
+        name = "installed history #%.db"
+        database_path = child_expected / name
+        payload = anchor.serialize()
+        initial = private.stage_private_windows_bytes(child.handle, name, payload, directory_identity=child.identity,
+                                                     expected_parent_path=child_expected)
+        binding = WindowsSessionCoordinationDirectory(child.handle, child.identity)
+        lock_name = f".{name}.ash-lock"
+        # Fixture setup only: convert the staged synthetic image to current
+        # WAL policy under its exclusive lease and main pin. History worker
+        # itself has no schema creation, migration, or SQL write operation.
+        lease = WindowsSessionFileLease(str(database_path), binding, exclusive=True)
+        try:
+            lease.acquire()
+            with private.pin_private_windows_database_main(child.handle, directory_identity=child.identity,
+                                                           expected_path=database_path) as pinned:
+                api = private._windows_private_api()
+                assert pinned.identity == initial.identity and api.read_bounded_file_digest(pinned.handle, initial.size) == initial.sha256
+                with closing(sqlite3.connect(database_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=1.0)) as connection:
+                    assert configure_sqlite_journal_mode(connection) == "WAL"
+                assert private.inspect_private_windows_database_sidecars(child.handle, directory_identity=child.identity,
+                                                                        database=pinned, expected_path=database_path) == ()
+                size = api.storage._query_as(pinned.handle, _FILE_STANDARD_INFO, _FileStandardInfo).end_of_file
+                staged = private.WindowsPrivateStagedFile(pinned.identity, size, api.read_bounded_file_digest(pinned.handle, size))
+                assert api.read_database_header(pinned.handle)[18:20] == b"\x02\x02"
+        finally:
+            lease.close()
+
+        cancel, uncertainty = threading.Event(), threading.Event()
+        future = Future()
+        receipts = []
+        original = actor._owned_qualification_worker
+        kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True, winmode=0x800)
+        create_file = _bind(kernel, "CreateFileW", ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+
+        def assert_custody():
+            with private.open_private_windows_database_lock(child.handle, lock_name, directory_identity=child.identity) as contender:
+                release = _try_windows_handle_lock(contender, exclusive=False)
+                if release is not None:
+                    release()
+                    pytest.fail("Installed history lost its exclusive lease")
+            probe = create_file(str(database_path), 0x00010000, 7, None, 3, 0x00200000, None)
+            if probe and probe != ctypes.c_void_p(-1).value:
+                private._windows_private_api().storage.close(probe)
+                pytest.fail("Installed history main pin permitted delete sharing")
+            assert ctypes.get_last_error() == 32
+
+        @contextmanager
+        def observe_worker(*args, **kwargs):
+            receipt = args[-1]
+            assert kwargs["mode"] == "history" and kwargs["installed"].sha256 == trusted_sha
+            with original(*args, **kwargs) as worker:
+                assert_custody()
+                yield worker
+            assert receipt.terminal_and_released
+            assert_custody()
+            receipts.append(receipt)
+
+        monkeypatch.setattr(actor, "_owned_qualification_worker", observe_worker)
+
+        def supervise():
+            try:
+                future.set_result(actor.qualify_installed_session_history(
+                    binding, expected_path=database_path, staged=staged, installed=InstalledWheelQualification(wheel_path, trusted_sha),
+                    limit=2, cancel=cancel, uncertainty=uncertainty, expected_base_sha256=expected_base_sha256,
+                ))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        owner = threading.Thread(target=supervise, daemon=False)
+        owner.start()
+        try:
+            result = future.result(timeout=40)
+        finally:
+            cancel.set()
+            owner.join()
+        assert not uncertainty.is_set() and len(receipts) == 1 and result.pid > 0
+        assert result.wheel_sha256 == trusted_sha and list(result.sessions) == expected_rows
+        assert result.human == render_session_summaries(expected_rows)
+        assert result.json == render_session_summaries(expected_rows, json_output=True)
+        assert "branch history" in result.human and "root history" in result.human and "foreign history" not in result.human
+        assert hashlib.sha256(Path(database_path).read_bytes()).hexdigest() == staged.sha256
+        with private.open_private_windows_database_lock(child.handle, lock_name, directory_identity=child.identity) as contender:
+            released = _try_windows_handle_lock(contender, exclusive=True)
+            assert released is not None
+            released()
+        assert {entry.name for entry in child_path.iterdir()} <= {name, lock_name, name + "-wal", name + "-shm"}
+        assert {entry.name for entry in directory.iterdir()} == {"history-fixture"}
+
+
 def test_stage_private_bytes_creates_verified_exact_content(private_directory):
     directory, handle, identity, expected = private_directory
     payload = bytes(range(256)) * 8193
