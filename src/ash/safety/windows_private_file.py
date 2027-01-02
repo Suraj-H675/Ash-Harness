@@ -67,6 +67,15 @@ class WindowsPinnedDatabaseFile:
 
 
 @dataclass(frozen=True)
+class WindowsPrivateDatabaseSidecar:
+    """Identity and size observed on a verified standard sibling HANDLE."""
+
+    suffix: str
+    identity: WindowsStorageIdentity
+    size: int
+
+
+@dataclass(frozen=True)
 class WindowsPrivateStagedFile:
     """Verified new private stage; not an atomic publication receipt."""
 
@@ -991,6 +1000,7 @@ def inspect_private_windows_database_sidecars(
 def _inspect_private_windows_database_sidecars(
     directory: int, *, directory_identity: WindowsStorageIdentity,
     database: WindowsPinnedDatabaseFile, expected_path: PureWindowsPath,
+    metadata: list[WindowsPrivateDatabaseSidecar] | None = None,
 ) -> tuple[str, ...]:
     """Internal observations used under either caller-owned private contract."""
 
@@ -1016,8 +1026,15 @@ def _inspect_private_windows_database_sidecars(
                         or api.local_ntfs_path(handle).parts != path.parts
                     ):
                         raise OSError("Windows SQLite sidecar path or identity could not be verified")
+                    if metadata is not None:
+                        size = api.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo).end_of_file
                     api.verify_inherited_sidecar_acl(handle, security)
                     _check_handle(api.storage.info(handle), directory=False, expected=info.identity)
+                    if metadata is not None:
+                        current_size = api.storage._query_as(handle, _FILE_STANDARD_INFO, _FileStandardInfo).end_of_file
+                        if size < 0 or current_size != size or api.local_ntfs_path(handle).parts != path.parts:
+                            raise OSError("Windows SQLite sidecar changed during inspection")
+                        metadata.append(WindowsPrivateDatabaseSidecar(suffix, info.identity, size))
                     present.append(suffix)
             except _MissingDatabaseSidecar:
                 continue
@@ -1027,3 +1044,16 @@ def _inspect_private_windows_database_sidecars(
         )
         _verify_database_directory(api, directory, directory_identity, expected_path.parent, security)
     return tuple(present)
+
+
+def _inspect_private_windows_database_sidecar_metadata(
+    directory: int, *, directory_identity: WindowsStorageIdentity,
+    database: WindowsPinnedDatabaseFile, expected_path: PureWindowsPath,
+) -> tuple[WindowsPrivateDatabaseSidecar, ...]:
+    """Same private lease contract as suffix inspection, with exact HANDLE metadata."""
+    observations: list[WindowsPrivateDatabaseSidecar] = []
+    _inspect_private_windows_database_sidecars(
+        directory, directory_identity=directory_identity, database=database,
+        expected_path=expected_path, metadata=observations,
+    )
+    return tuple(observations)

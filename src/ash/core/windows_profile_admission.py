@@ -12,7 +12,7 @@ from ash.core.windows_session_coordination import WindowsSessionCoordinationDire
 from ash.profiles import DEFAULT_PROFILE, validate_profile_name
 from ash.safety.windows_anchored_read import _check_handle, _storage_leaf_bytes
 from ash.safety.windows_private_file import (
-    WindowsPinnedDatabaseFile, inspect_private_windows_database_sidecars,
+    WindowsPinnedDatabaseFile, WindowsPrivateDatabaseSidecar, _inspect_private_windows_database_sidecar_metadata,
     open_existing_private_windows_database_directory, pin_private_windows_database_main, verify_private_windows_database_directory,
 )
 from ash.safety.windows_workspace_read import _workspace_directory_chain, _workspace_read_api
@@ -24,6 +24,13 @@ class WindowsExistingProfileDatabase:
 
     directory: WindowsSessionCoordinationDirectory
     database: WindowsPinnedDatabaseFile
+    path: PureWindowsPath
+    verify: Callable[[], tuple[WindowsPrivateDatabaseSidecar, ...]]
+
+
+@dataclass(frozen=True)
+class WindowsExistingLocalDirectory:
+    directory: WindowsSessionCoordinationDirectory
     path: PureWindowsPath
     verify: Callable[[], None]
 
@@ -46,6 +53,46 @@ def _explicit_profile_database_directory(profile: str, db_directory: Path, *, ho
 
 
 @contextmanager
+def open_existing_windows_local_directory(expected: Path) -> Iterator[WindowsExistingLocalDirectory]:
+    """Hold an exact ordinary local directory and all ancestors without mutation."""
+    if (os.name != "nt" or not expected.is_absolute() or len(expected.drive) != 2
+            or expected.drive[1] != ":" or not expected.drive[0].isascii() or not expected.drive[0].isalpha()):
+        raise OSError("Windows directory admission requires an absolute local path")
+    for name in expected.parts[1:]:
+        _storage_leaf_bytes(name)
+    drive = Path(expected.drive + "\\")
+    api = _workspace_read_api()
+    with api.open_root(drive) as drive_handle:
+        root_info = api.info(drive_handle)
+        _check_handle(root_info, directory=True)
+        api.verify_path(drive_handle, drive, root=True)
+        api.require_case_insensitive_directory(drive_handle)
+        with _workspace_directory_chain(drive, expected.parts[1:], root_info.identity, allow_missing=False) as chain:
+            if chain is None:
+                raise OSError("Windows existing directory is missing")
+            _, parent, verify_chain = chain
+            directory = WindowsSessionCoordinationDirectory(parent, api.info(parent).identity)
+
+            def verify() -> None:
+                _check_handle(api.info(drive_handle), directory=True, expected=root_info.identity)
+                api.verify_path(drive_handle, drive, root=True)
+                api.require_case_insensitive_directory(drive_handle)
+                verify_chain()
+
+            verify()
+            try:
+                yield WindowsExistingLocalDirectory(directory, PureWindowsPath(expected), verify)
+            except BaseException as exc:
+                try:
+                    verify()
+                except BaseException:
+                    exc.add_note("Windows existing directory post-verification also failed")
+                raise
+            else:
+                verify()
+
+
+@contextmanager
 def open_existing_windows_profile_database(
     profile: str, db_directory: Path, *, home: Path,
 ) -> Iterator[WindowsExistingProfileDatabase]:
@@ -58,66 +105,52 @@ def open_existing_windows_profile_database(
     if os.name != "nt":
         raise OSError("Windows profile admission requires native Windows")
     expected = _explicit_profile_database_directory(profile, db_directory, home=home)
-    drive = Path(expected.drive + "\\")
     api = _workspace_read_api()
-    # Open only the fixed drive root by path; all components below it use
-    # the existing held relative-open directory chain. Keep the original
-    # drive identity handle throughout the second owner's validated open.
-    with api.open_root(drive) as drive_handle:
-        root_info = api.info(drive_handle)
-        _check_handle(root_info, directory=True)
-        api.verify_path(drive_handle, drive, root=True)
-        api.require_case_insensitive_directory(drive_handle)
-        with _workspace_directory_chain(drive, expected.parts[1:-1], root_info.identity, allow_missing=False) as chain, ExitStack() as owners:
-            if chain is None:
-                raise OSError("Windows existing profile directory is missing")
-            _, ancestor, verify_chain = chain
-            verify_chain()
-            final = owners.enter_context(open_existing_private_windows_database_directory(
-                ancestor, parent_identity=api.info(ancestor).identity, expected_path=PureWindowsPath(expected),
-            ))
-            parent, identity = final.handle, final.identity
-            directory = WindowsSessionCoordinationDirectory(parent, identity)
-            path = PureWindowsPath(expected) / "sessions.db"
+    with open_existing_windows_local_directory(expected.parent) as ancestor, ExitStack() as owners:
+        ancestor.verify()
+        final = owners.enter_context(open_existing_private_windows_database_directory(
+            ancestor.directory.handle, parent_identity=ancestor.directory.identity, expected_path=PureWindowsPath(expected),
+        ))
+        parent, identity = final.handle, final.identity
+        directory = WindowsSessionCoordinationDirectory(parent, identity)
+        path = PureWindowsPath(expected) / "sessions.db"
 
-            def verify_directories() -> None:
-                _check_handle(api.info(drive_handle), directory=True, expected=root_info.identity)
-                api.verify_path(drive_handle, drive, root=True)
-                api.require_case_insensitive_directory(drive_handle)
-                verify_chain()
-                api.require_case_insensitive_directory(parent)
-                verify_private_windows_database_directory(parent, directory_identity=identity, expected_path=path.parent)
+        def verify_directories() -> None:
+            ancestor.verify()
+            api.require_case_insensitive_directory(parent)
+            verify_private_windows_database_directory(parent, directory_identity=identity, expected_path=path.parent)
 
+        verify_directories()
+        lease = WindowsSessionFileLease(str(path), directory, exclusive=True, existing_only=True)
+        primary: BaseException | None = None
+        try:
+            lease.acquire()
             verify_directories()
-            lease = WindowsSessionFileLease(str(path), directory, exclusive=True, existing_only=True)
-            primary: BaseException | None = None
-            try:
-                lease.acquire()
-                verify_directories()
-                with pin_private_windows_database_main(parent, directory_identity=identity, expected_path=path) as database:
-                    def verify() -> None:
-                        verify_directories()
-                        inspect_private_windows_database_sidecars(parent, directory_identity=identity, database=database, expected_path=path)
-                        verify_directories()
+            with pin_private_windows_database_main(parent, directory_identity=identity, expected_path=path) as database:
+                def verify() -> tuple[WindowsPrivateDatabaseSidecar, ...]:
+                    verify_directories()
+                    present = _inspect_private_windows_database_sidecar_metadata(parent, directory_identity=identity, database=database, expected_path=path)
+                    verify_directories()
+                    return present
 
-                    verify()
-                    try:
-                        yield WindowsExistingProfileDatabase(directory, database, path, verify)
-                    except BaseException as exc:
-                        try:
-                            verify()
-                        except BaseException:
-                            exc.add_note("Windows existing profile post-verification also failed")
-                        raise
-                    else:
-                        verify()
-            except BaseException as exc:
-                primary = exc
-                raise
-            finally:
+                verify()
                 try:
-                    lease.close()
-                except BaseException:
-                    if primary is None:
-                        raise
-                    primary.add_note("Closing the existing Windows profile lease also failed")
+                    yield WindowsExistingProfileDatabase(directory, database, path, verify)
+                except BaseException as exc:
+                    try:
+                        verify()
+                    except BaseException:
+                        exc.add_note("Windows existing profile post-verification also failed")
+                    raise
+                else:
+                    verify()
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            try:
+                lease.close()
+            except BaseException:
+                if primary is None:
+                    raise
+                primary.add_note("Closing the existing Windows profile lease also failed")

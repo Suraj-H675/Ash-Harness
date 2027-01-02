@@ -20,7 +20,10 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from ash.core import windows_sqlite_wire as wire, windows_sqlite_worker
-from ash.core.installed_worker_provenance import InstalledWheelQualification, verify_installed_worker_manifest
+from ash.core.installed_worker_provenance import (
+    InstalledWheelQualification, verify_installed_worker_manifest, verify_local_install_manifest,
+    verify_supported_installed_entrypoint,
+)
 from ash.core.windows_session_coordination import (
     WindowsSessionCoordinationDirectory, WindowsSessionFileLease,
 )
@@ -74,7 +77,7 @@ if mode == 'metadata':
     name = 'ash.core.windows_sqlite_worker'
 elif mode in ('create', 'reconcile'):
     name = 'ash.core.windows_session_record_worker'
-elif mode == 'history':
+elif mode in ('history', 'profile-history'):
     name = 'ash.core.windows_session_history_worker'
 else:
     raise SystemExit(2)
@@ -87,20 +90,19 @@ for relative in manifest:
     module = sys.modules.get(module_name)
     if module is None or pathlib.Path(module.__file__) != root / relative:
         raise SystemExit(2)
-if mode == 'history':
+if mode in ('history', 'profile-history'):
     expected_modules = {relative.removesuffix('/__init__.py').removesuffix('.py').replace('/', '.') for relative in manifest}
     if {name for name in sys.modules if name == 'ash' or name.startswith('ash.')} != expected_modules:
         raise SystemExit(2)
-raise SystemExit(worker.main() if mode in ('metadata', 'history') else worker.main(mode))
+raise SystemExit(worker.main() if mode in ('metadata', 'history', 'profile-history') else worker.main(mode))
 """
 
 
-def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: str, mode: str = "metadata",
-                                 installed: InstalledWheelQualification | None = None) -> tuple[str, tuple[str, ...], str]:
+def _trusted_worker_base(mode: str) -> tuple[Path, Path, Path]:
     source_root = Path(__file__).resolve(strict=True).parents[2]
     venv = Path(sys.prefix).resolve(strict=True)
     if (Path(sys.executable).resolve(strict=True) != venv / "Scripts/python.exe"
-            or (mode != "history" and venv != source_root.parent / ".venv")):
+            or (mode not in {"history", "profile-history"} and venv != source_root.parent / ".venv")):
         raise OSError("SQLite qualification requires the canonical virtualenv")
     configuration = (venv / "pyvenv.cfg").read_text(encoding="utf-8")
     values = dict(line.split(" = ", 1) for line in configuration.splitlines() if " = " in line)
@@ -109,6 +111,20 @@ def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: st
             or not values.get("home") or base != Path(values["home"]).resolve(strict=True) / "python.exe"
             or base == Path(sys.executable)):
         raise OSError("SQLite qualification base interpreter does not match its virtualenv")
+    return source_root, venv, base
+
+
+def verify_profile_history_install() -> str:
+    """Refuse unsupported local installs before opening profile state."""
+    source_root, venv, base = _trusted_worker_base("profile-history")
+    verify_supported_installed_entrypoint(source_root, venv, base)
+    verify_local_install_manifest(source_root, _HISTORY_WORKER_SOURCES)
+    return hashlib.sha256(base.read_bytes()).hexdigest()
+
+
+def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: str, mode: str = "metadata",
+                                 installed: InstalledWheelQualification | None = None) -> tuple[str, tuple[str, ...], str]:
+    source_root, venv, base = _trusted_worker_base(mode)
     if hashlib.sha256(base.read_bytes()).hexdigest() != expected_base_sha256:
         raise OSError("SQLite qualification base interpreter digest changed")
     if os.path.lexists(cache_prefix):
@@ -120,7 +136,7 @@ def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: st
     elif mode in {"create", "reconcile"}:
         sources = _SESSION_WORKER_SOURCES
         worker_path = "ash/core/windows_session_record_worker.py"
-    elif mode == "history":
+    elif mode in {"history", "profile-history"}:
         sources = _HISTORY_WORKER_SOURCES
         worker_path = "ash/core/windows_session_history_worker.py"
     else:
@@ -129,6 +145,11 @@ def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: st
         if installed is None or source_root == venv.parent / "src":
             raise ValueError("Session history qualification requires a verified installed wheel")
         manifest = verify_installed_worker_manifest(installed.archive, installed.sha256, source_root, sources)
+    elif mode == "profile-history":
+        if installed is not None:
+            raise ValueError("Existing profile history uses the trusted local installation")
+        verify_supported_installed_entrypoint(source_root, venv, base)
+        manifest = verify_local_install_manifest(source_root, sources)
     else:
         if installed is not None:
             raise ValueError("Installed receipt is only admitted for history qualification")

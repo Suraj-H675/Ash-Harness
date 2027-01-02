@@ -6,6 +6,9 @@ import base64
 import csv
 import hashlib
 import io
+import site
+import stat
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -81,3 +84,61 @@ def verify_installed_worker_manifest(
                 raise ValueError("Installed worker source digest mismatch")
             manifest[relative] = digest.hex()
         return manifest
+
+
+def verify_local_install_manifest(installed_root: Path, sources: tuple[str, ...]) -> dict[str, str]:
+    """Verify fixed sources against RECORD under a trusted local-install assumption.
+
+    RECORD is self-attestation, not a wheel signature or protection against a
+    malicious same-principal installation. Unlike archive qualification, this
+    assumes the running installed application is already trusted.
+    """
+    if installed_root.resolve(strict=True) != installed_root or not installed_root.is_dir():
+        raise ValueError("Local installed worker root is redirected")
+    records = []
+    for entry in installed_root.iterdir():
+        if entry.name.startswith("ash_ai-") and entry.name.endswith(".dist-info"):
+            records.append(entry / "RECORD")
+            if len(records) > 1:
+                break
+    if len(records) != 1:
+        raise ValueError("Local installed worker requires one RECORD")
+    record = _record(_bounded_bytes(records[0], _MAX_RECORD_BYTES))
+    manifest = {}
+    for relative in sources:
+        path = PurePosixPath(relative)
+        if (str(path) != relative or not relative.startswith("ash/") or ".." in path.parts
+                or not relative.endswith(".py") or relative in manifest):
+            raise ValueError("Invalid local installed worker source inventory")
+        data = _bounded_bytes(installed_root / relative, _MAX_SOURCE_BYTES)
+        digest = hashlib.sha256(data).digest()
+        record_entry = ("sha256=" + base64.urlsafe_b64encode(digest).decode("ascii").rstrip("="), str(len(data)))
+        if record.get(relative) != record_entry:
+            raise ValueError("Local installed worker RECORD entry mismatch")
+        manifest[relative] = digest.hex()
+    return manifest
+
+
+def verify_supported_installed_entrypoint(installed_root: Path, venv: Path, base: Path) -> None:
+    """Require the supported installed venv layout, not a launcher authentication claim."""
+    launcher = venv / "Scripts/ash.exe"
+    # The installed uv console wrapper strips the .exe suffix from argv[0].
+    # Match only its exact lexical forms; the extensionless name need not exist.
+    # The executable itself must remain the exact ordinary zip import entry.
+    if (installed_root != venv / "Lib/site-packages" or site.ENABLE_USER_SITE is not False
+            or not sys.argv or sys.argv[0] not in {str(launcher), str(launcher.with_suffix(""))}
+            or not sys.path or sys.path[0] != str(launcher)
+            or launcher.resolve(strict=True) != launcher):
+        raise ValueError("Windows session history requires a supported installed Ash entrypoint")
+    info = launcher.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Windows session history launcher must be an ordinary file")
+    base_root = base.parent
+    allowed = {base_root, base_root / "python312.zip", base_root / "DLLs", base_root / "Lib",
+               venv, venv / "Scripts", venv / "Scripts/ash.exe", installed_root}
+    if any(not item or Path(item).resolve() not in allowed for item in sys.path):
+        raise ValueError("Windows session history refuses additional Python import paths")
+    if any(getattr(finder, "__module__", type(finder).__module__) not in {
+        "_virtualenv", "_frozen_importlib", "_frozen_importlib_external",
+    } for finder in sys.meta_path):
+        raise ValueError("Windows session history refuses additional Python import finders")

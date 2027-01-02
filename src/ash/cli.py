@@ -3815,6 +3815,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
 
     version = __version__
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if sys.platform == "win32":
+        from ash.core.windows_session_list_cli import recognizes_native_session_list, run_native_session_list
+
+        if recognizes_native_session_list(raw_argv):
+            return run_native_session_list(raw_argv)
     from ash.cli_parser import configure_parser
 
     configure_parser(parser, version)

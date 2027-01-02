@@ -850,6 +850,18 @@ def test_native_existing_profile_database_requires_existing_lock_and_holds_exact
                 assert release is not None
                 release()
             assert {entry.name for entry in Path(db_path).iterdir()} == {"sessions.db", lock_name}
+            # Synthetic ordinary inherited sidecars; inspect their real HANDLE
+            # metadata without opening SQLite or changing the main image.
+            for suffix, data in (("-wal", b""), ("-shm", bytes(32768))):
+                with (Path(db_path) / ("sessions.db" + suffix)).open("xb") as file:
+                    assert file.write(data) == len(data)
+            with open_existing_windows_profile_database("default", Path(db_path), home=directory) as admitted:
+                present = admitted.verify()
+                assert {item.suffix: item.size for item in present} == {"-wal": 0, "-shm": 32768}
+                for item in present:
+                    path = Path(db_path) / ("sessions.db" + item.suffix)
+                    assert item.identity.file_id == path.stat().st_ino.to_bytes(16, "little")
+                assert private._windows_private_api().read_bounded_file_digest(admitted.database.handle, len(payload)) == staged.sha256
             assert (Path(db_path) / "sessions.db").read_bytes() == payload
 
 
@@ -899,6 +911,241 @@ def test_native_existing_profile_admission_does_not_repair_inherited_db_acl(priv
             with open_existing_windows_profile_database("default", db, home=directory):
                 pytest.fail("Inherited ACL must not be repaired or admitted")
         assert list(db.iterdir()) == []
+
+
+def _run_installed_cli_without_force(executable, arguments, cwd, environment):
+    """Observe the real installed launcher Job, never kill a live custodian."""
+    import threading
+    import time
+    import signal
+    from concurrent.futures import Future
+
+    from ash.core.windows_sqlite_actor import _observe_retained_startup, _release_settled_startup, _settle_retained_startup
+    from ash.core.windows_session_list_cli import _wait_for_supervisor
+    from ash.sandbox import windows_job_process as job
+
+    future = Future()
+    completion = threading.Event()
+
+    def supervise():
+        try:
+            with job._capture_pipes() as pipes:
+                startup = job._prepare_owned_job(str(executable), arguments, str(cwd), environment)
+                primary = None
+                finished = None
+                output = {"stdout": bytearray(), "stderr": bytearray()}
+                eof = set()
+                deadline = time.monotonic() + 40
+                try:
+                    startup.start(pipes)
+                except BaseException as exc:
+                    primary = exc
+                    if startup.owner is None:
+                        # Exact startup contract: no resume was dispatched.
+                        finished = _settle_retained_startup(startup, graceful=False, uncertainty=threading.Event(), timeout=5)
+                while True:
+                    for name in ("stdout", "stderr"):
+                        if name in eof:
+                            continue
+                        reader = getattr(pipes, name)
+                        if reader is None:
+                            eof.add(name)
+                            continue
+                        try:
+                            chunk = os.read(reader.fd, 4096)
+                            if not chunk:
+                                eof.add(name)
+                            elif len(output[name]) + len(chunk) <= 256 * 1024:
+                                output[name].extend(chunk)
+                            elif primary is None:
+                                primary = OSError("Installed CLI output exceeded its limit")
+                        except BlockingIOError:
+                            pass
+                        except BaseException as exc:
+                            if primary is None:
+                                primary = exc
+                            eof.add(name)
+                    if finished is None:
+                        try:
+                            finished = _observe_retained_startup(startup)
+                        except BaseException as exc:
+                            if primary is None:
+                                primary = exc
+                    if finished is not None and len(eof) == 2:
+                        break
+                    if time.monotonic() >= deadline and primary is None:
+                        primary = TimeoutError("Installed CLI settlement exceeded qualification deadline")
+                    # A timeout is NOT permission to stop the outer Job:
+                    # its nested native history custodian may still be live.
+                    try:
+                        time.sleep(0.01)
+                    except BaseException as exc:
+                        if primary is None:
+                            primary = exc
+                assert finished is not None
+                try:
+                    _release_settled_startup(startup)
+                except BaseException as exc:
+                    if primary is None:
+                        primary = exc
+                    else:
+                        primary.add_note("Outer installed CLI handle release failed")
+                if primary is not None:
+                    raise primary
+                assert finished.root_signaled and finished.active_processes == 0
+            future.set_result((finished.root_exit_code, output["stdout"].decode("utf-8"), output["stderr"].decode("utf-8")))
+        except BaseException as exc:
+            future.set_exception(exc)
+        finally:
+            completion.set()
+
+    interrupted = False
+
+    def on_interrupt(_signum, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, on_interrupt)
+    try:
+        if interrupted:
+            raise InterruptedError("Installed CLI fixture cancelled before dispatch")
+        owner = threading.Thread(target=supervise, daemon=False)
+        owner.start()
+        if _wait_for_supervisor(completion, threading.Event(), threading.Event(), lambda: None,
+                                interruption_requested=lambda: interrupted) or interrupted:
+            raise InterruptedError("Installed CLI fixture interrupted after owner settlement")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    return future.result()
+
+
+def test_installed_windows_ash_session_list(private_directory, current_session_schema):
+    from contextlib import ExitStack, closing
+    import sqlite3
+
+    import ash
+    from ash.commands.sessions import render_session_summaries
+    from ash.core import session
+    from ash.core.windows_profile_admission import open_existing_windows_profile_database
+    from ash.core.windows_session_history_actor import _require_history_sidecars
+    from ash.core.windows_session_coordination import WindowsSessionCoordinationDirectory, WindowsSessionFileLease
+    from ash.safety.windows_anchored_read import _FILE_STANDARD_INFO, _FileStandardInfo
+    from ash.sqlite_utils import configure_sqlite_journal_mode
+
+    venv_value = os.environ.get("ASH_TEST_NATIVE_LIST_VENV")
+    if not venv_value:
+        pytest.skip("explicit installed native CLI qualification")
+    venv = Path(venv_value).resolve(strict=True)
+    executable = venv / "Scripts/ash.exe"
+    assert hashlib.sha256(executable.read_bytes()).hexdigest() == os.environ["ASH_TEST_NATIVE_LIST_EXE_SHA256"]
+    assert Path(ash.__file__).resolve(strict=True) == venv / "Lib/site-packages/ash/__init__.py"
+    assert Path(session.__file__).resolve(strict=True) == venv / "Lib/site-packages/ash/core/session.py"
+    directory, handle, identity, expected = private_directory
+    workspace = directory / "workspace"
+    workspace.mkdir()
+    temp = directory / "temp"
+    temp.mkdir()
+    appdata = directory / "AppData/Roaming"
+    localappdata = directory / "AppData/Local"
+    appdata.mkdir(parents=True)
+    localappdata.mkdir()
+    project = session.normalize_project_path(workspace)
+    anchor, store = current_session_schema
+    root = store.create_session(project, model="synthetic/model")
+    old = store.create_session(project, model="synthetic/old")
+    foreign = store.create_session(str(directory / "foreign-workspace"), model="synthetic/foreign")
+    with closing(store._connect()) as connection, connection:
+        branch = store._create_session_record(connection, project, parent_session_id=root.session_id,
+                                              fork_message_count=0, branch_name="branch")
+        for session_id, title, updated in (
+            (old.session_id, "old session", "2027-01-02T01:00:00+00:00"),
+            (root.session_id, "root session", "2027-01-02T02:00:00+00:00"),
+            (branch.session_id, "branch session", "2027-01-02T03:00:00+00:00"),
+            (foreign.session_id, "foreign session", "2027-01-02T04:00:00+00:00"),
+        ):
+            connection.execute("UPDATE sessions SET title=?, updated_at=? WHERE session_id=?", (title, updated, session_id)).close()
+        connection.execute("INSERT INTO messages(session_id, role, content) VALUES (?, 'user', 'synthetic message')", (root.session_id,)).close()
+    expected_rows = store.list_sessions(project_path=project, limit=2)
+    assert [row.session_id for row in expected_rows] == [branch.session_id, root.session_id]
+    assert expected_rows[0].parent_session_id == root.session_id and expected_rows[1].message_count == 1
+    payload = anchor.serialize()
+    system = os.environ["SystemRoot"]
+    environment = {"SystemRoot": system, "WINDIR": system, "PATH": str(Path(system) / "System32"),
+                   "HOME": str(directory), "USERPROFILE": str(directory), "TEMP": str(temp), "TMP": str(temp),
+                   "APPDATA": str(appdata), "LOCALAPPDATA": str(localappdata), "ASH_WORKSPACE_ROOT": str(workspace)}
+
+    # Fixture only: create strict synthetic conventional profile roots and a
+    # clean WAL image with an existing coordination lock. Close fixture
+    # SQLite before actual CLI custody begins.
+    with ExitStack() as setup:
+        state = setup.enter_context(private.open_private_windows_directory(handle, ".ash", directory_identity=identity, expected_parent_path=expected))
+        state_path = expected / ".ash"
+        profiles = setup.enter_context(private.open_private_windows_directory(state.handle, "profiles", directory_identity=state.identity, expected_parent_path=state_path))
+        profiles_path = state_path / "profiles"
+        qa = setup.enter_context(private.open_private_windows_directory(profiles.handle, "qa", directory_identity=profiles.identity, expected_parent_path=profiles_path))
+        qa_path = profiles_path / "qa"
+        db = setup.enter_context(private.open_private_windows_directory(qa.handle, "db", directory_identity=qa.identity, expected_parent_path=qa_path))
+        db_path = qa_path / "db"
+        database = db_path / "sessions.db"
+        lock_name = ".sessions.db.ash-lock"
+        initial = private.stage_private_windows_bytes(db.handle, "sessions.db", payload, directory_identity=db.identity, expected_parent_path=db_path)
+        lease = WindowsSessionFileLease(str(database), WindowsSessionCoordinationDirectory(db.handle, db.identity), exclusive=True)
+        try:
+            lease.acquire()
+            with private.pin_private_windows_database_main(db.handle, directory_identity=db.identity, expected_path=database) as pinned:
+                api = private._windows_private_api()
+                assert pinned.identity == initial.identity and api.read_bounded_file_digest(pinned.handle, initial.size) == initial.sha256
+                with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=1.0)) as connection:
+                    assert configure_sqlite_journal_mode(connection) == "WAL"
+                assert private.inspect_private_windows_database_sidecars(db.handle, directory_identity=db.identity, database=pinned, expected_path=database) == ()
+                size = api.storage._query_as(pinned.handle, _FILE_STANDARD_INFO, _FileStandardInfo).end_of_file
+                digest = api.read_bounded_file_digest(pinned.handle, size)
+                assert api.read_database_header(pinned.handle)[18:20] == b"\x02\x02"
+        finally:
+            lease.close()
+        missing = setup.enter_context(private.open_private_windows_directory(profiles.handle, "missing", directory_identity=profiles.identity, expected_parent_path=profiles_path))
+        missing_path = profiles_path / "missing"
+        missing_db = setup.enter_context(private.open_private_windows_directory(missing.handle, "db", directory_identity=missing.identity, expected_parent_path=missing_path))
+        missing_db_path = missing_path / "db"
+        missing_image = private.stage_private_windows_bytes(missing_db.handle, "sessions.db", payload, directory_identity=missing_db.identity, expected_parent_path=missing_db_path)
+
+    # If this Windows route were to load actual profile configuration, the
+    # deliberately invalid TOML prevents success. Neither file is a real key.
+    (Path(qa_path) / "ash.toml").write_text("[synthetic INVALID\n", encoding="utf-8")
+    (Path(qa_path) / ".env").write_text("ASH_WORKSPACE_ROOT=C:\\NONEXISTENT_SYNTHETIC\n", encoding="utf-8")
+    observed_sidecars = {}
+
+    def verify_settled_history():
+        with open_existing_windows_profile_database("qa", Path(db_path), home=directory) as admitted:
+            present = admitted.verify()
+            assert {sidecar.suffix: sidecar.size for sidecar in present} in ({}, {"-wal": 0, "-shm": 32768})
+            _require_history_sidecars(present, settled=True, observed=observed_sidecars)
+            assert {entry.name for entry in Path(db_path).iterdir()} == {
+                "sessions.db", lock_name, *("sessions.db" + sidecar.suffix for sidecar in present),
+            }
+            assert admitted.database.identity == initial.identity
+            assert private._windows_private_api().read_bounded_file_digest(admitted.database.handle, size) == digest
+
+    prefix = ["--profile", "qa", "--db-directory", str(db_path), "sessions", "list", "--limit", "2"]
+    code, stdout, stderr = _run_installed_cli_without_force(executable, prefix, workspace, environment)
+    assert code == 0 and not stderr and stdout.replace("\r\n", "\n").rstrip("\n") == render_session_summaries(expected_rows), (code, stdout, stderr)
+    verify_settled_history()
+    code, stdout, stderr = _run_installed_cli_without_force(executable, [*prefix, "--json"], workspace, environment)
+    assert code == 0 and not stderr and stdout.replace("\r\n", "\n").rstrip("\n") == render_session_summaries(expected_rows, json_output=True), (code, stdout, stderr)
+    verify_settled_history()
+    for arguments in (
+        [*prefix, "--query", "SYNTHETIC_PRIVATE_CANARY"],
+        ["--prompt", "synthetic unsupported runtime"],
+        ["--profile", "qa", "--db-directory", str(missing_db_path), "sessions", "list"],
+        ["--profile", "missing", "--db-directory", str(missing_db_path), "sessions", "list"],
+    ):
+        code, stdout, stderr = _run_installed_cli_without_force(executable, arguments, workspace, environment)
+        assert code == 2 and "Native Windows" in stderr and "SYNTHETIC_PRIVATE_CANARY" not in stdout + stderr
+        assert not stdout
+    assert hashlib.sha256(Path(database).read_bytes()).hexdigest() == digest
+    assert hashlib.sha256((Path(missing_db_path) / "sessions.db").read_bytes()).hexdigest() == missing_image.sha256
+    assert {entry.name for entry in Path(missing_db_path).iterdir()} == {"sessions.db"}
+    verify_settled_history()
 
 
 def test_stage_private_bytes_creates_verified_exact_content(private_directory):
