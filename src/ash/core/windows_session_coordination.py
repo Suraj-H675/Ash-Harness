@@ -14,6 +14,7 @@ from ash.safety.windows_anchored_read import (
     WindowsStorageIdentity,
 )
 from ash.safety.windows_private_file import (
+    open_existing_private_windows_database_lock,
     open_private_windows_database_lock,
     verify_private_windows_database_directory,
 )
@@ -44,11 +45,11 @@ class WindowsSessionFileLease:
     """Keep exactly one native lock handle owner live until SessionStore releases."""
 
     def __init__(
-        self, db_path: str, directory: WindowsSessionCoordinationDirectory, *, exclusive: bool,
+        self, db_path: str, directory: WindowsSessionCoordinationDirectory, *, exclusive: bool, existing_only: bool = False,
     ) -> None:
         self._active = False
         self._started = False
-        self._scope = self._hold(PureWindowsPath(db_path), directory, exclusive=exclusive)
+        self._scope = self._hold(PureWindowsPath(db_path), directory, exclusive=exclusive, existing_only=existing_only)
 
     def acquire(self) -> None:
         if self._started:
@@ -59,7 +60,7 @@ class WindowsSessionFileLease:
     @contextmanager
     def _hold(
         self, database: PureWindowsPath, directory: WindowsSessionCoordinationDirectory,
-        *, exclusive: bool,
+        *, exclusive: bool, existing_only: bool,
     ) -> Iterator[None]:
         if os.name != "nt" or not database.is_absolute() or len(database.drive) != 2 or not database.name:
             raise OSError("Windows session database coordination requires a native absolute local path")
@@ -67,20 +68,22 @@ class WindowsSessionFileLease:
             with retain_pinned_windows_directory(
                 directory.handle, directory_identity=directory.identity,
             ) as retained_parent:
-                yield from self._hold_lock(database, retained_parent, directory.identity, exclusive=exclusive)
+                yield from self._hold_lock(database, retained_parent, directory.identity, exclusive=exclusive, existing_only=existing_only)
         finally:
             self._active = False
 
     def _hold_lock(
         self, database: PureWindowsPath, parent: int, identity: WindowsStorageIdentity,
-        *, exclusive: bool,
+        *, exclusive: bool, existing_only: bool,
     ) -> Iterator[None]:
         verify_private_windows_database_directory(
             parent, directory_identity=identity, expected_path=database.parent,
         )
-        with open_private_windows_database_lock(
-            parent, f".{database.name}.ash-lock", directory_identity=identity,
-        ) as handle:
+        lock_name = f".{database.name}.ash-lock"
+        scope = (open_existing_private_windows_database_lock(parent, lock_name, directory_identity=identity,
+                                                           expected_parent_path=database.parent)
+                 if existing_only else open_private_windows_database_lock(parent, lock_name, directory_identity=identity))
+        with scope as handle:
             verify_private_windows_database_directory(
                 parent, directory_identity=identity, expected_path=database.parent,
             )

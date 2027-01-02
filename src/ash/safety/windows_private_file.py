@@ -109,6 +109,7 @@ class _PrivateOpen(Enum):
     NEW_EMPTY_FILE = auto()
     NEW_STAGED_FILE = auto()
     DATABASE_LOCK = auto()
+    EXISTING_DATABASE_LOCK = auto()
     EXISTING_DATABASE = auto()
     EXISTING_READONLY_DATABASE = auto()
     OPEN_OR_CREATE_DATABASE = auto()
@@ -385,8 +386,10 @@ class _WindowsPrivateFileApi:
 
     def open_coordination_lock_relative(
         self, parent: int, name: bytes, security: _PrivateSecurity,
+        *, existing_only: bool = False,
     ) -> AbstractContextManager[int]:
-        return self._own_relative_private(parent, name, security, purpose=_PrivateOpen.DATABASE_LOCK)
+        purpose = _PrivateOpen.EXISTING_DATABASE_LOCK if existing_only else _PrivateOpen.DATABASE_LOCK
+        return self._own_relative_private(parent, name, security, purpose=purpose)
 
     def open_staged_relative(
         self, parent: int, name: bytes, security: _PrivateSecurity,
@@ -483,6 +486,9 @@ class _WindowsPrivateFileApi:
         if purpose is _PrivateOpen.DATABASE_LOCK:
             access, sharing = _FILE_GENERIC_READ, 0x01  # FILE_SHARE_READ.
             disposition, expected = _FILE_OPEN_IF, (_FILE_OPENED, _FILE_CREATED)
+        elif purpose is _PrivateOpen.EXISTING_DATABASE_LOCK:
+            access, sharing, attributes = _FILE_GENERIC_READ, 0x01, 0
+            disposition, expected = _FILE_OPEN, (_FILE_OPENED,)
         elif purpose is _PrivateOpen.NEW_STAGED_FILE:
             if effect is None:
                 raise ValueError("private staging requires effect tracking")
@@ -548,7 +554,7 @@ class _WindowsPrivateFileApi:
         if not handle.value or handle.value == ctypes.c_void_p(-1).value:
             raise OSError("Windows private file open did not return a valid handle")
         if result != 0 or io.information not in expected:
-            if purpose is _PrivateOpen.DATABASE_LOCK:
+            if purpose in {_PrivateOpen.DATABASE_LOCK, _PrivateOpen.EXISTING_DATABASE_LOCK}:
                 raise OSError("Windows private coordination file was not opened or created synchronously")
             if purpose is _PrivateOpen.NEW_EMPTY_FILE:
                 raise OSError("Windows private file creation was not exclusive and synchronous")
@@ -706,6 +712,25 @@ def open_private_windows_database_lock(
             yield handle
 
 
+@contextmanager
+def open_existing_private_windows_database_lock(
+    directory: int, name: str, *, directory_identity: WindowsStorageIdentity, expected_parent_path: PureWindowsPath,
+) -> Iterator[int]:
+    """Open only the exact existing private empty lock; never create or repair it."""
+    if not name.startswith(".") or not name.endswith(".ash-lock") or len(name) <= len("..ash-lock"):
+        raise ValueError("Windows database coordination requires a dedicated lock name")
+    leaf = _storage_leaf_bytes(name)
+    api = _windows_private_api()
+    with api.private_security() as security:
+        _verify_database_directory(api, directory, directory_identity, expected_parent_path, security)
+        with api.open_coordination_lock_relative(directory, leaf, security, existing_only=True) as handle:
+            _verify_private_child(api, directory, directory_identity, handle, security)
+            if api.local_ntfs_path(handle).parts != (expected_parent_path / name).parts:
+                raise OSError("Windows existing coordination lock name changed")
+            _verify_database_directory(api, directory, directory_identity, expected_parent_path, security)
+            yield handle
+
+
 def verify_private_windows_database_directory(
     directory: int, *, directory_identity: WindowsStorageIdentity, expected_path: PureWindowsPath,
 ) -> None:
@@ -733,6 +758,29 @@ def _verify_database_directory(
     # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, owner and SYSTEM only.
     api.verify_protected_acl(directory, security, entry_flags=0x03)
     _check_handle(api.storage.info(directory), directory=True, expected=identity)
+
+
+@contextmanager
+def open_existing_private_windows_database_directory(
+    parent: int, *, parent_identity: WindowsStorageIdentity, expected_path: PureWindowsPath,
+) -> Iterator[WindowsPrivateDirectory]:
+    """Open only a strict existing DB directory relative to a held ordinary parent."""
+    leaf = _storage_leaf_bytes(expected_path.name)
+    api = _windows_private_api()
+    with api.private_security(directory=True) as security:
+        def verify_parent() -> None:
+            _check_handle(api.storage.info(parent), directory=True, expected=parent_identity)
+            if api.local_ntfs_path(parent).parts != expected_path.parent.parts:
+                raise OSError("Windows existing database ancestor path changed")
+
+        verify_parent()
+        with api.open_private_directory_relative(parent, leaf, security, create=False) as child:
+            identity = api.storage.info(child).identity
+            if identity == parent_identity or identity.volume_serial_number != parent_identity.volume_serial_number:
+                raise OSError("Windows existing database directory crossed its parent identity")
+            _verify_database_directory(api, child, identity, expected_path, security)
+            verify_parent()
+            yield WindowsPrivateDirectory(child, identity, False)
 
 
 @contextmanager

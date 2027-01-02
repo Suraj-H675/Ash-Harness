@@ -815,6 +815,92 @@ def test_installed_wheel_native_session_history(private_directory, current_sessi
         assert {entry.name for entry in directory.iterdir()} == {"history-fixture"}
 
 
+def test_native_existing_profile_database_requires_existing_lock_and_holds_exact_chain(private_directory):
+    from ash.core.windows_profile_admission import open_existing_windows_profile_database
+    from ash.safety.session_file_lock import _try_windows_handle_lock
+
+    directory, handle, identity, expected = private_directory
+    with private.open_private_windows_directory(handle, ".ash", directory_identity=identity, expected_parent_path=expected) as state:
+        with private.open_private_windows_directory(state.handle, "db", directory_identity=state.identity,
+                                                   expected_parent_path=expected / ".ash") as db:
+            db_path = expected / ".ash" / "db"
+            payload = b"synthetic existing database image"
+            staged = private.stage_private_windows_bytes(db.handle, "sessions.db", payload,
+                                                         directory_identity=db.identity, expected_parent_path=db_path)
+            lock_name = ".sessions.db.ash-lock"
+            with pytest.raises(FileNotFoundError):
+                with open_existing_windows_profile_database("default", Path(db_path), home=directory):
+                    pytest.fail("Missing existing lock must not be created")
+            assert {entry.name for entry in Path(db_path).iterdir()} == {"sessions.db"}
+            with private.open_private_windows_database_lock(db.handle, lock_name, directory_identity=db.identity):
+                pass
+            with open_existing_windows_profile_database("default", Path(db_path), home=directory) as admitted:
+                assert admitted.directory.identity == db.identity
+                assert admitted.database.identity == staged.identity
+                assert admitted.path == db_path / "sessions.db"
+                admitted.verify()
+                with private.open_private_windows_database_lock(db.handle, lock_name, directory_identity=db.identity) as contender:
+                    release = _try_windows_handle_lock(contender, exclusive=False)
+                    if release is not None:
+                        release()
+                        pytest.fail("Existing profile admission did not hold an exclusive lock")
+                assert private._windows_private_api().read_bounded_file_digest(admitted.database.handle, len(payload)) == staged.sha256
+            with private.open_private_windows_database_lock(db.handle, lock_name, directory_identity=db.identity) as contender:
+                release = _try_windows_handle_lock(contender, exclusive=True)
+                assert release is not None
+                release()
+            assert {entry.name for entry in Path(db_path).iterdir()} == {"sessions.db", lock_name}
+            assert (Path(db_path) / "sessions.db").read_bytes() == payload
+
+
+def test_native_existing_profile_admission_refuses_wrong_path_and_redirect(private_directory, monkeypatch):
+    from ash.core.windows_profile_admission import open_existing_windows_profile_database
+    from ash.safety.windows_workspace_read import _workspace_read_api
+
+    directory, _handle, _identity, _expected = private_directory
+    outside = directory / "outside"
+    outside.mkdir()
+    junction = directory / ".ash"
+    cmd = Path(os.environ["SYSTEMROOT"]) / "System32" / "cmd.exe"
+    created = subprocess.run([str(cmd), "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+                             capture_output=True, timeout=10, check=False)
+    assert created.returncode == 0 and junction.is_junction()
+    api = _workspace_read_api()
+    opened = []
+    original = api.open_child
+
+    def observe(parent, name):
+        opened.append(name)
+        return original(parent, name)
+
+    monkeypatch.setattr(api, "open_child", observe)
+    try:
+        with pytest.raises(ValueError):
+            with open_existing_windows_profile_database("QA", directory / "other", home=directory):
+                pytest.fail("Nonconventional profile path must refuse")
+        assert not opened
+        with pytest.raises(OSError):
+            with open_existing_windows_profile_database("QA", junction / "profiles" / "qa" / "db", home=directory):
+                pytest.fail("Profile junction must refuse")
+        assert opened[-1] == ".ash" and "profiles" not in opened
+        assert not list(outside.iterdir())
+    finally:
+        junction.rmdir()
+
+
+def test_native_existing_profile_admission_does_not_repair_inherited_db_acl(private_directory):
+    from ash.core.windows_profile_admission import open_existing_windows_profile_database
+
+    directory, handle, identity, expected = private_directory
+    with private.open_private_windows_directory(handle, ".ash", directory_identity=identity, expected_parent_path=expected):
+        db = directory / ".ash" / "db"
+        db.mkdir()  # Inherited rather than explicitly protected private ACL.
+        with pytest.raises(OSError, match="owner or ACL"):
+            with open_existing_windows_profile_database("default", db, home=directory):
+                pytest.fail("Inherited ACL must not be repaired or admitted")
+        assert list(db.iterdir()) == []
+
+
 def test_stage_private_bytes_creates_verified_exact_content(private_directory):
     directory, handle, identity, expected = private_directory
     payload = bytes(range(256)) * 8193
