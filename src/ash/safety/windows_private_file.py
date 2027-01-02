@@ -577,11 +577,20 @@ class _WindowsPrivateFileApi:
                 raise OSError("Windows private stage write made invalid progress")
             offset += count.value
         self._require_success(self._flush(handle))
+        result = self.read_bounded_file_digest(handle, len(payload))
+        if result != hashlib.sha256(payload).hexdigest():
+            raise OSError("Windows private stage readback did not match written bytes")
+        return result
+
+    def read_bounded_file_digest(self, handle: int, expected_size: int) -> str:
+        """Bounded same-handle read; caller owns the file and excludes writers."""
+        if not 0 <= expected_size <= _MAX_PRIVATE_STAGE_BYTES:
+            raise ValueError("Windows private digest size exceeds its limit")
         self._seek_start(handle)
         digest = hashlib.sha256()
         total = 0
         while True:
-            requested = min(1024 * 1024, len(payload) + 1 - total)
+            requested = min(1024 * 1024, expected_size + 1 - total)
             buffer = ctypes.create_string_buffer(requested)
             count = ctypes.c_uint32()
             self._require_success(self._read(handle, buffer, requested, ctypes.byref(count), None))
@@ -590,14 +599,14 @@ class _WindowsPrivateFileApi:
             if not count.value:
                 break
             total += count.value
-            if total > len(payload):
+            if total > expected_size:
                 raise OSError("Windows private stage readback exceeded expected size")
             digest.update(buffer.raw[:count.value])
         size = self.storage._query_as(
             handle, _FILE_STANDARD_INFO, _FileStandardInfo
         ).end_of_file
         result = digest.hexdigest()
-        if total != len(payload) or size != len(payload) or result != hashlib.sha256(payload).hexdigest():
+        if total != expected_size or size != expected_size:
             raise OSError("Windows private stage readback did not match written bytes")
         return result
 

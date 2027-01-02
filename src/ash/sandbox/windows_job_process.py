@@ -587,6 +587,7 @@ class _DuplexPipes:
         self._owned = owned
         self.stdin: int | None = None
         self.output = _OutputPipes(owned)
+        self.parent_ends_released = False
 
     @contextmanager
     def open_stdin_reader(self) -> Iterator[int]:
@@ -612,13 +613,19 @@ class _DuplexPipes:
 def _capture_duplex_pipes() -> Iterator[_DuplexPipes]:
     """Parent ends outlive launch; supervisor must confirm child settlement first."""
     owned = ExitStack()
+    pipes = _DuplexPipes(owned)
+
+    def close() -> None:
+        owned.close()
+        pipes.parent_ends_released = True
+
     try:
-        yield _DuplexPipes(owned)
+        yield pipes
     except BaseException as error:
-        _finish((owned.close,), primary=error)
+        _finish((close,), primary=error)
         raise
     else:
-        owned.close()
+        close()
 
 
 @dataclass

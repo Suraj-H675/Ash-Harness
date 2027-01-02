@@ -16,7 +16,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from collections.abc import Callable
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from ash.core import windows_sqlite_wire as wire, windows_sqlite_worker
 from ash.core.windows_session_coordination import (
@@ -44,6 +45,10 @@ _WORKER_SOURCES = (
     "ash/core/windows_sqlite_worker.py", "ash/core/windows_sqlite_wire.py",
     "ash/json_utils.py", "ash/safety/windows_anchored_read.py",
 )
+_SESSION_WORKER_SOURCES = _WORKER_SOURCES + (
+    "ash/core/windows_session_record_worker.py", "ash/core/windows_session_record_wire.py",
+    "ash/core/session_record.py", "ash/sqlite_utils.py", "ash/safety/anchored_fs.py",
+)
 _WORKER_BOOTSTRAP = """
 import hashlib, importlib, importlib.util, json, os, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -59,9 +64,15 @@ for relative, digest in manifest.items():
     if source.resolve(strict=True) != source or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
         raise SystemExit(2)
 sys.path.insert(0, str(root))
-name = 'ash.core.windows_sqlite_worker'
+mode = sys.argv[4]
+if mode == 'metadata':
+    name = 'ash.core.windows_sqlite_worker'
+elif mode in ('create', 'reconcile'):
+    name = 'ash.core.windows_session_record_worker'
+else:
+    raise SystemExit(2)
 spec = importlib.util.find_spec(name)
-if spec is None or pathlib.Path(spec.origin) != root / 'ash/core/windows_sqlite_worker.py':
+if spec is None or pathlib.Path(spec.origin) != root / (name.replace('.', '/') + '.py'):
     raise SystemExit(2)
 worker = importlib.import_module(name)
 for relative in manifest:
@@ -69,11 +80,11 @@ for relative in manifest:
     module = sys.modules.get(module_name)
     if module is None or pathlib.Path(module.__file__) != root / relative:
         raise SystemExit(2)
-raise SystemExit(worker.main())
+raise SystemExit(worker.main() if mode == 'metadata' else worker.main(mode))
 """
 
 
-def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: str) -> tuple[str, tuple[str, ...], str]:
+def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: str, mode: str = "metadata") -> tuple[str, tuple[str, ...], str]:
     source_root = Path(__file__).resolve(strict=True).parents[2]
     venv = Path(sys.prefix).resolve(strict=True)
     if venv != source_root.parent / ".venv" or Path(sys.executable).resolve(strict=True) != venv / "Scripts/python.exe":
@@ -89,15 +100,24 @@ def _qualification_worker_launch(*, cache_prefix: Path, expected_base_sha256: st
         raise OSError("SQLite qualification base interpreter digest changed")
     if os.path.lexists(cache_prefix):
         raise OSError("SQLite qualification cache prefix must be absent")
+    sources: tuple[str, ...]
+    if mode == "metadata":
+        sources = _WORKER_SOURCES
+        worker_path = "ash/core/windows_sqlite_worker.py"
+    elif mode in {"create", "reconcile"}:
+        sources = _SESSION_WORKER_SOURCES
+        worker_path = "ash/core/windows_session_record_worker.py"
+    else:
+        raise ValueError("Unsupported SQLite qualification worker mode")
     manifest = {}
-    for relative in _WORKER_SOURCES:
+    for relative in sources:
         path = source_root / relative
         if path.resolve(strict=True) != path:
             raise OSError("SQLite qualification source is redirected")
         manifest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
     if Path(windows_sqlite_worker.__file__).resolve(strict=True) != source_root / "ash/core/windows_sqlite_worker.py":
         raise OSError("SQLite qualification worker origin does not match its source manifest")
-    return str(base), ("-I", "-S", "-B", "-c", _WORKER_BOOTSTRAP, str(source_root), json.dumps(manifest), str(cache_prefix)), manifest["ash/core/windows_sqlite_worker.py"]
+    return str(base), ("-I", "-S", "-B", "-c", _WORKER_BOOTSTRAP, str(source_root), json.dumps(manifest), str(cache_prefix), mode), manifest[worker_path]
 
 
 def _verify_worker_hello(hello: dict[str, Any], *, pid: int, path: str, digest: str) -> None:
@@ -119,10 +139,11 @@ class WindowsSQLiteActorQualification:
 
 
 class _Transport:
-    def __init__(self, pipes: job._DuplexPipes, cancel: threading.Event) -> None:
+    def __init__(self, pipes: job._DuplexPipes, cancel: threading.Event, *, parse_reply: Callable[..., dict[str, Any]] = wire.parse_reply) -> None:
         self._pipes = pipes
         self._cancel = cancel
         self._stderr_bytes = 0
+        self._parse_reply = parse_reply
 
     def _poll(self, deadline: float) -> None:
         if self._cancel.is_set():
@@ -172,7 +193,7 @@ class _Transport:
         deadline = time.monotonic() + timeout
         self._write(wire.encode_frame(message), deadline)
         length = wire.frame_length(self._read(4, deadline))
-        reply = wire.parse_reply(
+        reply = self._parse_reply(
             self._read(length, deadline), nonce=message["nonce"],
             sequence=message["id"], operation=message["op"],
         )
@@ -315,15 +336,31 @@ def qualify_supervised_readonly_windows_store(
                 primary.add_note("Closing the SQLite actor coordination lease also failed.")
 
 
-def _exercise_worker(
-    expected_path: PureWindowsPath, expected_identity: WindowsStorageIdentity,
+@dataclass
+class _WorkerReceipt:
+    settlement: job.WindowsJobObservation | None = None
+    postverified: bool = False
+    handles_released: bool = False
+    pipes: job._DuplexPipes | None = None
+
+    @property
+    def terminal_and_released(self) -> bool:
+        return bool(self.settlement is not None and self.settlement.root_signaled
+                    and self.settlement.active_processes == 0 and self.postverified and self.handles_released
+                    and self.pipes is not None and self.pipes.parent_ends_released)
+
+
+@contextmanager
+def _owned_qualification_worker(
+    expected_path: PureWindowsPath,
     verify: Callable[[], None], cancel: threading.Event, uncertainty: threading.Event, timeout: float,
-    expected_base_sha256: str,
-) -> WindowsSQLiteActorQualification:
+    expected_base_sha256: str, receipt: _WorkerReceipt, *, mode: str = "metadata",
+    parse_reply: Callable[..., dict[str, Any]] = wire.parse_reply,
+) -> Iterator[tuple[job.WindowsOwnedJobProcess, _Transport, str, str]]:
     nonce = secrets.token_hex(16)
     cache_prefix = Path(expected_path.parent) / f".actor-cache-{nonce}"
     executable, arguments, module_digest = _qualification_worker_launch(
-        cache_prefix=cache_prefix, expected_base_sha256=expected_base_sha256,
+        cache_prefix=cache_prefix, expected_base_sha256=expected_base_sha256, mode=mode,
     )
     system = os.environ["SystemRoot"]
     home = str(expected_path.parent)
@@ -331,6 +368,7 @@ def _exercise_worker(
                    "HOME": home, "USERPROFILE": home, "APPDATA": home, "LOCALAPPDATA": home,
                    "TEMP": home, "TMP": home}
     with job._capture_duplex_pipes() as pipes:
+        receipt.pipes = pipes
         startup = job._prepare_owned_job(
             executable, arguments,
             home, environment,
@@ -346,26 +384,8 @@ def _exercise_worker(
                 raise OSError("SQLite qualification cache prefix must be absent")
             with pipes.open_stdin_reader() as reader:
                 owner = startup.start(pipes.output, reader=reader)
-            transport = _Transport(pipes, cancel)
-
-            def request(operation: str, sequence: int, **extra: Any) -> dict[str, Any]:
-                return transport.request({
-                    "version": 1, "nonce": nonce, "id": sequence, "op": operation, **extra,
-                }, timeout)
-
-            hello = request("hello", 0, database={
-                "path": str(expected_path), "volume": expected_identity.volume_serial_number,
-                "file_id": expected_identity.file_id.hex(),
-            })
-            _verify_worker_hello(hello, pid=owner.pid, path=str(expected_path), digest=module_digest)
-            verify()
-            first = request("inspect", 1)
-            verify()
-            second = request("inspect", 2)
-            verify()
-            if first != second:
-                raise wire.WireError("SQLite actor metadata changed between operations")
-            request("close", 3)
+            transport = _Transport(pipes, cancel, parse_reply=parse_reply)
+            yield owner, transport, module_digest, nonce
             graceful = True
         except BaseException as exc:
             primary = exc
@@ -374,9 +394,11 @@ def _exercise_worker(
             settlement = _settle_retained_startup(
                 startup, graceful=graceful, uncertainty=uncertainty, timeout=timeout,
             )
+            receipt.settlement = settlement
             cleanup = primary
             try:
                 verify()
+                receipt.postverified = True
             except BaseException as exc:
                 if cleanup is None:
                     cleanup = exc
@@ -384,6 +406,7 @@ def _exercise_worker(
                     cleanup.add_note("Post-settlement SQLite actor verification also failed.")
             try:
                 _release_settled_startup(startup)
+                receipt.handles_released = True
             except BaseException as exc:
                 if cleanup is None:
                     cleanup = exc
@@ -393,4 +416,34 @@ def _exercise_worker(
                 raise cleanup
         if uncertainty.is_set() or not settlement.root_signaled or settlement.root_exit_code != 0:
             raise OSError("SQLite actor did not complete cleanly")
-        return WindowsSQLiteActorQualification(owner.pid, (first, second), expected_identity, settlement)
+
+
+def _exercise_worker(
+    expected_path: PureWindowsPath, expected_identity: WindowsStorageIdentity,
+    verify: Callable[[], None], cancel: threading.Event, uncertainty: threading.Event, timeout: float,
+    expected_base_sha256: str,
+) -> WindowsSQLiteActorQualification:
+    receipt = _WorkerReceipt()
+    with _owned_qualification_worker(
+        expected_path, verify, cancel, uncertainty, timeout, expected_base_sha256, receipt,
+    ) as (owner, transport, module_digest, nonce):
+        def request(operation: str, sequence: int, **extra: Any) -> dict[str, Any]:
+            return transport.request({
+                "version": 1, "nonce": nonce, "id": sequence, "op": operation, **extra,
+            }, timeout)
+
+        hello = request("hello", 0, database={
+            "path": str(expected_path), "volume": expected_identity.volume_serial_number,
+            "file_id": expected_identity.file_id.hex(),
+        })
+        _verify_worker_hello(hello, pid=owner.pid, path=str(expected_path), digest=module_digest)
+        verify()
+        first = request("inspect", 1)
+        verify()
+        second = request("inspect", 2)
+        verify()
+        if first != second:
+            raise wire.WireError("SQLite actor metadata changed between operations")
+        request("close", 3)
+    assert receipt.settlement is not None
+    return WindowsSQLiteActorQualification(owner.pid, (first, second), expected_identity, receipt.settlement)

@@ -36,6 +36,7 @@ from ash.core.windows_session_coordination import (
     WindowsSessionCoordinationDirectory,
     WindowsSessionFileLease,
 )
+from ash.core.session_record import SessionInsertRow, insert_session_record
 from ash.providers.identifiers import MAX_MODEL_IDENTIFIER_BYTES
 
 from ash.safety.anchored_fs import AnchoredDirectory, AnchoredFilesystemError
@@ -3833,16 +3834,9 @@ class SessionStore:
         )
         updated_at = session.updated_at or session.created_at
 
-        conn.execute(
-            """
-            INSERT INTO sessions (
-                session_id, project_path, project_key, created_at, updated_at,
-                model, permission_mode, parent_session_id, root_session_id,
-                fork_message_count, branch_name, branch_summary, depth, exclude_discovered_skills
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
+        insert_session_record(
+            conn,
+            SessionInsertRow(
                 session.session_id,
                 session.project_path,
                 canonical_project_path,

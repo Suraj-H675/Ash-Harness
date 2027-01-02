@@ -497,6 +497,178 @@ def test_native_actor_fault_settles_before_releasing_pin_and_lease(private_direc
         release_lease()
 
 
+@pytest.mark.parametrize("scenario", ["success", "partial", "lost-ack"])
+def test_native_supervised_session_record_reconciles_without_replay(private_directory, current_session_schema, monkeypatch, scenario):
+    from concurrent.futures import Future
+    from contextlib import closing, contextmanager
+    from datetime import datetime, timezone
+    import sqlite3
+    import sys
+    import threading
+    from uuid import uuid4
+
+    from ash.core import session, windows_session_record_actor as actor
+    from ash.core import windows_session_record_wire as wire, windows_sqlite_actor as shared
+    from ash.core.windows_session_coordination import WindowsSessionCoordinationDirectory
+    from ash.core.windows_sqlite_wire import WireError
+    from ash.safety.session_file_lock import _try_windows_handle_lock
+
+    directory, handle, identity, expected = private_directory
+    anchor, store = current_session_schema
+    payload = anchor.serialize()
+    assert anchor.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+    expected_base_sha256 = hashlib.sha256(Path(sys._base_executable).read_bytes()).hexdigest()
+    with private.open_private_windows_directory(handle, "record-fixture", directory_identity=identity, expected_parent_path=expected) as child:
+        assert child.created
+        child_path = directory / "record-fixture"
+        child_expected = expected / "record-fixture"
+        name = "session record #%.db"
+        database_path = child_expected / name
+        staged = private.stage_private_windows_bytes(child.handle, name, payload, directory_identity=child.identity, expected_parent_path=child_expected)
+        assert staged.sha256 == hashlib.sha256(payload).hexdigest() and staged.size == len(payload)
+        synthetic_time = datetime(2027, 1, 2, 1, 2, 3, tzinfo=timezone.utc)
+        fields = {"session_id": str(uuid4()), "project_path": session.normalize_project_path(child_path),
+                  "created_at": synthetic_time.isoformat(), "updated_at": synthetic_time.isoformat(),
+                  "model": "synthetic-model", "permission_mode": "plan", "exclude_discovered_skills": True}
+        expected_row = wire.root_insert_row(fields)._asdict()
+        # Independent clone through actual SessionStore validation and row
+        # construction. The staged database remains empty before dispatch.
+        with closing(sqlite3.connect(":memory:")) as clone:
+            clone.deserialize(payload)
+            clone.row_factory = sqlite3.Row
+            monkeypatch.setattr(session, "_utc_now", lambda: synthetic_time)
+            with clone:
+                store._create_session_record(clone, str(child_path), session_id=fields["session_id"], model=fields["model"],
+                                             permission_mode=fields["permission_mode"], exclude_discovered_skills=True)
+            row = dict(clone.execute("SELECT * FROM sessions WHERE session_id=?", (fields["session_id"],)).fetchone())
+            assert {key: row[key] for key in expected_row} == expected_row
+            assert all(row[key] == value for key, value in actor_defaults().items())
+
+        binding = WindowsSessionCoordinationDirectory(child.handle, child.identity)
+        cancel, uncertainty = threading.Event(), threading.Event()
+        future = Future()
+        operations, dispatches, receipts, owners, terminations, child_rows = [], [], [], [], [], []
+        original_worker = actor._owned_qualification_worker
+        original_request = shared._Transport.request
+        original_write = shared._Transport._write
+        original_terminate = shared.job.WindowsOwnedJobProcess._request_termination
+        lock_name = f".{name}.ash-lock"
+        kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True, winmode=0x800)
+        create_file = _bind(kernel, "CreateFileW", ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+
+        def assert_custody():
+            with private.open_private_windows_database_lock(child.handle, lock_name, directory_identity=child.identity) as contender:
+                release = _try_windows_handle_lock(contender, exclusive=False)
+                if release is not None:
+                    release()
+                    pytest.fail("Session qualification released exclusive lease while worker custody remained")
+            # A DELETE-access open is only a sharing witness; never set a
+            # delete disposition or mutate the synthetic database.
+            probe = create_file(str(database_path), 0x00010000, 7, None, 3, 0x00200000, None)
+            if probe and probe != ctypes.c_void_p(-1).value:
+                private._windows_private_api().storage.close(probe)
+                pytest.fail("Session qualification main pin permitted delete sharing")
+            assert ctypes.get_last_error() == 32
+
+        @contextmanager
+        def observe_worker(*args, mode, parse_reply):
+            receipt = args[-1]
+            if mode == "reconcile":
+                assert len(receipts) == 1 and receipts[0][0] == "create" and receipts[0][1].terminal_and_released
+                assert_custody()
+            try:
+                with original_worker(*args, mode=mode, parse_reply=parse_reply) as worker:
+                    owners.append(worker[0])
+                    assert_custody()
+                    yield worker
+            finally:
+                if receipt.terminal_and_released:
+                    assert_custody()
+                receipts.append((mode, receipt))
+
+        def request(self, message, timeout):
+            op = message["op"]
+            operations.append((message.get("mode"), op))
+            assert_custody()
+            reply = original_request(self, message, 0.5 if scenario == "partial" and op == "create" else timeout)
+            if op == "create":
+                child_rows.append(reply["row"])
+                assert {name + "-wal", name + "-shm"} <= {entry.name for entry in child_path.iterdir()}
+                if scenario == "lost-ack":
+                    # The worker actually committed and emitted the receipt;
+                    # the parent qualification never sees that successful result.
+                    raise WireError("Synthetic postcommit lost acknowledgement")
+            return reply
+
+        def write(self, data, deadline):
+            if operations[-1][1] == "create":
+                if scenario == "partial":
+                    original_write(self, data[:5], deadline)
+                    dispatches.append((5, len(data)))
+                    return
+                dispatches.append((len(data), len(data)))
+            return original_write(self, data, deadline)
+
+        def terminate(self):
+            terminations.append(self)
+            return original_terminate(self)
+
+        monkeypatch.setattr(actor, "_owned_qualification_worker", observe_worker)
+        monkeypatch.setattr(shared._Transport, "request", request)
+        monkeypatch.setattr(shared._Transport, "_write", write)
+        monkeypatch.setattr(shared.job.WindowsOwnedJobProcess, "_request_termination", terminate)
+
+        def supervise():
+            try:
+                future.set_result(actor.qualify_supervised_session_record(
+                    binding, expected_path=database_path, staged=staged, fields=fields, cancel=cancel,
+                    uncertainty=uncertainty, expected_base_sha256=expected_base_sha256,
+                ))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        supervisor = threading.Thread(target=supervise, daemon=False)
+        supervisor.start()
+        try:
+            result = future.result(timeout=40)
+        finally:
+            cancel.set()
+            supervisor.join()
+        assert not uncertainty.is_set()
+        assert result.outcome == ("absent" if scenario == "partial" else "committed")
+        assert result.row == (None if scenario == "partial" else expected_row)
+        assert result.create_acknowledged is (scenario == "success")
+        assert result.session_id == fields["session_id"]
+        assert [mode for mode, _ in receipts] == ["create", "reconcile"]
+        assert all(receipt.terminal_and_released for _, receipt in receipts)
+        assert len(owners) == 2 and owners[0] is not owners[1]
+        assert result.write_pid == owners[0].pid and result.reconcile_pid == owners[1].pid
+        assert operations.count((None, "create")) == 1 and len(dispatches) == 1
+        assert operations.count(("create", "hello")) == operations.count(("reconcile", "hello")) == 1
+        assert operations.count((None, "read")) == (2 if scenario == "success" else 1)
+        assert operations.count((None, "close")) == (2 if scenario == "success" else 1)
+        assert terminations == ([] if scenario == "success" else [owners[0]])
+        assert child_rows == ([] if scenario == "partial" else [expected_row])
+        if scenario == "partial":
+            assert dispatches[0][0] == 5 < dispatches[0][1]
+        else:
+            assert dispatches[0][0] == dispatches[0][1]
+        with private.open_private_windows_database_lock(child.handle, lock_name, directory_identity=child.identity) as contender:
+            release = _try_windows_handle_lock(contender, exclusive=True)
+            assert release is not None
+            release()
+        assert {entry.name for entry in child_path.iterdir()} <= {name, lock_name, name + "-wal", name + "-shm"}
+        assert {entry.name for entry in directory.iterdir()} == {"record-fixture"}
+        assert anchor.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+
+
+def actor_defaults():
+    from ash.core.windows_session_record_worker import _DEFAULTS
+
+    return _DEFAULTS
+
+
 def test_stage_private_bytes_creates_verified_exact_content(private_directory):
     directory, handle, identity, expected = private_directory
     payload = bytes(range(256)) * 8193
