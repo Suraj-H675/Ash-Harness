@@ -460,7 +460,10 @@ jobs:
               assert reported.returncode == 0 and reported.stdout.strip() == f"ash {version}".encode()
               help_text = cli("--help")
               assert help_text.returncode == 0 and b"usage: ash" in help_text.stdout
-              runtime = cli("sessions", "list")
+              history = cli("sessions", "list")
+              assert history.returncode == 2 and not history.stdout
+              assert b"Native Windows session list requires explicit --profile, --db-directory, current ASH_WORKSPACE_ROOT" in history.stderr
+              runtime = cli("--prompt", "synthetic unsupported runtime")
               assert runtime.returncode == 2 and not runtime.stdout
               assert b"Native Windows is not currently supported by Ash." in runtime.stderr
               assert not any(home.iterdir()) and not any(workspace.iterdir())
