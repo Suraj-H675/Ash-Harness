@@ -194,7 +194,7 @@ def test_new_job_is_unnamed_noninherited_and_has_only_kill_on_close(monkeypatch)
     assert calls == [0x2000]
 
 
-@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("capture", [False, True, "duplex"])
 def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monkeypatch, capture):
     api = native._WindowsJobApi.__new__(native._WindowsJobApi)
     events = []
@@ -210,6 +210,12 @@ def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monk
         owned.callback(events.append, ("close", handle))
         return handle
 
+    def pipe_reader(fd, owned):
+        assert fd == 8
+        owned.callback(events.append, ("close", 88))
+        return 88
+
+    expected_reader = 88 if capture == "duplex" else 44
     expected_writers = [66, 77] if capture else [55]
 
     def init(buffer, slots, flags, output):
@@ -230,13 +236,13 @@ def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monk
         assert c.wstring_at(args) == _EXE and c.wstring_at(env) == "SystemRoot=C:\\Windows"
         assert set(lists) == {0x0002000D, 0x00020002}
         assert list(lists[0x0002000D][0]) == [11]
-        assert list(lists[0x00020002][0]) == [44, *expected_writers]
+        assert list(lists[0x00020002][0]) == [expected_reader, *expected_writers]
         assert lists[0x0002000D][1] == c.sizeof(c.c_void_p)
         assert lists[0x00020002][1] == (1 + len(expected_writers)) * c.sizeof(c.c_void_p)
         cfg = c.cast(startup, c.POINTER(native._StartupInfoEx)).contents
         assert cfg.attributes and cfg.info.size == c.sizeof(native._StartupInfoEx)
         assert (cfg.info.flags, cfg.info.stdin, cfg.info.stdout, cfg.info.stderr) == (
-            0x100, 44, expected_writers[0], expected_writers[-1],
+            0x100, expected_reader, expected_writers[0], expected_writers[-1],
         )
         info = c.cast(output, c.POINTER(native._ProcessInformation)).contents
         info.process, info.thread, info.pid = 22, 33, 101
@@ -246,17 +252,20 @@ def test_native_job_and_handle_attributes_are_exact_and_live_through_create(monk
     monkeypatch.setattr(c, "get_last_error", lambda: 122, raising=False)
     monkeypatch.setattr(api, "_null", null)
     monkeypatch.setattr(api, "_pipe_writer", pipe_writer)
+    monkeypatch.setattr(api, "_pipe_reader", pipe_reader, raising=False)
     monkeypatch.setattr(api, "_init_attributes", init, raising=False)
     monkeypatch.setattr(api, "_update_attribute", update, raising=False)
     monkeypatch.setattr(api, "_create", create, raising=False)
     monkeypatch.setattr(api, "require_no_thread_token", lambda: events.append(("thread-check", None)))
     monkeypatch.setattr(api, "_delete_attributes", lambda _: events.append(("attrs", "freed")), raising=False)
     process = native._ProcessInformation()
-    api.create_suspended(11, _EXE, _EXE, _CWD, "SystemRoot=C:\\Windows\0", process, (6, 7) if capture else None)
+    kwargs = {"reader": 8} if capture == "duplex" else {}
+    api.create_suspended(11, _EXE, _EXE, _CWD, "SystemRoot=C:\\Windows\0", process,
+                         (6, 7) if capture else None, **kwargs)
     assert (process.process, process.thread, process.pid) == (22, 33, 101)
     assert events == [
         ("thread-check", None), ("created-suspended", 22), ("attrs", "freed"),
-        *(("close", handle) for handle in reversed(expected_writers)), ("close", 44),
+        *(("close", handle) for handle in reversed(expected_writers)), ("close", expected_reader),
     ]
 
 
@@ -484,6 +493,50 @@ def test_capture_duplicates_only_explicit_pipe_writer(monkeypatch):
         assert api._pipe_writer(13, owned) == 702
         assert closed == []
     assert closed == [702]
+
+
+def test_duplex_input_duplicate_owns_output_before_dispatch(monkeypatch):
+    from contextlib import ExitStack
+
+    api = native._WindowsJobApi.__new__(native._WindowsJobApi)
+    closed = []
+    monkeypatch.setattr(api, "close", closed.append)
+    monkeypatch.setattr(api, "_process", lambda: 101, raising=False)
+    monkeypatch.setattr(api, "_file_type", lambda handle: 3, raising=False)
+    monkeypatch.setattr(native, "_descriptor_handle", lambda fd: 701)
+
+    def duplicate(source, handle, target, output, access, inherit, flags):
+        c.cast(output, c.POINTER(c.c_void_p)).contents.value = 702
+        raise OSError("synthetic failure after native output slot was populated")
+
+    monkeypatch.setattr(api, "_duplicate", duplicate, raising=False)
+    with pytest.raises(OSError, match="output slot"):
+        with ExitStack() as owned:
+            api._pipe_reader(13, owned)
+    assert closed == [702]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows anonymous pipe modes")
+def test_owned_duplex_input_parent_writer_is_nonblocking_under_backpressure():
+    with native._capture_duplex_pipes() as pipes:
+        with pipes.open_stdin_reader() as child_reader:
+            assert pipes.stdin is not None
+            assert not os.get_inheritable(child_reader)
+            assert not os.get_inheritable(pipes.stdin)
+            assert os.get_blocking(child_reader) and not os.get_blocking(pipes.stdin)
+            assert os.write(pipes.stdin, b"fixture") == 7
+            assert os.read(child_reader, 7) == b"fixture"
+            blocked = False
+            for _ in range(1024):
+                try:
+                    written = os.write(pipes.stdin, b"x" * 1024)
+                except BlockingIOError:
+                    blocked = True
+                    break
+                if written == 0:
+                    blocked = True
+                    break
+            assert blocked, "parent input pipe did not demonstrate bounded backpressure"
 
 
 @pytest.mark.asyncio

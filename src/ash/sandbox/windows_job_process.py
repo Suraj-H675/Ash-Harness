@@ -230,33 +230,49 @@ class _WindowsJobApi:
         return handle
 
     def _pipe_writer(self, fd: int, owned: ExitStack) -> int:
+        return self._pipe_endpoint(fd, owned, role="output capture", endpoint="writer")
+
+    def _pipe_reader(self, fd: int, owned: ExitStack) -> int:
+        return self._pipe_endpoint(fd, owned, role="input transport", endpoint="reader")
+
+    def _pipe_endpoint(self, fd: int, owned: ExitStack, *, role: str, endpoint: str) -> int:
         original = _descriptor_handle(fd)
         if not _valid_handle(original) or self._file_type(original) != 3:
-            raise WindowsJobError("Windows output capture requires an anonymous pipe")
+            raise WindowsJobError(f"Windows {role} requires an anonymous pipe")
         own_process = self._process()
         copied = _HANDLE()
+
+        def close_slot() -> None:
+            if _valid_handle(copied.value):
+                self.close(copied.value)
+
+        # Register the exact output cell before native duplication, so an
+        # interruption after the call writes it cannot lose the owner.
+        owned.callback(close_slot)
         _require(self._duplicate(
             own_process, original, own_process, c.byref(copied), 0, True, 2,
-        ), "output writer duplication")
+        ), f"{role} {endpoint} duplication")
         handle = copied.value
         if not _valid_handle(handle):
-            raise WindowsJobError("Windows output capture returned an invalid writer")
-        owned.callback(self.close, handle)
+            raise WindowsJobError(f"Windows {role} returned an invalid {endpoint}")
         flags = _DWORD()
-        _require(self._handle_information(handle, c.byref(flags)), "output handle verification")
+        _require(self._handle_information(handle, c.byref(flags)), f"{role} handle verification")
         if flags.value & 1 != 1 or self._file_type(handle) != 3:
-            raise WindowsJobError("Windows output capture did not obtain an inheritable pipe writer")
+            raise WindowsJobError(f"Windows {role} did not obtain an inheritable pipe {endpoint}")
         return handle
 
     def create_suspended(
         self, job: int, executable: str, command_line: str, cwd: str, environment: str,
         process: _ProcessInformation,
         writers: tuple[int, int] | None = None,
+        *, reader: int | None = None,
     ) -> None:
         # The caller owns the output structure before this call; even teardown
         # failure after CreateProcess cannot hide the suspended child handles.
+        if reader is not None and (writers is None or reader in writers or writers[0] == writers[1]):
+            raise ValueError("Windows duplex launch requires three distinct pipe ends")
         with ExitStack() as owned:
-            incoming = self._null(readable=True, owned=owned)
+            incoming = self._null(readable=True, owned=owned) if reader is None else self._pipe_reader(reader, owned)
             if writers is None:
                 output = error = self._null(readable=False, owned=owned)
             else:
@@ -564,6 +580,47 @@ def _capture_pipes() -> Iterator[_OutputPipes]:
         readers.close()
 
 
+class _DuplexPipes:
+    """Internally-created exact pipe ends, owned by a supervisor scope."""
+
+    def __init__(self, owned: ExitStack) -> None:
+        self._owned = owned
+        self.stdin: int | None = None
+        self.output = _OutputPipes(owned)
+
+    @contextmanager
+    def open_stdin_reader(self) -> Iterator[int]:
+        if self.stdin is not None:
+            raise WindowsJobError("Windows duplex input has already been opened")
+        # Called only by the dedicated supervisor; Python main-thread signals
+        # do not interrupt its os.pipe return/registration boundary.
+        reader, writer = os.pipe()
+        try:
+            self._owned.callback(os.close, writer)
+            if os.get_inheritable(reader) or os.get_inheritable(writer):
+                raise WindowsJobError("Anonymous input pipe handles unexpectedly inherit")
+            os.set_blocking(writer, False)
+            if os.get_blocking(writer) or not os.get_blocking(reader):
+                raise WindowsJobError("Unexpected mode for a Windows duplex input pipe")
+            self.stdin = writer
+            yield reader
+        finally:
+            os.close(reader)
+
+
+@contextmanager
+def _capture_duplex_pipes() -> Iterator[_DuplexPipes]:
+    """Parent ends outlive launch; supervisor must confirm child settlement first."""
+    owned = ExitStack()
+    try:
+        yield _DuplexPipes(owned)
+    except BaseException as error:
+        _finish((owned.close,), primary=error)
+        raise
+    else:
+        owned.close()
+
+
 @dataclass
 class _OwnedJobStartup:
     api: _WindowsJobApi
@@ -575,17 +632,27 @@ class _OwnedJobStartup:
     process: _ProcessInformation = field(default_factory=_ProcessInformation)
     owner: WindowsOwnedJobProcess | None = None
 
-    def start(self, output: _OutputPipes | None = None) -> WindowsOwnedJobProcess:
+    def start(
+        self, output: _OutputPipes | None = None, *, reader: int | None = None,
+    ) -> WindowsOwnedJobProcess:
         if output is None:
+            if reader is not None:
+                raise ValueError("Windows duplex launch requires owned output pipes")
             self.api.create_suspended(
                 self.job, self.executable, self.command, self.cwd, self.environment, self.process,
             )
         else:
             with output.open_writers() as writers:
-                self.api.create_suspended(
-                    self.job, self.executable, self.command, self.cwd,
-                    self.environment, self.process, writers,
-                )
+                if reader is None:
+                    self.api.create_suspended(
+                        self.job, self.executable, self.command, self.cwd,
+                        self.environment, self.process, writers,
+                    )
+                else:
+                    self.api.create_suspended(
+                        self.job, self.executable, self.command, self.cwd,
+                        self.environment, self.process, writers, reader=reader,
+                    )
         process, thread = self.process.process, self.process.thread
         if not _valid_handle(process) or not _valid_handle(thread) or not self.process.pid:
             raise WindowsJobError("Windows Job Object startup returned incomplete process ownership")

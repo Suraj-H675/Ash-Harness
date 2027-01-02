@@ -300,6 +300,203 @@ def test_native_coordinated_wal_commits_rolls_back_and_reopens(private_directory
             release()
 
 
+def test_native_supervised_sqlite_actor_reuses_one_process_and_lease(private_directory, monkeypatch):
+    from concurrent.futures import Future
+    import sys
+    import threading
+
+    from ash.core import windows_sqlite_actor as actor
+    from ash.core.windows_session_coordination import WindowsSessionCoordinationDirectory
+    from ash.safety.session_file_lock import _try_windows_handle_lock
+
+    directory, handle, identity, _ = private_directory
+    file, staged = _stage_sqlite_image(private_directory, "actor fixture #%.db")
+    binding = WindowsSessionCoordinationDirectory(handle, identity)
+    cancel = threading.Event()
+    uncertainty = threading.Event()
+    future = Future()
+    expected_base_sha256 = hashlib.sha256(Path(sys._base_executable).read_bytes()).hexdigest()
+    operations = []
+    original = actor._Transport.request
+
+    def observe_request(self, message, timeout):
+        operations.append(message["op"])
+        with private.open_private_windows_database_lock(
+            handle, f".{file.name}.ash-lock", directory_identity=identity,
+        ) as contender:
+            release = _try_windows_handle_lock(contender, exclusive=True)
+            if release is not None:
+                release()
+                pytest.fail("SQLite actor did not hold its shared coordination lease")
+        with pytest.raises(OSError):
+            with file.open("r+b"):
+                pytest.fail("SQLite actor main pin permitted ordinary write access")
+        return original(self, message, timeout)
+
+    monkeypatch.setattr(actor._Transport, "request", observe_request)
+
+    def supervise():
+        try:
+            future.set_result(actor.qualify_supervised_readonly_windows_store(
+                binding, expected_path=PureWindowsPath(file), expected_identity=staged.identity,
+                cancel=cancel, uncertainty=uncertainty, expected_base_sha256=expected_base_sha256,
+            ))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    owner = threading.Thread(target=supervise, daemon=False)
+    owner.start()
+    try:
+        result = future.result(timeout=30)
+    finally:
+        cancel.set()
+        # The synthetic fixture is borrowed by the supervisor. A timeout
+        # cannot permit its teardown while process custody remains unknown.
+        # Like the owner, this qualification may block until settlement.
+        owner.join()
+    assert not uncertainty.is_set()
+    assert operations == ["hello", "inspect", "inspect", "close"]
+    assert result.pid > 0 and result.identity == staged.identity
+    assert result.inspections == (
+        {"user_version": 17, "application_id": 1179402561, "tables": ["evidence"]},
+    ) * 2
+    assert result.settlement.root_signaled and result.settlement.active_processes == 0
+    assert result.settlement.root_exit_code == 0
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256
+    assert {entry.name for entry in directory.iterdir()} == {file.name, f".{file.name}.ash-lock"}
+    with private.open_private_windows_database_lock(
+        handle, f".{file.name}.ash-lock", directory_identity=identity,
+    ) as contender:
+        release = _try_windows_handle_lock(contender, exclusive=True)
+        assert release is not None
+        release()
+
+
+@pytest.mark.parametrize("fault", ["cancel", "partial-timeout", "worker-refusal"])
+def test_native_actor_fault_settles_before_releasing_pin_and_lease(private_directory, monkeypatch, fault):
+    from concurrent.futures import Future
+    import sys
+    import threading
+
+    from ash.core import windows_sqlite_actor as actor
+    from ash.core import windows_sqlite_wire as wire
+    from ash.core.windows_session_coordination import WindowsSessionCoordinationDirectory
+    from ash.safety.session_file_lock import _try_windows_handle_lock
+
+    directory, handle, identity, _ = private_directory
+    file, staged = _stage_sqlite_image(private_directory, "actor fault #%.db")
+    binding = WindowsSessionCoordinationDirectory(handle, identity)
+    cancel, uncertainty = threading.Event(), threading.Event()
+    future = Future()
+    expected_base_sha256 = hashlib.sha256(Path(sys._base_executable).read_bytes()).hexdigest()
+    operations, dispatches, terminations, settlements, releases = [], [], [], [], []
+    original_request = actor._Transport.request
+    original_write = actor._Transport._write
+    original_terminate = actor.job.WindowsOwnedJobProcess._request_termination
+    original_settle = actor._settle_retained_startup
+    original_release = actor._release_settled_startup
+
+    def assert_pin_and_lease():
+        with private.open_private_windows_database_lock(handle, f".{file.name}.ash-lock", directory_identity=identity) as contender:
+            release = _try_windows_handle_lock(contender, exclusive=True)
+            if release is not None:
+                release()
+                pytest.fail("Actor released its lease before terminal settlement")
+        with pytest.raises(OSError):
+            with file.open("r+b"):
+                pytest.fail("Actor released its read-only pin before terminal settlement")
+
+    def request(self, message, timeout):
+        operations.append(message["op"])
+        assert_pin_and_lease()
+        if message["op"] == "hello":
+            return original_request(self, message, timeout)
+        assert message["op"] == "inspect" and message["id"] == 1
+        if fault == "worker-refusal":
+            message = {**message, "id": 2}
+        return original_request(self, message, timeout if fault != "partial-timeout" else 0.25)
+
+    def write(self, data, deadline):
+        if operations == ["hello", "inspect"] and fault == "partial-timeout":
+            # Valid frame header plus incomplete body; fixed worker cannot
+            # execute a complete request and waits for remaining bytes.
+            partial = data[:5]
+            original_write(self, partial, deadline)
+            dispatches.append((len(partial), len(data)))
+        else:
+            original_write(self, data, deadline)
+            if operations == ["hello", "inspect"]:
+                dispatches.append((len(data), len(data)))
+                if fault == "cancel":
+                    cancel.set()
+
+    def terminate(self):
+        terminations.append(self.pid)
+        result = original_terminate(self)
+        assert_pin_and_lease()
+        return result
+
+    def settle(startup, **options):
+        observation = original_settle(startup, **options)
+        settlements.append(observation)
+        return observation
+
+    def release(startup):
+        try:
+            assert len(settlements) == 1
+            assert settlements[0].root_signaled and settlements[0].active_processes == 0
+            assert_pin_and_lease()
+            releases.append(startup.owner.pid)
+        finally:
+            original_release(startup)
+
+    monkeypatch.setattr(actor._Transport, "request", request)
+    monkeypatch.setattr(actor._Transport, "_write", write)
+    monkeypatch.setattr(actor.job.WindowsOwnedJobProcess, "_request_termination", terminate)
+    monkeypatch.setattr(actor, "_settle_retained_startup", settle)
+    monkeypatch.setattr(actor, "_release_settled_startup", release)
+
+    def supervise():
+        try:
+            future.set_result(actor.qualify_supervised_readonly_windows_store(
+                binding, expected_path=PureWindowsPath(file), expected_identity=staged.identity,
+                cancel=cancel, uncertainty=uncertainty, expected_base_sha256=expected_base_sha256,
+            ))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    owner = threading.Thread(target=supervise, daemon=False)
+    owner.start()
+    expected_error = {"cancel": InterruptedError, "partial-timeout": TimeoutError, "worker-refusal": wire.WireError}[fault]
+    try:
+        with pytest.raises(expected_error):
+            future.result(timeout=30)
+    finally:
+        cancel.set()
+        owner.join()
+    assert future.done() and isinstance(future.exception(), expected_error)
+    assert not uncertainty.is_set()
+    assert operations == ["hello", "inspect"] and len(dispatches) == 1
+    assert len(releases) == len(settlements) == 1
+    assert len(terminations) <= 1
+    if fault == "partial-timeout":
+        assert dispatches[0][0] == 5 < dispatches[0][1]
+    else:
+        assert dispatches[0][0] == dispatches[0][1]
+    if fault != "worker-refusal":
+        assert terminations == releases
+    else:
+        assert str(future.exception()) == "SQLite actor pipe closed before its reply"
+        if not terminations:
+            assert settlements[0].root_exit_code == 2
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == staged.sha256
+    assert {entry.name for entry in directory.iterdir()} == {file.name, f".{file.name}.ash-lock"}
+    with private.open_private_windows_database_lock(handle, f".{file.name}.ash-lock", directory_identity=identity) as contender:
+        release_lease = _try_windows_handle_lock(contender, exclusive=True)
+        assert release_lease is not None
+        release_lease()
+
+
 def test_stage_private_bytes_creates_verified_exact_content(private_directory):
     directory, handle, identity, expected = private_directory
     payload = bytes(range(256)) * 8193
